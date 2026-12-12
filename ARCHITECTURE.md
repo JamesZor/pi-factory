@@ -82,8 +82,8 @@ Three low-friction entry paths (`Q2`, `Q8`):
 
 - **TUI Integration:**
   - Widget key `"pi-factory"` (`aboveEditor`), active only during runs / pending sign-off.
-  - **`Alt+F`**: Cycles *Compact Strip (1–2 lines) → Expanded Multi-Lane Drawer (4–8 lines) → Collapsed* (auto-surfaces on `NEEDS YOU`).
-  - **`Alt+Shift+F`** (or `/factory status`): Opens lock-serialized `ctx.ui.custom(..., { overlay: true })` Overlay Inspector.
+    - **`Alt+W`**: Cycles *Compact Strip (1–2 lines) → Expanded Multi-Lane Drawer (4–8 lines) → Collapsed* (auto-surfaces on `NEEDS YOU`; avoids Pi 1.10.0's built-in `Alt+F` `cursorWordRight`).
+  - **`Alt+Shift+W`** (or `/factory status`): Opens lock-serialized `ctx.ui.custom(..., { overlay: true })` Overlay Inspector.
   - Visual tokens & layout locked via Interactive HTML TUI Mockup Workbench (`workbench/index.html` on `:8765`):
     - **`D1:box-dag`** — Dedicated 2D boxed fork-join/loop schematic DAG canvas (`[✓ Recon] ─┬─▶ [● Sol · T4] ─┬─▶ [○ Smoke]`) above detailed telemetry rows on Expanded Drawer; bracketed streamlined fork-DAG (`[✓ Recon]─┬▶[✓Opus│●Sol:T4│●Neon:T5]┴▶[○ Verdict]`) on Compact Strip.
     - **`D2:topbar`** — Full-width thin top horizontal rule (`─`.repeat(width), semantic muted/warn/success colour matching the prompt bar aesthetic) cleanly separating chat responses above from the factory UI below (with runtime `/factory surface topbar|topbar-rail|rail|clean|shaded|framed` A/B toggle).

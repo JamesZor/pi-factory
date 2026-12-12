@@ -22,7 +22,7 @@ Protected (do not edit): `package.json`, `scripts/check.sh`, `tests/_pi-loader.m
 
 2. **Subprocess `PiRpcRunner` (`extensions/pi-factory/runners/pi-rpc.ts`):**
    - Do **not** use `@earendil-works/pi-coding-agent`'s `RpcClient` class (`RpcClient` hardcodes `"dist/cli.js"` and pipes child `stderr` directly to `process.stderr.write`, which corrupts the parent TUI).
-   - Spawn `piBin` (`opts.piBin ?? process.env.PI_FACTORY_PI_BIN ?? path.join(os.homedir(), ".pi/agent/bin/pi")`, falling back to `"pi"`). If `piBin` ends with `.js` or `.mjs`, spawn `process.execPath` with `[piBin, "--mode", "rpc", ...args]`; otherwise spawn `piBin` directly with `["--mode", "rpc", ...args]`, `stdio: ["pipe", "pipe", "pipe"]`.
+   - Spawn `piBin` (`opts.piBin ?? process.env.PI_FACTORY_PI_BIN ?? path.join(os.homedir(), ".pi/agent/bin/pi")`, falling back to `"pi"`), `detached: true`, passing `--no-extensions` by default for all headless RPC children and `PI_FACTORY_CHILD=1` in child `env` (early-returning in `index.ts` when `PI_FACTORY_CHILD === "1"` so children never recursively register `pi-factory`). If `piBin` ends with `.js` or `.mjs`, spawn `process.execPath` with `[piBin, "--mode", "rpc", ...args]`; otherwise spawn `piBin` directly with `["--mode", "rpc", ...args]`, `stdio: ["pipe", "pipe", "pipe"]`.
    - Split stdout strictly on `\n` (`0x0A`, stripping optional `\r`) using `TextDecoder("utf-8", { stream: true })`. Never use `node:readline` (`U+2028`/`U+2029` are valid inside JSON strings).
    - Write child `stderr` to `stderrLogPath` + keep a bounded 8 KB tail in memory; never write child `stderr` to parent `process.stderr`.
    - When child stdout emits `{"type":"extension_ui_request","id":...,"method":"select"|"confirm"|"input"|"editor"}`, immediately write `{"type":"extension_ui_response","id":req.id,"cancelled":true}\n` to child stdin so headless runs never deadlock on unexpected dialogs.
@@ -57,7 +57,7 @@ Protected (do not edit): `package.json`, `scripts/check.sh`, `tests/_pi-loader.m
      - `G1:spacer`: Append one empty line `""` at the bottom so 1 blank breathing row separates the widget from the editor's top border.
      - Every returned line must satisfy `visibleWidth(line) <= width` (using `visibleWidth` & `truncateToWidth` from `@earendil-works/pi-tui`) for all widths `40..200`.
    - `index.ts`:
-     - Register `"pi-factory"` widget (`placement: "aboveEditor"`), `Alt+F` shortcut cycling `drawer -> compact -> hidden` (auto-popping `drawer` on `needs_you`),
+     - Register `"pi-factory"` widget (`placement: "aboveEditor"`), `alt+w` shortcut cycling `drawer -> compact -> hidden` (auto-popping `drawer` on `needs_you`; avoids Pi 1.10.0 built-in `alt+f` `cursorWordRight`),
      - Register `/factory` command: `/factory` or `/factory status` (notifies/prints current run summary), `/factory surface <mode>`, `/factory clear` (clears sticky completed widget), `/factory abort` (aborts active run).
      - Register `factory_run` tool (`mode`, `task`, `contextCard`, `cwd`, `owns`, `checkCommand`, `builderModel`, `lenses`, `maxRepairs`, `background` default `true`). When `background: true`, return start receipt immediately and on completion call `pi.sendMessage({ customType: "pi-factory", content: summary, display: true, details }, { triggerTurn: true, deliverAs: "steer" })`. When `background: false`, await completion and return summary + details directly.
      - Register `factory_status` tool (`action?: "status" | "abort" | "clear"`, `runId?: string`).
