@@ -1,0 +1,32 @@
+{
+  "name": "pi-factory",
+  "version": "0.1.0",
+  "description": "Composable multi-agent orchestration, cross-family review loops, councils, and live DAG TUI mission control for Pi.",
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "pi-package"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions/pi-factory/index.ts"
+    ],
+    "skills": [
+      "./skills"
+    ],
+    "prompts": [
+      "./prompts/*.md"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-agent-core": "*",
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "scripts": {
+    "check": "bash ./scripts/check.sh",
+    "test": "node --import ./tests/_pi-loader.mjs --test tests/*.test.ts"
+  }
+}

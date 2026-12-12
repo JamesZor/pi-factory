@@ -1,0 +1,2271 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>pi-factory — Interactive TUI Design Workbench</title>
+<style>
+  :root {
+    /* Exact OKHSL -> sRGB palette from Pi 1.10.0 dark.json */
+    --pi-text: #dee0e1;
+    --pi-muted: #9da5a9;
+    --pi-dim: #7e888e;
+    --pi-accent: #c384d9;          /* dark.json violet: okhsl(295 50% 67%) */
+    --pi-border: #768be5;          /* okhsl(231 57% 65%) */
+    --pi-borderAccent: #be7bd6;    /* okhsl(295 53% 64%) */
+    --pi-borderMuted: #768186;
+    --pi-blue: #7d91e2;            /* okhsl(232 54% 67%) */
+    --pi-success: #5cc396;         /* okhsl(159 59% 67%) */
+    --pi-warning: #c8ad35;         /* okhsl(83 88% 67%) */
+    --pi-error: #e87c68;           /* okhsl(20 72% 67%) */
+    --pi-syntaxVariable: #5db3ba;
+    --pi-syntaxString: #d4b259;
+    --pi-selectedBg: #242b54;      /* blueBg: okhsl(233 41% 24%) */
+    --pi-userMessageBg: #242b54;
+    --pi-customMessageBg: #47224d;
+    --pi-toolPendingBg: #34363c;   /* okhsl(229 5% 24%) */
+    --pi-toolSuccessBg: #1e4736;   /* okhsl(158 46% 25%) */
+    --pi-toolErrorBg: #572820;     /* okhsl(19 54% 25%) */
+    --pi-thinkingHigh: #b856df;    /* okhsl(295 73% 59%) */
+    --pi-pageBg: #191721;          /* export.pageBg */
+    --pi-cardBg: #211e2b;          /* export.cardBg */
+    --pi-termBg: #13151a;
+    --pi-panelBorder: #323546;
+    --mono: "JetBrainsMono Nerd Font", "JetBrains Mono", "FiraCode Nerd Font", "Cascadia Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--pi-pageBg);
+    color: var(--pi-text);
+    font-family: var(--sans);
+    font-size: 13.5px;
+    line-height: 1.45;
+  }
+
+  .app {
+    max-width: 1560px;
+    margin: 0 auto;
+    padding: 14px 18px 44px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  /* Header & Spec Bar */
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--pi-panelBorder);
+  }
+  .title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    flex-wrap: wrap;
+  }
+  h1 {
+    margin: 0;
+    font-size: 17.5px;
+    font-weight: 650;
+    letter-spacing: -0.01em;
+  }
+  .pill {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: rgba(195, 132, 217, 0.14);
+    color: var(--pi-accent);
+    border: 1px solid rgba(195, 132, 217, 0.34);
+  }
+  .pill-surface-tag {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: rgba(125, 145, 226, 0.14);
+    color: var(--pi-blue);
+    border: 1px solid rgba(125, 145, 226, 0.32);
+    white-space: nowrap;
+  }
+  .spec-bar {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+    background: var(--pi-cardBg);
+    border: 1px solid var(--pi-panelBorder);
+    border-radius: 8px;
+    padding: 5px 8px;
+  }
+  .spec-input {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: #efeafe;
+    background: #14131c;
+    border: 1px solid #39364f;
+    border-radius: 5px;
+    padding: 5px 9px;
+    width: 490px;
+    max-width: 72vw;
+  }
+  .btn {
+    background: #272435;
+    color: var(--pi-text);
+    border: 1px solid var(--pi-panelBorder);
+    border-radius: 6px;
+    padding: 6px 11px;
+    font-size: 12px;
+    font-family: var(--sans);
+    cursor: pointer;
+    transition: all 0.12s;
+    user-select: none;
+  }
+  .btn:hover { background: #312d42; border-color: #544e70; }
+  .btn.primary {
+    background: rgba(195, 132, 217, 0.22);
+    border-color: var(--pi-accent);
+    color: #f9f2fc;
+    font-weight: 600;
+  }
+  .btn.primary:hover { background: rgba(195, 132, 217, 0.34); }
+  .btn.active {
+    background: rgba(92, 195, 150, 0.18);
+    border-color: var(--pi-success);
+    color: var(--pi-success);
+  }
+
+  /* Sticky Top Stage Wrapper so clicking D1..G1 below ALWAYS shows live changes immediately! */
+  .sticky-top {
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    background: rgba(25, 23, 33, 0.96);
+    backdrop-filter: blur(8px);
+    padding: 6px 0 10px;
+    border-bottom: 1px solid var(--pi-panelBorder);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  /* Toolbar: View Tiers, Scenarios, Width */
+  .toolbar {
+    background: var(--pi-cardBg);
+    border: 1px solid var(--pi-panelBorder);
+    border-radius: 10px;
+    padding: 9px 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .tool-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .chip-group {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+  .row-label {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--pi-dim);
+    margin-right: 3px;
+  }
+  .chip {
+    background: #171520;
+    color: var(--pi-muted);
+    border: 1px solid var(--pi-panelBorder);
+    border-radius: 6px;
+    padding: 4px 9px;
+    font-size: 12px;
+    cursor: pointer;
+    transition: all 0.12s;
+    user-select: none;
+  }
+  .chip:hover { color: var(--pi-text); border-color: #565273; }
+  .chip.active {
+    background: rgba(125, 145, 226, 0.2);
+    border-color: var(--pi-blue);
+    color: #eef1fd;
+    font-weight: 500;
+  }
+  .chip.view-chip.active {
+    background: rgba(195, 132, 217, 0.24);
+    border-color: var(--pi-accent);
+    color: #fbf4fe;
+    font-weight: 600;
+  }
+  .chip.warn.active {
+    background: rgba(200, 173, 53, 0.22);
+    border-color: var(--pi-warning);
+    color: #fdf6d8;
+  }
+
+  .width-ctrl {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-family: var(--mono);
+    font-size: 12px;
+  }
+  input[type="range"] {
+    accent-color: var(--pi-accent);
+    width: 125px;
+    cursor: pointer;
+  }
+  .toggle-check {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 12px;
+    color: var(--pi-muted);
+    cursor: pointer;
+    user-select: none;
+  }
+  .toggle-check input { accent-color: var(--pi-accent); cursor: pointer; }
+
+  /* Live change toast banner */
+  .change-toast {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--pi-success);
+    background: rgba(92, 195, 150, 0.12);
+    border: 1px solid rgba(92, 195, 150, 0.35);
+    padding: 2px 9px;
+    border-radius: 6px;
+    opacity: 0;
+    transition: opacity 0.18s ease;
+  }
+  .change-toast.visible { opacity: 1; }
+
+  /* Terminal Stage (supports single or pinned A/B side-by-side) */
+  .stage-grid {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 12px;
+    align-items: start;
+  }
+  .stage-grid.compare-mode {
+    grid-template-columns: repeat(auto-fit, minmax(540px, 1fr));
+  }
+  .stage-col {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+  }
+  .stage-badge {
+    width: 100%;
+    max-width: 1120px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--pi-muted);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .terminal-shell {
+    background: var(--pi-termBg);
+    border: 1px solid #2b2f3d;
+    border-radius: 10px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.48);
+    overflow-x: auto;
+    max-width: 100%;
+    transition: border-color 0.18s ease;
+  }
+  .terminal-shell.flash {
+    border-color: var(--pi-accent);
+  }
+  .term-chrome {
+    background: #1a1d25;
+    border-bottom: 1px solid #262a36;
+    padding: 5px 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--pi-dim);
+  }
+  .dots { display: flex; gap: 6px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; opacity: 0.8; }
+  .dot.r { background: var(--pi-error); }
+  .dot.y { background: var(--pi-warning); }
+  .dot.g { background: var(--pi-success); }
+
+  /* Character-exact terminal grid: zero fake margins between widget, editor rule, and cockpit footer */
+  .term-screen {
+    padding: 8px 12px 9px;
+    font-family: var(--mono);
+    font-size: 12.2px;
+    line-height: 1.36;
+    position: relative;
+    width: fit-content;
+  }
+  .t-row {
+    display: block;
+    white-space: pre;
+    height: 1.36em;
+    overflow: hidden;
+  }
+  .t-row.bg-user { background: var(--pi-userMessageBg); }
+  .t-row.bg-pending { background: var(--pi-toolPendingBg); }
+  .t-row.bg-tool-ok { background: var(--pi-toolSuccessBg); }
+  .t-row.bg-tool-err { background: var(--pi-toolErrorBg); }
+  .t-row.bg-selected { background: var(--pi-selectedBg); }
+  .t-row.clickable { cursor: pointer; }
+  .t-row.clickable:hover { filter: brightness(1.18); }
+
+  /* Semantic foreground spans matching Pi Theme tokens */
+  .fg-text { color: var(--pi-text); }
+  .fg-muted { color: var(--pi-muted); }
+  .fg-dim { color: var(--pi-dim); }
+  .fg-accent { color: var(--pi-accent); }
+  .fg-borderAccent { color: var(--pi-borderAccent); }
+  .fg-borderMuted { color: var(--pi-borderMuted); }
+  .fg-blue { color: var(--pi-blue); }
+  .fg-ok { color: var(--pi-success); }
+  .fg-warn { color: var(--pi-warning); }
+  .fg-err { color: var(--pi-error); }
+  .fg-var { color: var(--pi-syntaxVariable); }
+  .fg-think { color: var(--pi-thinkingHigh); }
+  .bold { font-weight: 700; }
+
+  .pill-inline {
+    padding: 0 3px;
+    border-radius: 2px;
+  }
+  .pill-urgent { background: var(--pi-toolErrorBg); color: #ffd9d2; font-weight: 700; }
+  .pill-ok { background: var(--pi-toolSuccessBg); color: #bdf2da; }
+
+  .cursor-cell {
+    background: var(--pi-text);
+    color: var(--pi-termBg);
+    animation: blink 1.1s steps(2, start) infinite;
+  }
+  @keyframes blink { to { background: transparent; color: var(--pi-text); } }
+
+  /* Design Decision Matrix (D1..D6 + G1) */
+  .decisions-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(350px, 1fr));
+    gap: 12px;
+    padding-top: 4px;
+  }
+  .d-card {
+    background: var(--pi-cardBg);
+    border: 1px solid var(--pi-panelBorder);
+    border-radius: 10px;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .d-card.active-surface-card {
+    border-color: rgba(195, 132, 217, 0.45);
+  }
+  .d-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .d-id {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--pi-accent);
+  }
+  .d-title {
+    font-weight: 600;
+    font-size: 13.5px;
+    color: var(--pi-text);
+  }
+  .d-desc {
+    font-size: 12px;
+    color: var(--pi-muted);
+    margin: 0;
+  }
+  .d-subbar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .mini-view-btn {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    padding: 2px 7px;
+    border-radius: 5px;
+    border: 1px solid #38354d;
+    background: #171521;
+    color: var(--pi-muted);
+    cursor: pointer;
+  }
+  .mini-view-btn.on {
+    border-color: var(--pi-accent);
+    color: #f8efff;
+    background: rgba(195, 132, 217, 0.2);
+  }
+  .d-opts {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    margin-top: 2px;
+  }
+  .d-opt {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 6px 9px;
+    border-radius: 7px;
+    border: 1px solid #2d2a3e;
+    background: #171520;
+    cursor: pointer;
+    transition: all 0.12s;
+  }
+  .d-opt:hover { border-color: #4d476b; background: #1d1b29; }
+  .d-opt.selected {
+    border-color: var(--pi-accent);
+    background: rgba(195, 132, 217, 0.14);
+  }
+  .d-radio {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--pi-accent);
+    margin-top: 1px;
+  }
+  .d-opt-body {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .d-opt-label {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--pi-text);
+  }
+  .d-opt-rec {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    color: var(--pi-success);
+    margin-left: 5px;
+    font-weight: 500;
+  }
+  .d-opt-note {
+    font-size: 11.5px;
+    color: var(--pi-dim);
+  }
+  .kbd-hint {
+    font-family: var(--mono);
+    font-size: 11px;
+    background: #15131d;
+    border: 1px solid #35314a;
+    border-radius: 4px;
+    padding: 1px 5px;
+    color: var(--pi-muted);
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="title-wrap">
+      <h1>Π pi-factory — TUI Design Workbench</h1>
+      <span class="pill">Pi 1.10.0 dark.json</span>
+      <span class="pill">2D Fork-Join &amp; Loop DAGs</span>
+    </div>
+    <div class="spec-bar">
+      <input id="specInput" class="spec-input" type="text" readonly title="Click to select spec string" />
+      <button id="copyBtn" class="btn primary">Copy TUI Spec</button>
+      <button id="pinCompareBtn" class="btn">Pin A/B Compare</button>
+      <button id="resetRecBtn" class="btn">Reset Recommended</button>
+    </div>
+  </header>
+
+  <!-- Sticky Top Toolbar + Live Terminal Preview so clicking D-cards below ALWAYS shows live changes! -->
+  <div class="sticky-top">
+    <section class="toolbar">
+      <div class="tool-row">
+        <div class="chip-group" id="viewBar">
+          <span class="row-label">Active Surface:</span>
+          <span class="chip view-chip active" data-view="drawer">Tier 2 · Expanded Drawer (Alt+F)</span>
+          <span class="chip view-chip" data-view="compact">Tier 1 · Compact Strip</span>
+          <span class="chip view-chip" data-view="overlay">Tier 3 · Overlay Inspector (Alt+Shift+F)</span>
+          <span class="chip view-chip" data-view="launch">Pre-Launch Grill (/factory review …)</span>
+        </div>
+        <div class="width-ctrl">
+          <span class="row-label">Cols:</span>
+          <input id="widthSlider" type="range" min="60" max="160" value="116" />
+          <span id="widthVal" style="min-width:34px;color:var(--pi-accent);font-weight:700;">116c</span>
+          <span class="chip" data-w="72">72</span>
+          <span class="chip" data-w="96">96</span>
+          <span class="chip" data-w="116">116</span>
+          <span class="chip" data-w="142">142</span>
+        </div>
+      </div>
+
+      <div class="tool-row">
+        <div class="chip-group" id="scenarioBar">
+          <span class="row-label">Scenario:</span>
+          <span class="chip active" data-sc="S1">S1 · 3-Lens Review</span>
+          <span class="chip" data-sc="S2">S2 · Build ⇄ Repair R2 (Loop)</span>
+          <span class="chip warn" data-sc="S3">S3 · 4-Seat Council Clash</span>
+          <span class="chip" data-sc="S4">S4 · Parallel Worktrees (×3)</span>
+          <span class="chip warn" data-sc="S5">S5 · Host Smoke &amp; Quota</span>
+          <span class="chip" data-sc="S6">S6 · Settled (Done)</span>
+        </div>
+        <div class="chip-group">
+          <label class="toggle-check" title=" Hide/collapse sticky terminal if you want full screen for cards">
+            <input type="checkbox" id="unstickToggle" />
+            Unpin scroll
+          </label>
+          <label class="toggle-check" title="Test coexistence when a manual subagent pane is also running">
+            <input type="checkbox" id="coexistSubagents" />
+            Stack <code>subagent-status</code>
+          </label>
+          <label class="toggle-check" title="Test how pi-cockpit clean vs shaded looks below the editor">
+            <input type="checkbox" id="cockpitShaded" />
+            <code>pi-cockpit</code> shaded
+          </label>
+        </div>
+      </div>
+    </section>
+
+    <section id="stageGrid" class="stage-grid">
+      <div id="pinnedCol" class="stage-col" style="display:none;">
+        <div class="stage-badge">
+          <div><span class="pill">PINNED (A)</span> <span id="pinnedLabel"></span></div>
+          <button id="clearPinBtn" class="btn" style="padding:2px 7px;font-size:11px;">Unpin</button>
+        </div>
+        <div class="terminal-shell">
+          <div class="term-chrome">
+            <div class="dots"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span></div>
+            <span id="pinnedChromeTitle">pi · pinned reference</span>
+            <span>tmux: pi_improvements</span>
+          </div>
+          <div id="pinnedScreen" class="term-screen"></div>
+        </div>
+      </div>
+
+      <div class="stage-col">
+        <div class="stage-badge">
+          <div>
+            <span id="liveBadge" class="pill" style="display:none;">LIVE (B)</span>
+            <span>Keys: <span class="kbd-hint">1–4</span> surface · <span class="kbd-hint">Alt+F</span> Compact/Drawer · <span class="kbd-hint">↑/↓</span> Overlay node</span>
+          </div>
+          <span id="changeToast" class="change-toast">Updated</span>
+        </div>
+        <div id="liveShell" class="terminal-shell">
+          <div class="term-chrome">
+            <div class="dots"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span></div>
+            <span id="liveChromeTitle">pi 1.10.0 — ~/Projects/pi-factory</span>
+            <span id="liveChromeRight">116 cols · drawer</span>
+          </div>
+          <div id="liveScreen" class="term-screen"></div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- Toggleable Design Axes D1..D6 + G1 (clicking any card auto-switches preview surface if needed!) -->
+  <section id="decisionsGrid" class="decisions-grid"></section>
+</div>
+
+<script>
+(() => {
+  const DECISIONS = [
+    {
+      id: "D1",
+      title: "DAG / Pipeline Graph Visualization",
+      surfaceLabel: "Tier 1 Compact + Tier 2 Drawer",
+      targetViews: ["drawer", "compact"],
+      hasTierToggle: true,
+      desc: "How parallel forks (┬─▶ … ┴─▶) and repair feedback loops (↺ R2/2) render on Compact Strip & Expanded Drawer.",
+      options: [
+        {
+          val: "box-dag",
+          label: "Dedicated 2D Boxed DAG Canvas + Telemetry Table Below",
+          rec: true,
+          note: "Expanded draws a 3-row visual schematic box-DAG ([✓ Recon]─┬▶[● Sol T4]─┬▶[○ Smoke]) above the detailed seat rows; Compact uses bracketed fork chips."
+        },
+        {
+          val: "adaptive-dag",
+          label: "Streamlined Fork-Chain (Compact) + Integrated 2D Fork-Join DAG (Expanded)",
+          rec: false,
+          note: "Compact: '✓ Recon ─┬▶ {✓Opus │ ●Sol:T4 │ ●Neon:T5} ─┴▶ ○ Verdict'. Expanded: draws live 2D ├─▶ / ╰─▶ / ─┼─▶ wires directly connecting the telemetry rows."
+        },
+        {
+          val: "pills",
+          label: "Flat 1D Pipeline Pills + Indented Rows",
+          rec: false,
+          note: "✓ Recon ─▶ ● Review×3 (1/3) ─▶ ○ Verdict header with simple flat list underneath."
+        },
+        {
+          val: "crumb",
+          label: "Minimal Step Gauge + Indented Rows",
+          rec: false,
+          note: "▰▰▱ 2/3 Review×3 — ultra-minimal header, no ASCII wires."
+        }
+      ]
+    },
+    {
+      id: "D2",
+      title: "Widget Surface Chrome",
+      surfaceLabel: "Tier 1 Compact + Tier 2 Drawer",
+      targetViews: ["drawer", "compact"],
+      desc: "How 'pi-factory' visually separates from chat responses above and the violet editor prompt bar below.",
+      options: [
+        { val: "topbar", label: "Thin Top Horizontal Rule (──── like prompt) + Clean Body", rec: true, note: "Draws a full-width thin '────' rule above the factory UI (semantic muted/accent/warn colour) to cleanly separate chat responses from the widget, with zero side-wall clutter!" },
+        { val: "topbar-rail", label: "Thin Top Horizontal Rule (────) + Left Semantic Rail (▍)", rec: false, note: "Combines the full-width top separator bar above the UI with a left semantic rail down the widget rows." },
+        { val: "rail", label: "Left Semantic Rail Only (▍, no top bar)", rec: false, note: "Left rail only without top horizontal separator line." },
+        { val: "clean", label: "Pure Clean Transparent (no bar, 1-col inset)", rec: false, note: "No top bar or rail; relies purely on spacing." },
+        { val: "shaded", label: "Shaded toolPendingBg Strip", rec: false, note: "Full-width #34363c strip." },
+        { val: "framed", label: "4-Sided Rounded Box (╭─ pi-factory ─╮)", rec: false, note: "Full 4-sided box border (+2 rows, -4 cols width)." }
+      ]
+    },
+    {
+      id: "D3",
+      title: "Expanded Drawer Seat Ordering & Telemetry",
+      surfaceLabel: "Tier 2 Expanded Drawer",
+      targetViews: ["drawer"],
+      desc: "Row order and right-hand telemetry columns inside the Expanded Drawer.",
+      options: [
+        { val: "urgency", label: "Urgency-First + Epistemic Two-Part Status", rec: true, note: "Floats NEEDS YOU → WORKING above DONE seats; shows [model T#], live tool, tokens & 'Code·reported' vs 'Check·verified'" },
+        { val: "topo", label: "Fixed Seat Order (1..K) + Balanced Telemetry", rec: false, note: "Keeps fixed seat/lane declaration order (Seat 1, 2, 3) so rows never jump positions as status changes" },
+        { val: "minimal", label: "Minimal Lean Rows", rec: false, note: "Seat name, short model tag, active verb, and elapsed timer only" }
+      ]
+    },
+    {
+      id: "D4",
+      title: "Overlay Inspector Layout (Alt+Shift+F)",
+      surfaceLabel: "Auto-previews Tier 3 Overlay",
+      targetViews: ["overlay"],
+      desc: "Clicking here switches the preview to Tier 3 Overlay Inspector (ctx.ui.custom modal).",
+      options: [
+        { val: "split", label: "Responsive Master-Detail Split", rec: true, note: "Left: DAG nodes & seats (click or ↑/↓); Right: live RPC journal, P0/P1 vs Nit cards & Clash rulings (matches /agents)" },
+        { val: "tabs", label: "Full-Width Tabbed Views (1–4)", rec: false, note: "[1:Nodes & Verdicts] [2:RPC Tool Stream] [3:Frozen Run Packet] [4:Git Digest]" }
+      ]
+    },
+    {
+      id: "D5",
+      title: "Pre-Launch Alignment ('Launch Grill')",
+      surfaceLabel: "Auto-previews Pre-Launch Grill",
+      targetViews: ["launch"],
+      desc: "Clicking here switches the preview to Pre-Launch Grill ('/factory review <session work>').",
+      options: [
+        { val: "hybrid", label: "Inferred Context Banner + 1–3 Guided Cards", rec: true, note: "Shows <1s git+session inference; '1. Launch inferred plan (Recommended)' fires in 1 Enter, or tweak lenses/focus" },
+        { val: "matrix", label: "Single-Screen All-in-One TUI Matrix", rec: false, note: "Interactive grid toggling blocks, lenses (1..4), models, repair cap & focus field on one screen" }
+      ]
+    },
+    {
+      id: "D6",
+      title: "Settled / Completed Widget Retention",
+      surfaceLabel: "Auto-previews Scenario S6 (Settled)",
+      targetViews: ["drawer"],
+      targetScenario: "S6",
+      desc: "Clicking here switches to Scenario S6 (Settled) to show post-completion collapse.",
+      options: [
+        { val: "summary", label: "Collapse to 1-Line Verdict Until Next Prompt", rec: true, note: "Collapses to '✓ VERIFIED · 0 P0/P1 · 2 notes · Alt+Shift+F details' and clears on your next user prompt" },
+        { val: "sticky", label: "Stay Expanded Full DAG Until Esc / Clear", rec: false, note: "Keeps full completed DAG/rows visible above editor until manually dismissed" },
+        { val: "autohide", label: "Auto-Hide After 12s", rec: false, note: "Disappears automatically; transcript receipt & /factory status keep full details" }
+      ]
+    },
+    {
+      id: "G1",
+      title: "Bottom Adjacency Above Editor Rule",
+      surfaceLabel: "Tier 1 Compact + Tier 2 Drawer",
+      targetViews: ["drawer", "compact"],
+      desc: "Pi's widgetContainerAbove sits directly above the editor's top '────' violet line.",
+      options: [
+        { val: "flush", label: "Flush Above Editor Rule (0 blank rows)", rec: true, note: "Tightest vertical footprint; looks super clean with Left Rail (D2:rail) or Framed box" },
+        { val: "spacer", label: "Emit 1 Blank Breathing Row Above Editor", rec: false, note: "Inserts 1 empty line between widget bottom and violet editor rule (compare with D2:shaded!)" }
+      ]
+    }
+  ];
+
+  const state = {
+    view: "drawer",
+    scenario: "S1",
+    cols: 116,
+    coexistSubagents: false,
+    cockpitShaded: false,
+    selectedNodeIdx: 0,
+    choices: {
+      D1: "box-dag",
+      D2: "topbar",
+      D3: "urgency",
+      D4: "split",
+      D5: "hybrid",
+      D6: "sticky",
+      G1: "spacer"
+    },
+    pinned: null
+  };
+
+  // Note: seats are declared in natural Seat 1..K declaration order (e.g. Seat 1 already done,
+  // Seat 2/3 still working or urgent) so toggling D3:urgency vs D3:topo visibly reorders them!
+  const SCENARIOS = {
+    S1: {
+      recipe: "Mid-Session Specialist Review",
+      runId: "run_9f2a",
+      userPrompt: "/factory review check the new parser & gittrust changes in this session, couple of reviews",
+      round: "R1/2",
+      elapsed: "1m42s",
+      urgent: false,
+      verified: false,
+      hasRepairLoop: false,
+      upstreamLabel: "✓ Recon",
+      downstreamLabel: "○ Verdict",
+      treeGuard: "dirty-tree SHA256 locked (4 files)",
+      stages: [
+        { name: "Recon", st: "done" },
+        { name: "Review×3", st: "active", sub: "1/3 done" },
+        { name: "Verdict", st: "pending" }
+      ],
+      seats: [
+        {
+          id: "lens-ux",
+          short: "Opus",
+          shortStat: "clean✓",
+          name: "Seat 1 · TUI Width & Simplicity",
+          family: "opus-5-5",
+          urgency: 3,
+          state: "done",
+          turn: "T3",
+          activity: "settled · 0 P0/P1 · 1 NIT",
+          epistemic: "Audit · clean (SHA✓)",
+          tokens: "28k",
+          elapsed: "1m08s",
+          verdict: "APPROVED_WITH_NOTES",
+          journal: [
+            "00:05 ast-grep outline extensions/pi-cockpit/render.ts",
+            "00:31 read extensions/pi-cockpit/render.ts (1..260)",
+            "01:08 settled: APPROVED_WITH_NOTES (tree SHA256 verified identical)"
+          ],
+          findings: [
+            { sev: "NIT", text: "render.ts:84 — NON_BG_SGR_RESET comment could mention 24-col 0-padding edge (non-blocking)." }
+          ]
+        },
+        {
+          id: "lens-corr",
+          short: "Sol",
+          shortStat: "T4:think",
+          name: "Seat 2 · Correctness & Tests",
+          family: "gpt-6.2-sol",
+          urgency: 2,
+          state: "working",
+          turn: "T4",
+          activity: "thinking (high) · cache_warm branch reset",
+          epistemic: "Audit · thinking",
+          tokens: "36k",
+          elapsed: "1m42s",
+          verdict: "RUNNING",
+          journal: [
+            "00:03 git diff HEAD -- extensions/pi-cockpit/state.ts",
+            "00:27 read extensions/pi-cockpit/index.test.ts (410..620)",
+            "01:05 bash node --test extensions/pi-cockpit/index.test.ts (47/47 pass)",
+            "01:29 thinking: auditing whether fakeRunner tautologically echoes expected flags..."
+          ],
+          findings: [
+            { sev: "P1?", text: "In-flight: checking if compaction clears 1h cache tier anchor on cpro proxy." }
+          ]
+        },
+        {
+          id: "lens-sec",
+          short: "Neon",
+          shortStat: "T5:bash",
+          name: "Seat 3 · Security & Boundary",
+          family: "gemini-4-neon",
+          urgency: 2,
+          state: "working",
+          turn: "T5",
+          activity: "bash python3 /tmp/probe_symlink.py",
+          epistemic: "Audit · running",
+          tokens: "41k",
+          elapsed: "1m42s",
+          verdict: "RUNNING",
+          journal: [
+            "00:04 read extensions/pi-cockpit/gittrust.ts (1..148)",
+            "00:44 rg -n 'execFile|spawn' extensions/pi-cockpit/",
+            "01:12 write /tmp/probe_symlink.py (testing .git worktree file pointer)",
+            "01:38 bash python3 /tmp/probe_symlink.py [4s] · tree digest unchanged ✓"
+          ],
+          findings: [
+            { sev: "INFO", text: "Probing .git worktree gitdir path traversal & flock descriptor inheritance." }
+          ]
+        }
+      ]
+    },
+
+    S2: {
+      recipe: "Build ⇄ Specialist Team (Delta R2)",
+      runId: "run_b41c",
+      userPrompt: "Implement RPC event framer + dirty-tree SHA256 digest guard with unit tests",
+      round: "R2/2",
+      elapsed: "6m14s",
+      urgent: false,
+      verified: false,
+      hasRepairLoop: true,
+      loopCaption: "↺ repair loop R2/2 (delta a81c4f..HEAD · 1 open P1 -> Builder opus-5-5)",
+      upstreamLabel: "✓ Build(49✓)",
+      downstreamLabel: "○ Smoke",
+      treeGuard: "branch feat/rpc-framer · Owns:✓",
+      stages: [
+        { name: "Recon", st: "done" },
+        { name: "Build", st: "done", sub: "49/49✓" },
+        { name: "DeltaRev×2", st: "active", sub: "R2 a81c..HEAD" },
+        { name: "Smoke", st: "pending" }
+      ],
+      seats: [
+        {
+          id: "rev-neon-r2",
+          short: "Neon",
+          shortStat: "Δ✓",
+          name: "Lens 1 · Sandbox & Git (ΔR2)",
+          family: "gemini-4-neon",
+          urgency: 3,
+          state: "done",
+          turn: "T2",
+          activity: "APPROVED · R1 P1-2 closed",
+          epistemic: "Delta · verified✓",
+          tokens: "12k",
+          elapsed: "0m28s",
+          verdict: "APPROVED",
+          journal: [
+            "00:02 Scoped to delta git diff a81c4f..93e10b + Open P1-2",
+            "00:28 APPROVED — createHash('sha256') streams bounded files; symlink lstat verified."
+          ],
+          findings: [
+            { sev: "CLOSED", text: "R1 P1-2 resolved at invariant level (lstat + stream hash)." }
+          ]
+        },
+        {
+          id: "rev-sol-r2",
+          short: "Sol",
+          shortStat: "ΔR2:T2",
+          name: "Lens 2 · Correctness (ΔR2)",
+          family: "gpt-6.2-sol",
+          urgency: 2,
+          state: "working",
+          turn: "T2",
+          activity: "read runners/pi-rpc.ts:112-168 (+42 LoC)",
+          epistemic: "Delta · a81c4f..HEAD",
+          tokens: "14k",
+          elapsed: "0m34s",
+          verdict: "VERIFYING_P1",
+          journal: [
+            "00:02 Scoped to delta git diff a81c4f..93e10b (2 files, +42/-11 LoC) + 1 open P1",
+            "00:26 read src/runners/pi-rpc.ts:112-168 (TextDecoder { stream: true } invariant fix)"
+          ],
+          findings: [
+            { sev: "OPEN P1", text: "Verifying multi-byte UTF-8 chunk split across stdout pipe Buffer + U+2028 test." }
+          ]
+        }
+      ]
+    },
+
+    S3: {
+      recipe: "Council of Models (+ Minimalist)",
+      runId: "run_c04e",
+      userPrompt: "Design composable DAG checkpoint & repo-tracker sync without git clean-tree collisions",
+      round: "Stage 3/3",
+      elapsed: "2m51s",
+      urgent: true,
+      urgentBanner: "NEEDS YOU · 1 Architectural Clash (5 rulings unanimous) · :8765/showme ready",
+      verified: false,
+      hasRepairLoop: false,
+      upstreamLabel: "✓ BlindRank",
+      downstreamLabel: "! ClashGate",
+      treeGuard: "read-only SHA256✓ · blind rank B>D>A>C",
+      stages: [
+        { name: "Seats×4", st: "done" },
+        { name: "BlindRank", st: "done", sub: "B>D>A>C" },
+        { name: "ClashGate", st: "urgent", sub: "NEEDS YOU" }
+      ],
+      seats: [
+        {
+          id: "seat-opus",
+          short: "Opus",
+          shortStat: "#3",
+          name: "Seat 1 · Proposal A (Rank #3)",
+          family: "opus-5-5",
+          urgency: 3,
+          state: "done",
+          turn: "T2",
+          activity: "blind-ranked #3 · pitched node:sqlite WAL",
+          epistemic: "Seat · ranked #3",
+          tokens: "34k",
+          elapsed: "2m04s",
+          verdict: "RANK_3",
+          journal: ["Proposed SQLite WAL store for multi-run queries; outvoted 3-1 on zero-dep simplicity."],
+          findings: [{ sev: "DISSENT", text: "Wanted SQLite index across runs; synthesis flagged as Clash #1." }]
+        },
+        {
+          id: "seat-sol",
+          short: "Sol",
+          shortStat: "#1★",
+          name: "Seat 2 · Proposal B (Rank #1)",
+          family: "gpt-6.2-sol",
+          urgency: 3,
+          state: "done",
+          turn: "T2",
+          activity: "blind-ranked #1 · JSONL append + atomic state",
+          epistemic: "Seat · ranked #1",
+          tokens: "31k",
+          elapsed: "1m54s",
+          verdict: "RANK_1",
+          journal: ["events.jsonl + atomic state.json via temp+rename (matches Pi session-format.md)."],
+          findings: [{ sev: "TRAP", text: "Caught node:sqlite experimental warning on older Node 22 builds." }]
+        },
+        {
+          id: "seat-min",
+          short: "Min",
+          shortStat: "#2",
+          name: "Seat 3 · Minimalist (≤300 LoC)",
+          family: "sonnet-5-5",
+          urgency: 3,
+          state: "done",
+          turn: "T1",
+          activity: "blind-ranked #2 · 1 dir per runId (no flock)",
+          epistemic: "Challenger · #2",
+          tokens: "19k",
+          elapsed: "1m12s",
+          verdict: "RANK_2",
+          journal: ["Design-It-Twice: immutable directory per runId eliminates cross-run locks."],
+          findings: [{ sev: "CUT", text: "Cut cross-run lock daemon." }]
+        },
+        {
+          id: "clash-synth",
+          short: "Clash",
+          shortStat: "NEEDS_YOU",
+          name: "Synthesis · 1 Clash Needs Ruling",
+          family: "gemini-4-carbon",
+          urgency: 1,
+          state: "urgent",
+          turn: "GATE",
+          activity: "Rule Clash #1: JSONL+rename vs node:sqlite WAL",
+          epistemic: "HITL · NEEDS YOU",
+          tokens: "22k",
+          elapsed: "wait 18s",
+          verdict: "CLASH_OPEN",
+          journal: [
+            "Unanimous (4/4): Store runs in ~/.pi/agent/factory-runs/<repo>/<run>/ outside git working tree.",
+            "OPEN CLASH #1: JSONL + atomic state.json (Proposals B & D) vs node:sqlite WAL (Proposal A).",
+            "ShowMe HTML comparator ready at http://100.124.38.117:8765/showme"
+          ],
+          findings: [
+            { sev: "CLASH 1", text: "JSONL+atomic rename vs node:sqlite WAL. Press Enter in Inspector to rule." }
+          ]
+        }
+      ]
+    },
+
+    S4: {
+      recipe: "Parallel Worktree Lanes (×3)",
+      runId: "run_p88d",
+      userPrompt: "Build store.ts, runners/, and ui/widget.ts in parallel disjoint lanes",
+      round: "Wave 1",
+      elapsed: "3m26s",
+      urgent: false,
+      verified: false,
+      hasRepairLoop: false,
+      upstreamLabel: "✓ Freeze",
+      downstreamLabel: "○ IntMerge",
+      treeGuard: "3 git worktrees · Owns disjoint✓",
+      stages: [
+        { name: "FreezeDAG", st: "done", sub: "0 overlap" },
+        { name: "Lanes×3", st: "active", sub: "1/3 verified" },
+        { name: "IntMerge", st: "pending" },
+        { name: "Review×2", st: "pending" }
+      ],
+      seats: [
+        {
+          id: "lane-store",
+          short: "wt-store",
+          shortStat: "18/18✓",
+          name: "Lane A · store.ts (wt-store)",
+          family: "opus-5-5",
+          urgency: 3,
+          state: "done",
+          turn: "T4",
+          activity: "18/18 tests rc=0 · queued for IntMerge",
+          epistemic: "Check · verified✓",
+          tokens: "51k",
+          elapsed: "2m19s",
+          verdict: "VERIFIED",
+          journal: ["Mechanical gate rc=0 (18/18 tests) · 0 files outside store.ts ✓"],
+          findings: [{ sev: "PASS", text: "Verified & waiting on sibling lanes for staging merge." }]
+        },
+        {
+          id: "lane-runners",
+          short: "wt-runners",
+          shortStat: "T7:edit",
+          name: "Lane B · runners/* (wt-runners)",
+          family: "opus-5-5",
+          urgency: 2,
+          state: "working",
+          turn: "T7",
+          activity: "edit runners/pi-rpc.ts · Owns: runners/**",
+          epistemic: "Code · running",
+          tokens: "84k",
+          elapsed: "3m26s",
+          verdict: "IN_PROGRESS",
+          journal: [
+            "worktree /tmp/pi-factory-wt-runners (branch factory/lane-runners)",
+            "03:22 edit runners/pi-rpc.ts (wiring RpcClient.onEvent -> telemetry bus)"
+          ],
+          findings: [{ sev: "SCOPE", text: "2 files edited, all inside runners/** ✓" }]
+        },
+        {
+          id: "lane-ui",
+          short: "wt-ui",
+          shortStat: "T5:check",
+          name: "Lane C · ui/widget.ts (wt-ui)",
+          family: "gpt-6.2-sol",
+          urgency: 2,
+          state: "working",
+          turn: "T5",
+          activity: "bash node --test tests/widget.test.ts",
+          epistemic: "Code · reported",
+          tokens: "62k",
+          elapsed: "3m26s",
+          verdict: "CHECKING",
+          journal: ["Builder reported done -> running mechanical <2s check before marking verified..."],
+          findings: [{ sev: "EPISTEMIC", text: "Reported done != verified until unpiped test exits 0." }]
+        }
+      ]
+    },
+
+    S5: {
+      recipe: "Build ⇄ Review → Real-Host Smoke",
+      runId: "run_s51a",
+      userPrompt: "Wire aboveEditor widget & Alt+F fold without clashing with pi-cockpit or pi-usage",
+      round: "Smoke Gate",
+      elapsed: "8m05s",
+      urgent: true,
+      urgentBanner: "NEEDS YOU · Live A/B Smoke Sign-Off (RPC boot probe ✓ · 1 optional seat paused on 5h quota)",
+      verified: false,
+      hasRepairLoop: false,
+      upstreamLabel: "✓ Rev×2",
+      downstreamLabel: "○ Done",
+      treeGuard: "branch feat/tui-widget · 64/64 tests✓",
+      stages: [
+        { name: "Build", st: "done" },
+        { name: "Review×2", st: "done", sub: "0 P0/P1" },
+        { name: "HostSmoke", st: "urgent", sub: "NEEDS YOU" }
+      ],
+      seats: [
+        {
+          id: "rev-done",
+          short: "Rev×2",
+          shortStat: "0_P0/P1✓",
+          name: "Specialist Reviews (Sol + Neon)",
+          family: "sol+neon",
+          urgency: 3,
+          state: "done",
+          turn: "DONE",
+          activity: "Both approved · RPC real-host probe 0 collisions",
+          epistemic: "Check · verified✓",
+          tokens: "67k",
+          elapsed: "2m40s",
+          verdict: "APPROVED",
+          journal: ["Headless pi --mode rpc with live ~/.pi/agent/settings.json booted cleanly ✓"],
+          findings: [{ sev: "PROBE", text: "pi-cockpit setFooter survived session_start & agent_settled." }]
+        },
+        {
+          id: "smoke-hitl",
+          short: "HostSmoke",
+          shortStat: "A/B_GATE",
+          name: "Real-Host Live A/B Smoke Gate",
+          family: "human-gate",
+          urgency: 1,
+          state: "urgent",
+          turn: "GATE",
+          activity: "/reload & press Alt+F -> Pass or Fail->Builder",
+          epistemic: "HITL · NEEDS YOU",
+          tokens: "0k",
+          elapsed: "wait 42s",
+          verdict: "AWAITING_SIGN_OFF",
+          journal: [
+            "Step 1 (Auto): Real pi --mode rpc boot probe with live extensions passed ✓",
+            "Step 2 (You): [P] Pass -> VERIFIED   |   [F] Fail -> send visual note to Builder session_44a2"
+          ],
+          findings: [{ sev: "CHECK", text: "Verify rail surface & Alt+F fold above live editor border." }]
+        },
+        {
+          id: "quota-demo",
+          short: "Retro",
+          shortStat: "429_PAUSE",
+          name: "Retro Seat (5h Quota Paused)",
+          family: "opus-5-5",
+          urgency: 1,
+          state: "urgent",
+          turn: "T2",
+          activity: "429 quota · session_99b1 saved (no silent downgrade)",
+          epistemic: "Paused · 429 Quota",
+          tokens: "18k",
+          elapsed: "paused",
+          verdict: "QUOTA_PAUSED",
+          journal: ["[R] Retry  ·  [E] ExternalCliRunner (claude -p)  ·  [M] Explicit model swap"],
+          findings: [{ sev: "QUOTA", text: "Paused safely per contract; zero lost work." }]
+        }
+      ]
+    },
+
+    S6: {
+      recipe: "Build ⇄ Specialist Team",
+      runId: "run_done",
+      userPrompt: "Add dirty-tree SHA256 guard + P0/P1 severity filter to review_team",
+      round: "Done (R1/2)",
+      elapsed: "4m18s",
+      urgent: false,
+      verified: true,
+      hasRepairLoop: false,
+      upstreamLabel: "✓ Build",
+      downstreamLabel: "✓ Smoke",
+      treeGuard: "branch feat/review-guard · clean✓",
+      stages: [
+        { name: "Recon", st: "done" },
+        { name: "Build", st: "done", sub: "52/52✓" },
+        { name: "Review×2", st: "done", sub: "0 P0/P1" },
+        { name: "Smoke", st: "done", sub: "Pass✓" }
+      ],
+      seats: [
+        {
+          id: "done-sol",
+          short: "Sol",
+          shortStat: "notes✓",
+          name: "Lens 1 · Correctness & Tests",
+          family: "gpt-6.2-sol",
+          urgency: 3,
+          state: "done",
+          turn: "T4",
+          activity: "APPROVED_WITH_NOTES (0 P0/P1 · 1 P2 · 1 NIT)",
+          epistemic: "Check · verified✓",
+          tokens: "38k",
+          elapsed: "1m22s",
+          verdict: "APPROVED_WITH_NOTES",
+          journal: ["0 blocking P0/P1 defects. 2 notes logged without triggering Round 2 onion-peeling loop!"],
+          findings: [
+            { sev: "P2", text: "Cache git ls-files when >5,000 untracked build files exist (non-blocking)." },
+            { sev: "NIT", text: "README flag order nit (non-blocking)." }
+          ]
+        },
+        {
+          id: "done-neon",
+          short: "Neon",
+          shortStat: "clean✓",
+          name: "Lens 2 · Security & Boundary",
+          family: "gemini-4-neon",
+          urgency: 3,
+          state: "done",
+          turn: "T3",
+          activity: "APPROVED (0 findings)",
+          epistemic: "Check · verified✓",
+          tokens: "29k",
+          elapsed: "1m15s",
+          verdict: "APPROVED",
+          journal: ["Symlink escape & dirty untracked mutation probes both caught."],
+          findings: [{ sev: "PASS", text: "All boundary probes clean." }]
+        }
+      ]
+    }
+  };
+
+  // --- Text column math helpers ---
+  function esc(s) {
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+  function clipPlain(str, max) {
+    if (max <= 0) return "";
+    const arr = Array.from(str);
+    if (arr.length <= max) return str;
+    return max === 1 ? "…" : arr.slice(0, max - 1).join("") + "…";
+  }
+  function padPlain(str, width) {
+    const len = Array.from(str).length;
+    if (len >= width) return clipPlain(str, width);
+    return str + " ".repeat(width - len);
+  }
+  function segLen(segs) {
+    let n = 0;
+    for (const s of segs) n += Array.from(s.t).length;
+    return n;
+  }
+  function renderSegs(segs, cols, rowBgClass = "", extraClass = "", dataIdx = null) {
+    let rem = cols;
+    let html = "";
+    for (let i = 0; i < segs.length && rem > 0; i++) {
+      const s = segs[i];
+      const chars = Array.from(s.t);
+      let chunk = s.t;
+      if (chars.length > rem) {
+        chunk = rem === 1 ? "…" : chars.slice(0, rem - 1).join("") + "…";
+      }
+      rem -= Array.from(chunk).length;
+      html += s.c ? `<span class="${s.c}">${esc(chunk)}</span>` : esc(chunk);
+    }
+    if (rem > 0) html += " ".repeat(rem);
+    const attr = dataIdx !== null ? ` data-node-idx="${dataIdx}"` : "";
+    const cls = ["t-row", rowBgClass, extraClass].filter(Boolean).join(" ");
+    return `<div class="${cls}"${attr}>${html}</div>`;
+  }
+
+  function clipSegsToWidth(segs, targetW) {
+    const out = [];
+    let rem = targetW;
+    for (const s of segs) {
+      if (rem <= 0) break;
+      const arr = Array.from(s.t);
+      if (arr.length <= rem) {
+        out.push(s);
+        rem -= arr.length;
+      } else {
+        out.push({ t: rem > 1 ? arr.slice(0, rem - 1).join("") + "…" : "…", c: s.c });
+        rem = 0;
+      }
+    }
+    if (rem > 0) out.push({ t: " ".repeat(rem) });
+    return out;
+  }
+
+  function joinLeftRight(leftSegs, rightSegs, cols, minGap = 2) {
+    const lw = segLen(leftSegs);
+    const rw = segLen(rightSegs);
+    if (rw === 0) return leftSegs;
+    if (lw + minGap + rw <= cols) {
+      return [...leftSegs, { t: " ".repeat(cols - lw - rw) }, ...rightSegs];
+    }
+    if (rw + minGap + 16 <= cols) {
+      const targetLeft = cols - rw - minGap;
+      return [...clipSegsToWidth(leftSegs, targetLeft), { t: " ".repeat(minGap) }, ...rightSegs];
+    }
+    return leftSegs;
+  }
+
+  function stageGlyph(st) {
+    if (st === "done") return { g: "✓", c: "fg-ok" };
+    if (st === "urgent") return { g: "!", c: "fg-err bold" };
+    if (st === "active") return { g: "●", c: "fg-accent bold" };
+    return { g: "○", c: "fg-dim" };
+  }
+
+  function seatIcon(seat) {
+    if (seat.state === "urgent") return { g: "!", c: "fg-err bold" };
+    if (seat.state === "working") return { g: "●", c: "fg-accent bold" };
+    return { g: "✓", c: "fg-ok" };
+  }
+
+  // Build Compact Strip streamlined fork-chain DAG for adaptive-dag / box-dag
+  function buildStreamlinedCompactDag(sc, d1, maxCols) {
+    const out = [];
+    const bracket = d1 === "box-dag";
+    const openFork = bracket ? "─┬▶[" : " ──┬▶ { ";
+    const closeFork = bracket ? "]┴▶" : " } ──┴▶ ";
+    const sep = bracket ? "│" : " │ ";
+
+    // Upstream stage(s)
+    const up = sc.upstreamLabel;
+    out.push({ t: bracket ? `[${up}]` : up, c: "fg-ok" });
+    out.push({ t: sc.hasRepairLoop ? (bracket ? "⇄┬▶[" : " ⇄┬▶ { ") : openFork, c: "fg-accent" });
+
+    sc.seats.forEach((seat, idx) => {
+      if (idx > 0) out.push({ t: sep, c: "fg-dim" });
+      const ic = seatIcon(seat);
+      out.push({ t: `${ic.g}`, c: ic.c });
+      const detail = maxCols >= 96 ? `${seat.short}:${seat.shortStat}` : seat.short;
+      out.push({
+        t: detail,
+        c: seat.state === "urgent" ? "fg-warn bold" : (seat.state === "working" ? "fg-text bold" : "fg-muted")
+      });
+    });
+
+    if (sc.hasRepairLoop) {
+      out.push({ t: bracket ? `]┴↺${sc.round}▶` : ` } ┴─↺${sc.round}─▶ `, c: "fg-warn" });
+    } else {
+      out.push({ t: closeFork, c: "fg-accent" });
+    }
+
+    const downUrgent = sc.downstreamLabel.startsWith("!");
+    const downDone = sc.downstreamLabel.startsWith("✓");
+    out.push({
+      t: bracket ? `[${sc.downstreamLabel}]` : sc.downstreamLabel,
+      c: downUrgent ? "fg-warn bold" : (downDone ? "fg-ok" : "fg-dim")
+    });
+    return out;
+  }
+
+  // Flat 1D header for pills / crumb (or title line above 2D DAG)
+  function buildFlatTopologySegs(sc, d1, maxCols) {
+    const out = [];
+    if (d1 === "crumb") {
+      const doneCount = sc.stages.filter(s => s.st === "done").length;
+      const activeStage = sc.stages.find(s => s.st === "urgent" || s.st === "active") || sc.stages[sc.stages.length - 1];
+      const bar = sc.stages.map(s => s.st === "done" ? "▰" : (s.st === "active" || s.st === "urgent" ? "▰" : "▱")).join("");
+      out.push({ t: `${bar} `, c: sc.urgent ? "fg-warn" : (sc.verified ? "fg-ok" : "fg-accent") });
+      out.push({ t: `${doneCount}/${sc.stages.length} ${activeStage.name}`, c: "fg-text bold" });
+      if (activeStage.sub) out.push({ t: ` (${activeStage.sub})`, c: "fg-muted" });
+      return out;
+    }
+
+    sc.stages.forEach((s, idx) => {
+      if (idx > 0) out.push({ t: maxCols < 84 ? " → " : " ─▶ ", c: "fg-dim" });
+      const { g, c } = stageGlyph(s.st);
+      const sub = s.sub && maxCols >= 92 ? ` ${s.sub}` : "";
+      out.push({ t: `${g} `, c });
+      out.push({ t: s.name, c: s.st === "active" ? "fg-text bold" : (s.st === "urgent" ? "fg-warn bold" : (s.st === "done" ? "fg-muted" : "fg-dim")) });
+      if (sub) out.push({ t: sub, c: s.st === "urgent" ? "pill-inline pill-urgent" : "fg-dim" });
+    });
+    return out;
+  }
+
+  // Build dedicated 2D Boxed DAG Canvas rows for D1:box-dag in Expanded Drawer
+  function buildBoxDagCanvasRows(sc, seats, innerW) {
+    const canvas = [];
+    const n = seats.length;
+    const mid = Math.floor((n - 1) / 2);
+    const upBox = `[${sc.upstreamLabel}]`;
+    const downBox = `[${sc.downstreamLabel}]`;
+    const upW = Array.from(upBox).length;
+
+    seats.forEach((seat, i) => {
+      const leftPrefix = i === mid
+        ? [{ t: ` ${upBox} `, c: "fg-ok bold" }]
+        : [{ t: " ".repeat(upW + 2) }];
+
+      let forkWire = "──▶ ";
+      if (n > 1) {
+        if (i === 0) forkWire = (i === mid ? "─┬─▶ " : " ╭─▶ ");
+        else if (i === n - 1) forkWire = " ╰─▶ ";
+        else forkWire = (i === mid ? "─┼─▶ " : " ├─▶ ");
+      }
+      // Adjust if mid == 0 (e.g. 2 seats: row 0 is mid, row 1 is last)
+      if (n === 2 && i === 0) forkWire = "─┬─▶ ";
+      if (n === 2 && i === 1) forkWire = " ╰─▶ ";
+
+      const ic = seatIcon(seat);
+      const nodeLabel = padPlain(`${ic.g} ${seat.short} · ${seat.shortStat}`, 20);
+      const nodeCol = seat.state === "urgent" ? "fg-warn bold" : (seat.state === "working" ? "fg-text bold" : "fg-ok");
+
+      let joinWire = " ──▶ ";
+      if (n > 1) {
+        if (i === 0) joinWire = (i === mid ? " ─┬─▶ " : " ─╮   ");
+        else if (i === n - 1) joinWire = " ─╯   ";
+        else joinWire = (i === mid ? " ─┼─▶ " : " ─┤   ");
+      }
+      if (n === 2 && i === 0) joinWire = " ─┬─▶ ";
+      if (n === 2 && i === 1) joinWire = " ─╯   ";
+
+      const rightNode = i === mid
+        ? [{ t: downBox, c: sc.downstreamLabel.startsWith("!") ? "fg-warn bold" : (sc.downstreamLabel.startsWith("✓") ? "fg-ok bold" : "fg-muted") }]
+        : [];
+
+      canvas.push({
+        left: [
+          ...leftPrefix,
+          { t: forkWire, c: "fg-accent" },
+          { t: "[", c: "fg-borderAccent" },
+          { t: nodeLabel, c: nodeCol },
+          { t: "]", c: "fg-borderAccent" },
+          { t: joinWire, c: "fg-accent" },
+          ...rightNode
+        ],
+        right: i === 0 ? [{ t: "2D DAG schematic", c: "fg-dim" }] : []
+      });
+    });
+
+    if (sc.hasRepairLoop) {
+      canvas.push({
+        left: [
+          { t: "   ╰────────── ", c: "fg-warn" },
+          { t: sc.loopCaption, c: "fg-warn bold" },
+          { t: " ──────────╯", c: "fg-warn" }
+        ],
+        right: []
+      });
+    }
+    canvas.push({
+      left: [{ t: " " + "┄".repeat(Math.max(12, innerW - 2)), c: "fg-dim" }],
+      right: []
+    });
+    return canvas;
+  }
+
+  // Format a single seat's core telemetry columns (shared across D1 modes, controlled by D3)
+  function formatSeatCore(seat, d3, availCols) {
+    const ic = seatIcon(seat);
+    const iconSeg = { t: `${ic.g} `, c: ic.c };
+
+    if (d3 === "minimal") {
+      return {
+        left: [
+          iconSeg,
+          { t: padPlain(seat.name, Math.min(27, Math.floor(availCols * 0.34))), c: seat.state === "urgent" ? "fg-warn bold" : "fg-text" },
+          { t: ` ${seat.family} `, c: "fg-dim" },
+          { t: ` ${seat.activity}`, c: seat.state === "urgent" ? "fg-warn" : "fg-muted" }
+        ],
+        right: [{ t: seat.elapsed, c: "fg-dim" }]
+      };
+    }
+
+    if (d3 === "topo") {
+      return {
+        left: [
+          iconSeg,
+          { t: seat.name, c: seat.state === "urgent" ? "fg-warn bold" : "fg-text" },
+          { t: ` (${seat.family} · ${seat.turn}) `, c: "fg-muted" },
+          { t: seat.activity, c: seat.state === "working" ? "fg-var" : "fg-muted" }
+        ],
+        right: [{ t: seat.elapsed, c: "fg-dim" }]
+      };
+    }
+
+    // D3: urgency + epistemic two-part badge + tokens
+    const epClass = seat.state === "urgent"
+      ? "fg-warn bold"
+      : (seat.epistemic.includes("verified") || seat.epistemic.includes("clean") ? "fg-ok" : "fg-blue");
+    return {
+      left: [
+        iconSeg,
+        { t: seat.name, c: seat.state === "urgent" ? "fg-warn bold" : "fg-text" },
+        { t: ` [${seat.family} ${seat.turn}] `, c: "fg-dim" },
+        { t: seat.activity, c: seat.state === "working" ? "fg-var" : "fg-muted" }
+      ],
+      right: [
+        { t: seat.epistemic, c: epClass },
+        { t: ` · ${seat.tokens} · ${seat.elapsed}`, c: "fg-dim" }
+      ]
+    };
+  }
+
+  // Wrap widget inner rows with D2 surface chrome
+  function applyWidgetChrome(innerRows, sc, ch, cols) {
+    const d2 = ch.D2;
+    const railColor = sc.urgent ? "fg-warn bold" : (sc.verified ? "fg-ok" : "fg-accent");
+    const rowsHtml = [];
+
+    if (d2 === "framed") {
+      const innerW = Math.max(10, cols - 4);
+      const title = ` Π factory · ${sc.recipe} `;
+      const rightInfo = ` ${sc.round} · ${sc.elapsed} `;
+      const topFill = Math.max(1, cols - 2 - Array.from(title).length - Array.from(rightInfo).length);
+      rowsHtml.push(renderSegs([
+        { t: "╭", c: railColor },
+        { t: title, c: "fg-text bold" },
+        { t: "─".repeat(topFill), c: "fg-borderMuted" },
+        { t: rightInfo, c: "fg-muted" },
+        { t: "╮", c: railColor }
+      ], cols));
+
+      for (const r of innerRows) {
+        const fitted = joinLeftRight(r.left, r.right || [], innerW);
+        rowsHtml.push(renderSegs([
+          { t: "│ ", c: railColor },
+          ...clipSegsToWidth(fitted, innerW),
+          { t: " │", c: railColor }
+        ], cols, r.bg || ""));
+      }
+      rowsHtml.push(renderSegs([
+        { t: "╰" + "─".repeat(Math.max(0, cols - 2)) + "╯", c: railColor }
+      ], cols));
+      return rowsHtml;
+    }
+
+    if (d2 === "topbar" || d2 === "topbar-rail") {
+      const ruleCol = sc.urgent ? "fg-warn" : (sc.verified ? "fg-ok" : "fg-borderMuted");
+      rowsHtml.push(renderSegs([{ t: "─".repeat(cols), c: ruleCol }], cols));
+    }
+
+    const useRail = d2 === "rail" || d2 === "topbar-rail";
+    const prefix = useRail ? [{ t: "▍ ", c: railColor }] : [{ t: " " }];
+    const innerW = Math.max(10, cols - segLen(prefix) - 1);
+    const defaultBg = d2 === "shaded" ? "bg-pending" : "";
+
+    for (const r of innerRows) {
+      const combined = joinLeftRight(r.left, r.right || [], innerW);
+      rowsHtml.push(renderSegs([...prefix, ...combined], cols, r.bg || defaultBg));
+    }
+    return rowsHtml;
+  }
+
+  // Build Tier 1 (Compact Strip) or Tier 2 (Expanded Drawer) widget rows
+  function buildWidgetRows(sc, cfg, cols, viewMode) {
+    const ch = cfg.choices;
+    const innerW = ch.D2 === "framed" ? Math.max(16, cols - 4) : Math.max(16, cols - 3);
+
+    // D6 post-completion collapse on S6
+    if (sc.verified && viewMode !== "overlay" && viewMode !== "launch") {
+      if (ch.D6 === "autohide") {
+        return [
+          renderSegs([
+            { t: "  (D6:autohide — widget auto-dismissed 12s after APPROVED_WITH_NOTES; press Alt+Shift+F for history)", c: "fg-dim" }
+          ], cols)
+        ];
+      }
+      if (ch.D6 === "summary") {
+        const summaryLeft = (ch.D1 === "adaptive-dag" || ch.D1 === "box-dag")
+          ? [
+              { t: "Π ", c: "fg-ok bold" },
+              ...buildStreamlinedCompactDag(sc, ch.D1, cols),
+              { t: " · 0 P0/P1 · 2 notes", c: "fg-muted" }
+            ]
+          : [
+              { t: "✓ ", c: "fg-ok bold" },
+              { t: `${sc.recipe} `, c: "fg-text bold" },
+              { t: "VERIFIED", c: "pill-inline pill-ok" },
+              { t: " · 0 P0/P1 · 2 non-blocking notes", c: "fg-muted" }
+            ];
+        return applyWidgetChrome([{
+          left: summaryLeft,
+          right: [
+            { t: `${sc.elapsed} · `, c: "fg-dim" },
+            { t: "Alt+Shift+F", c: "fg-accent" },
+            { t: " inspect", c: "fg-dim" }
+          ]
+        }], sc, ch, cols);
+      }
+      // If D6 === "sticky", fall through and render the full DAG / rows!
+    }
+
+    const innerRows = [];
+    const isDagMode = ch.D1 === "adaptive-dag" || ch.D1 === "box-dag";
+
+    // --- TIER 1: COMPACT STRIP ---
+    if (viewMode === "compact") {
+      const headLeft = isDagMode
+        ? [{ t: "Π ", c: "fg-accent bold" }, ...buildStreamlinedCompactDag(sc, ch.D1, cols)]
+        : [{ t: "Π ", c: "fg-accent bold" }, ...buildFlatTopologySegs(sc, ch.D1, cols)];
+
+      const headRight = [
+        { t: sc.round, c: sc.urgent ? "fg-warn bold" : "fg-muted" },
+        { t: ` · ${sc.elapsed} · Alt+F▾`, c: "fg-dim" }
+      ];
+      innerRows.push({ left: headLeft, right: headRight });
+
+      if (sc.urgent && sc.urgentBanner) {
+        innerRows.push({
+          left: [{ t: "▲ ", c: "fg-err bold" }, { t: sc.urgentBanner, c: "fg-warn bold" }],
+          right: [{ t: "Alt+Shift+F respond", c: "fg-accent bold" }],
+          bg: ch.D2 === "shaded" ? "bg-tool-err" : ""
+        });
+      }
+      return applyWidgetChrome(innerRows, sc, ch, cols);
+    }
+
+    // --- TIER 2: EXPANDED DRAWER ---
+    const seats = [...sc.seats];
+    if (ch.D3 === "urgency") {
+      seats.sort((a, b) => a.urgency - b.urgency);
+    }
+
+    // Header row
+    if (ch.D1 === "adaptive-dag") {
+      innerRows.push({
+        left: [
+          { t: "Π ", c: "fg-accent bold" },
+          { t: sc.recipe, c: "fg-text bold" },
+          { t: `  ⛨ ${sc.treeGuard}`, c: "fg-dim" }
+        ],
+        right: [
+          { t: `${sc.round} · ${sc.elapsed}`, c: sc.urgent ? "fg-warn bold" : "fg-muted" },
+          { t: " · Alt+F▴", c: "fg-dim" }
+        ]
+      });
+    } else if (ch.D1 === "box-dag") {
+      if (ch.D2 !== "framed") {
+        innerRows.push({
+          left: [{ t: "Π ", c: "fg-accent bold" }, { t: sc.recipe, c: "fg-text bold" }],
+          right: [{ t: `${sc.round} · ${sc.elapsed} · Alt+F▴`, c: "fg-muted" }]
+        });
+      }
+      innerRows.push(...buildBoxDagCanvasRows(sc, seats, innerW));
+    } else {
+      innerRows.push({
+        left: ch.D2 === "framed"
+          ? buildFlatTopologySegs(sc, ch.D1, cols)
+          : [{ t: "Π ", c: "fg-accent bold" }, ...buildFlatTopologySegs(sc, ch.D1, cols)],
+        right: [{ t: `${sc.round} · ${sc.elapsed} · Alt+F▴`, c: "fg-muted" }]
+      });
+    }
+
+    // Urgent callout banner
+    if (sc.urgent && sc.urgentBanner) {
+      innerRows.push({
+        left: [{ t: "▲ ", c: "fg-err bold" }, { t: sc.urgentBanner, c: "fg-warn bold" }],
+        right: [{ t: "Alt+Shift+F respond", c: "fg-accent bold" }],
+        bg: ch.D2 === "shaded" ? "bg-tool-err" : ""
+      });
+    }
+
+    // Seat rows: either Integrated 2D Fork-Join DAG wires (D1:adaptive-dag) or flat rows
+    if (ch.D1 === "adaptive-dag") {
+      const n = seats.length;
+      const mid = Math.floor((n - 1) / 2);
+      const wideDag = cols >= 94;
+      const upText = sc.upstreamLabel;
+      const upPad = Array.from(upText).length;
+
+      seats.forEach((seat, i) => {
+        let forkSegs;
+        if (wideDag) {
+          const lead = i === mid ? { t: ` ${upText} `, c: "fg-ok bold" } : { t: " ".repeat(upPad + 2) };
+          let wire = "──▶ ";
+          if (n === 2) wire = i === 0 ? "─┬─▶ " : " ╰─▶ ";
+          else if (n > 2) {
+            if (i === 0) wire = " ╭─▶ ";
+            else if (i === n - 1) wire = " ╰─▶ ";
+            else wire = i === mid ? "─┼─▶ " : " ├─▶ ";
+          }
+          forkSegs = [lead, { t: wire, c: "fg-accent" }];
+        } else {
+          // Compact 72-col tree-DAG fork
+          if (i === 0 && n > 1) {
+            innerRows.push({ left: [{ t: ` ${upText}`, c: "fg-ok bold" }, { t: " ──┐", c: "fg-accent" }], right: [] });
+          }
+          const wire = i < n - 1 ? " ├─▶ " : " ╰─▶ ";
+          forkSegs = [{ t: wire, c: "fg-accent" }];
+        }
+
+        const core = formatSeatCore(seat, ch.D3, innerW - 22);
+        let joinSegs = [];
+        if (wideDag) {
+          const downCol = sc.downstreamLabel.startsWith("!") ? "fg-warn bold" : (sc.downstreamLabel.startsWith("✓") ? "fg-ok bold" : "fg-dim");
+          if (n === 1) {
+            joinSegs = [{ t: " ──▶ ", c: "fg-accent" }, { t: sc.downstreamLabel, c: downCol }];
+          } else if (n === 2) {
+            joinSegs = i === 0
+              ? [{ t: " ─┬▶ ", c: "fg-accent" }, { t: sc.downstreamLabel, c: downCol }]
+              : [{ t: " ─╯  " + " ".repeat(Array.from(sc.downstreamLabel).length), c: "fg-accent" }];
+          } else {
+            if (i === 0) joinSegs = [{ t: " ─╮  " + " ".repeat(Array.from(sc.downstreamLabel).length), c: "fg-accent" }];
+            else if (i === mid) joinSegs = [{ t: " ─┼▶ ", c: "fg-accent" }, { t: sc.downstreamLabel, c: downCol }];
+            else if (i === n - 1) joinSegs = [{ t: " ─╯  " + " ".repeat(Array.from(sc.downstreamLabel).length), c: "fg-accent" }];
+            else joinSegs = [{ t: " ─┤  " + " ".repeat(Array.from(sc.downstreamLabel).length), c: "fg-accent" }];
+          }
+        }
+
+        innerRows.push({
+          left: [...forkSegs, ...core.left],
+          right: [...core.right, ...joinSegs]
+        });
+      });
+
+      if (!wideDag) {
+        const downCol = sc.downstreamLabel.startsWith("!") ? "fg-warn bold" : "fg-muted";
+        innerRows.push({
+          left: [{ t: "   ╰──▶ ", c: "fg-accent" }, { t: sc.downstreamLabel, c: downCol }],
+          right: [{ t: "Alt+Shift+F inspect", c: "fg-dim" }]
+        });
+      }
+
+      if (sc.hasRepairLoop) {
+        innerRows.push({
+          left: [
+            { t: wideDag ? `   ▲${"─".repeat(Math.max(4, upPad))} ` : "   ▲─ ", c: "fg-warn" },
+            { t: sc.loopCaption, c: "fg-warn" },
+            { t: " ───╯", c: "fg-warn" }
+          ],
+          right: [{ t: "Alt+Shift+F inspect", c: "fg-dim" }]
+        });
+      } else if (wideDag) {
+        innerRows.push({
+          left: [{ t: " " }],
+          right: [{ t: "Alt+Shift+F inspector · /factory abort", c: "fg-dim" }]
+        });
+      }
+    } else {
+      // Standard rows (used below box-dag, pills, crumb)
+      for (const seat of seats) {
+        const core = formatSeatCore(seat, ch.D3, innerW);
+        innerRows.push({ left: [{ t: " " }, ...core.left], right: core.right });
+      }
+      innerRows.push({
+        left: [{ t: ` ⛨ ${sc.treeGuard}`, c: "fg-dim" }],
+        right: [{ t: "Alt+Shift+F inspector · /factory abort", c: "fg-dim" }]
+      });
+    }
+
+    return applyWidgetChrome(innerRows, sc, ch, cols);
+  }
+
+  // Build Tier 3 Full Overlay Inspector (D4: split vs tabs)
+  function buildOverlayRows(sc, cfg, cols) {
+    const ch = cfg.choices;
+    const rows = [];
+    const innerW = Math.max(20, cols - 4);
+    const borderCol = sc.urgent ? "fg-warn" : "fg-borderAccent";
+
+    const title = ` Π pi-factory Inspector · ${sc.recipe} (${sc.runId}) `;
+    const right = ` ${sc.round} · ${sc.elapsed} `;
+    const fill = Math.max(1, cols - 2 - Array.from(title).length - Array.from(right).length);
+    rows.push(renderSegs([
+      { t: "╭", c: borderCol },
+      { t: title, c: "fg-text bold" },
+      { t: "─".repeat(fill), c: borderCol },
+      { t: right, c: "fg-muted" },
+      { t: "╮", c: borderCol }
+    ], cols));
+
+    const wrapSide = (segs, bg = "", clickIdx = null) => renderSegs(
+      [{ t: "│ ", c: borderCol }, ...clipSegsToWidth(segs, innerW), { t: " │", c: borderCol }],
+      cols, bg, clickIdx !== null ? "clickable" : "", clickIdx
+    );
+
+    const idx = Math.min(state.selectedNodeIdx, sc.seats.length - 1);
+    const sel = sc.seats[idx];
+
+    if (ch.D4 === "tabs" || cols < 86) {
+      rows.push(wrapSide([
+        { t: " [1:DAG & Verdicts] ", c: "fg-accent bold" },
+        { t: " 2:RPC JSONL Stream  3:Frozen Run Packet  4:Git SHA256 ", c: "fg-dim" }
+      ]));
+      rows.push(wrapSide([{ t: "─".repeat(innerW), c: "fg-dim" }]));
+
+      sc.seats.forEach((s, i) => {
+        const active = i === idx;
+        rows.push(wrapSide([
+          { t: active ? "▸ " : "  ", c: "fg-accent bold" },
+          { t: `${s.name} `, c: active ? "fg-text bold" : "fg-muted" },
+          { t: `[${s.family} · ${s.turn} · ${s.tokens}] `, c: "fg-dim" },
+          { t: `${s.epistemic} `, c: s.state === "urgent" ? "fg-warn bold" : "fg-ok" },
+          { t: `— ${s.verdict}`, c: "fg-accent" }
+        ], active ? "bg-selected" : "", i));
+      });
+
+      rows.push(wrapSide([{ t: "" }]));
+      rows.push(wrapSide([{ t: `Selected: ${sel.name} (${sel.family}) — Findings & Live RPC Tail:`, c: "fg-warn bold" }]));
+      for (const f of sel.findings) {
+        rows.push(wrapSide([
+          { t: `  [${f.sev}] `, c: f.sev.includes("P1") || f.sev.includes("CLASH") || f.sev.includes("QUOTA") ? "fg-err bold" : "fg-ok bold" },
+          { t: f.text, c: "fg-text" }
+        ]));
+      }
+      for (const j of sel.journal.slice(-3)) {
+        rows.push(wrapSide([{ t: `  │ ${j}`, c: "fg-muted" }]));
+      }
+    } else {
+      const leftW = Math.max(30, Math.floor((innerW - 3) * 0.38));
+      const rightW = Math.max(24, innerW - leftW - 3);
+
+      const leftPane = [
+        [{ t: "DAG Nodes / Seats (click or ↑/↓)", c: "fg-accent bold" }],
+        [{ t: `${sc.upstreamLabel} ──┬──▶`, c: "fg-ok" }],
+        ...sc.seats.map((s, i) => {
+          const isSel = i === idx;
+          const ic = seatIcon(s);
+          const branch = i < sc.seats.length - 1 ? " ├─ " : " ╰─ ";
+          return {
+            isSel,
+            clickIdx: i,
+            segs: [
+              { t: isSel ? "▸" : " ", c: "fg-accent bold" },
+              { t: branch, c: "fg-dim" },
+              { t: `${ic.g} `, c: ic.c },
+              { t: clipPlain(s.name, leftW - 14), c: isSel ? "fg-text bold" : "fg-text" },
+              { t: ` ${s.turn}`, c: "fg-dim" }
+            ]
+          };
+        }),
+        [{ t: `    ╰──▶ ${sc.downstreamLabel}`, c: sc.urgent ? "fg-warn bold" : "fg-muted" }],
+        [{ t: "" }],
+        [{ t: `⛨ ${clipPlain(sc.treeGuard, leftW - 3)}`, c: "fg-dim" }]
+      ];
+
+      const rightPane = [
+        [{ t: `${sel.name} `, c: "fg-text bold" }, { t: `· ${sel.family} · ${sel.epistemic}`, c: "fg-accent" }],
+        [{ t: `Verdict: ${sel.verdict} · Tokens: ${sel.tokens} · Elapsed: ${sel.elapsed}`, c: "fg-muted" }],
+        [{ t: "─".repeat(rightW), c: "fg-dim" }],
+        [{ t: "Findings / Rulings (P0/P1 block · P2/NIT notes only):", c: "fg-warn bold" }],
+        ...sel.findings.map(f => ([
+          { t: `[${f.sev}] `, c: f.sev.includes("P1") || f.sev.includes("CLASH") || f.sev.includes("QUOTA") ? "fg-err bold" : "fg-ok bold" },
+          { t: f.text, c: "fg-text" }
+        ])),
+        [{ t: "" }],
+        [{ t: "Live Pi RPC JSONL Event Tail:", c: "fg-blue bold" }],
+        ...sel.journal.map(j => ([{ t: `› ${j}`, c: "fg-muted" }]))
+      ];
+
+      const totalRows = Math.max(leftPane.length, rightPane.length, 9);
+      for (let r = 0; r < totalRows; r++) {
+        const lEntry = leftPane[r];
+        const lSegs = Array.isArray(lEntry) ? lEntry : (lEntry ? lEntry.segs : []);
+        const clickIdx = lEntry && !Array.isArray(lEntry) ? lEntry.clickIdx : null;
+        const isSel = lEntry && !Array.isArray(lEntry) && lEntry.isSel;
+        const styledLeft = clipSegsToWidth(lSegs, leftW).map(s => ({
+          t: s.t,
+          c: isSel ? `${s.c || ""} bg-selected`.trim() : s.c
+        }));
+        const rSegs = rightPane[r] || [];
+        rows.push(wrapSide([...styledLeft, { t: " │ ", c: "fg-dim" }, ...rSegs], "", clickIdx));
+      }
+    }
+
+    rows.push(wrapSide([{ t: "─".repeat(innerW), c: "fg-dim" }]));
+    rows.push(wrapSide([
+      { t: "↑/↓", c: "fg-accent" }, { t: " select · ", c: "fg-dim" },
+      { t: "Enter", c: "fg-accent" }, { t: " rule/approve · ", c: "fg-dim" },
+      { t: "S", c: "fg-accent" }, { t: " steer RPC · ", c: "fg-dim" },
+      { t: "E", c: "fg-accent" }, { t: " CLI fallback · ", c: "fg-dim" },
+      { t: "T", c: "fg-accent" }, { t: " tmux pane · ", c: "fg-dim" },
+      { t: "Esc", c: "fg-accent" }, { t: " close", c: "fg-dim" }
+    ]));
+    rows.push(renderSegs([{ t: "╰" + "─".repeat(Math.max(0, cols - 2)) + "╯", c: borderCol }], cols));
+    return rows;
+  }
+
+  // Build View 4: Pre-Launch Alignment ("Launch Grill")
+  function buildLaunchRows(sc, cfg, cols) {
+    const d5 = cfg.choices.D5;
+    const rows = [];
+    const innerW = Math.max(20, cols - 4);
+    const wrap = (segs, bg = "") => renderSegs(
+      [{ t: "│ ", c: "fg-borderAccent" }, ...clipSegsToWidth(segs, innerW), { t: " │", c: "fg-borderAccent" }],
+      cols, bg
+    );
+
+    const topTitle = d5 === "hybrid"
+      ? " Π Launch Alignment (1/2) — Inferred from Session + Dirty Tree "
+      : " Π /factory Launch Matrix — All-in-One Recipe & Lens Composer ";
+    rows.push(renderSegs([
+      { t: "╭", c: "fg-borderAccent" },
+      { t: topTitle, c: "fg-text bold" },
+      { t: "─".repeat(Math.max(1, cols - 2 - Array.from(topTitle).length)), c: "fg-borderAccent" },
+      { t: "╮", c: "fg-borderAccent" }
+    ], cols));
+
+    if (d5 === "hybrid") {
+      rows.push(wrap([
+        { t: "Inferred Scope:  ", c: "fg-accent bold" },
+        { t: "4 dirty/branch files in extensions/pi-cockpit/ (+312/-48 LoC) · dirty-tree SHA256 lock", c: "fg-muted" }
+      ]));
+      rows.push(wrap([
+        { t: "Composed DAG:    ", c: "fg-accent bold" },
+        { t: "JIT Recon ──┬▶ { Sol 6.2 (Correctness) │ Neon 4 (Security/Boundary) } ──┴▶ Verdict", c: "fg-ok" }
+      ]));
+      rows.push(wrap([{ t: "─".repeat(innerW), c: "fg-dim" }]));
+      rows.push(wrap([{ t: "Q1: Which specialist review lineup & repair policy should run?", c: "fg-text bold" }]));
+      rows.push(wrap([{ t: "▸ 1. Launch 2 Inferred Specialists · Report Only (Recommended)", c: "fg-ok bold" }], "bg-selected"));
+      rows.push(wrap([{ t: "     Sol 6.2 (Correctness/Test-Honesty) + Gemini 4 Neon (Security, flock & gittrust)", c: "fg-muted" }], "bg-selected"));
+      rows.push(wrap([{ t: "  2. Launch 3 Specialists (+ Opus 5.5 TUI Width/UX) · Report Only", c: "fg-text" }]));
+      rows.push(wrap([{ t: "  3. Launch 2 Specialists ⇄ Auto-Repair Loop (Block on P0/P1 · max 2 delta rounds)", c: "fg-text" }]));
+      rows.push(wrap([{ t: "  4. Add custom focus / watch-out or change seat count…", c: "fg-muted" }]));
+      rows.push(wrap([{ t: "─".repeat(innerW), c: "fg-dim" }]));
+      rows.push(wrap([
+        { t: "Enter", c: "fg-accent" }, { t: " launch in 1 key · ", c: "fg-dim" },
+        { t: "↑/↓", c: "fg-accent" }, { t: " select · ", c: "fg-dim" },
+        { t: "Esc", c: "fg-accent" }, { t: " stay solo (0x coordination tax)", c: "fg-dim" }
+      ]));
+    } else {
+      rows.push(wrap([
+        { t: "DAG Blocks: ", c: "fg-muted" },
+        { t: "[x] JIT Recon  ──▶  [ ] Council  ──▶  [ ] Build  ──▶  [x] Review Team  ──▶  [ ] Smoke", c: "fg-text bold" }
+      ]));
+      rows.push(wrap([
+        { t: "Git Scope:  ", c: "fg-muted" },
+        { t: "(•) Dirty + HEAD diff (4 files)   ( ) Branch main...HEAD   ( ) Custom globs", c: "fg-text" }
+      ]));
+      rows.push(wrap([
+        { t: "Specialists:", c: "fg-muted" },
+        { t: " [x] Correctness (gpt-6.2-sol)  [x] Security/Git (gemini-4-neon)  [x] TUI/UX (opus-5-5)", c: "fg-accent" }
+      ], "bg-selected"));
+      rows.push(wrap([
+        { t: "Loop Rules: ", c: "fg-muted" },
+        { t: "Mode: [Report Only ▾]   Severity: [P0/P1 block · P2/Nit notes ▾]   Max Repairs: [2 ▾]", c: "fg-text" }
+      ]));
+      rows.push(wrap([
+        { t: "Watch-outs: ", c: "fg-muted" },
+        { t: "check setFooter race with pi-usage and .git worktree file traversal█", c: "fg-var" }
+      ]));
+      rows.push(wrap([{ t: "─".repeat(innerW), c: "fg-dim" }]));
+      rows.push(wrap([
+        { t: "Space", c: "fg-accent" }, { t: " toggle · ", c: "fg-dim" },
+        { t: "Tab", c: "fg-accent" }, { t: " next field · ", c: "fg-dim" },
+        { t: "Ctrl+Enter", c: "fg-ok bold" }, { t: " freeze Run Packet & launch · ", c: "fg-dim" },
+        { t: "Esc", c: "fg-accent" }, { t: " cancel", c: "fg-dim" }
+      ]));
+    }
+
+    rows.push(renderSegs([{ t: "╰" + "─".repeat(Math.max(0, cols - 2)) + "╯", c: "fg-borderAccent" }], cols));
+    return rows;
+  }
+
+  function renderTerminalHTML(cfg) {
+    const cols = cfg.cols;
+    const sc = SCENARIOS[cfg.scenario];
+    const rows = [];
+
+    // Sample recent chat context above widget
+    rows.push(renderSegs([{ t: ` ${sc.userPrompt}`, c: "fg-text" }], cols, "bg-user"));
+    rows.push(renderSegs([
+      { t: " ✓ ast-grep ", c: "fg-ok bold" },
+      { t: "outline · 0.38s · Run Packet frozen (verbatim prompt + file SHA256 digests)", c: "fg-muted" }
+    ], cols, "bg-tool-ok"));
+
+    if (cfg.view === "overlay") {
+      rows.push(renderSegs([{ t: "" }], cols));
+      rows.push(...buildOverlayRows(sc, cfg, cols));
+    } else if (cfg.view === "launch") {
+      rows.push(renderSegs([{ t: "" }], cols));
+      rows.push(...buildLaunchRows(sc, cfg, cols));
+    } else {
+      // Exact Pi 1.10.0 widgetContainerAbove leadingSpacer = true
+      rows.push(renderSegs([{ t: "" }], cols));
+
+      if (cfg.coexistSubagents) {
+        const subTitle = "╭─ Subagents ";
+        const subRight = " 1 running ─╮";
+        const subFill = Math.max(1, cols - Array.from(subTitle).length - Array.from(subRight).length);
+        rows.push(renderSegs([{ t: subTitle, c: "fg-dim" }, { t: "─".repeat(subFill), c: "fg-dim" }, { t: subRight, c: "fg-dim" }], cols));
+        rows.push(renderSegs(joinLeftRight(
+          [{ t: "│ ", c: "fg-dim" }, { t: "● 01:14  docs-scout (scout)", c: "fg-muted" }],
+          [{ t: "active (web_fetch 4s)", c: "fg-dim" }, { t: " │", c: "fg-dim" }],
+          cols
+        ), cols));
+        rows.push(renderSegs([{ t: "╰" + "─".repeat(Math.max(0, cols - 2)) + "╯", c: "fg-dim" }], cols));
+      }
+
+      rows.push(...buildWidgetRows(sc, cfg, cols, cfg.view));
+
+      if (cfg.choices.G1 === "spacer") {
+        rows.push(renderSegs([{ t: "" }], cols));
+      }
+    }
+
+    // Flush Pi 1.10.0 Editor
+    rows.push(renderSegs([{ t: "─".repeat(cols), c: "fg-think" }], cols));
+    rows.push(renderSegs([
+      { t: " ", c: "fg-text" },
+      { t: " ", c: "cursor-cell" },
+      { t: "  Type a message while pi-factory runs, or press Alt+F / Alt+Shift+F…", c: "fg-dim" }
+    ], cols));
+    rows.push(renderSegs([{ t: "─".repeat(cols), c: "fg-think" }], cols));
+
+    // Flush pi-cockpit 2-row footer underneath
+    const fBg = cfg.cockpitShaded ? "bg-pending" : "";
+    rows.push(renderSegs(joinLeftRight(
+      [
+        { t: " ~/Projects/", c: "fg-dim" },
+        { t: "pi-factory", c: "fg-text bold" },
+        { t: " │ ", c: "fg-dim" },
+        { t: "⎇ main", c: "fg-ok" },
+        { t: " +1 ±3", c: "fg-warn" },
+        { t: " │ ", c: "fg-dim" },
+        { t: `Π ${sc.runId}`, c: "fg-accent" }
+      ],
+      [
+        { t: "sitting 36m", c: "fg-dim" },
+        { t: " │ ", c: "fg-dim" },
+        { t: "gemini-4-carbon", c: "fg-text" },
+        { t: " · ", c: "fg-dim" },
+        { t: "high ", c: "fg-think" }
+      ],
+      cols
+    ), cols, fBg));
+
+    rows.push(renderSegs(joinLeftRight(
+      [
+        { t: " ▰▰▱▱▱▱", c: "fg-ok" },
+        { t: " 124k/984k (13%)", c: "fg-muted" },
+        { t: " │ ", c: "fg-dim" },
+        { t: "⚡~1m 96% hit", c: "fg-ok" }
+      ],
+      [{ t: "codex 5h:18% · claude 5h:34% · ultra:ok ", c: "fg-muted" }],
+      cols
+    ), cols, fBg));
+
+    return rows.join("");
+  }
+
+  function formatSpecString(choices) {
+    return Object.entries(choices).map(([k, v]) => `${k}:${v}`).join(" | ");
+  }
+
+  let toastTimer = null;
+  function flashChange(msg) {
+    const toast = document.getElementById("changeToast");
+    const shell = document.getElementById("liveShell");
+    toast.textContent = msg;
+    toast.classList.add("visible");
+    shell.classList.add("flash");
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      toast.classList.remove("visible");
+      shell.classList.remove("flash");
+    }, 1700);
+  }
+
+  function renderDecisionCards() {
+    const grid = document.getElementById("decisionsGrid");
+    grid.innerHTML = DECISIONS.map(d => {
+      const cur = state.choices[d.id];
+      const onThisSurface = d.targetViews.includes(state.view) && (!d.targetScenario || state.scenario === d.targetScenario);
+      const tierSubbar = d.hasTierToggle ? `
+        <div class="d-subbar">
+          <span style="font-size:11px;color:var(--pi-dim);">Preview D1 on:</span>
+          <button class="mini-view-btn ${state.view === "drawer" ? "on" : ""}" data-quick-view="drawer">Expanded 2D DAG</button>
+          <button class="mini-view-btn ${state.view === "compact" ? "on" : ""}" data-quick-view="compact">Compact Streamlined Chain</button>
+        </div>
+      ` : "";
+      const opts = d.options.map(o => {
+        const sel = cur === o.val;
+        return `
+          <div class="d-opt ${sel ? "selected" : ""}" data-did="${d.id}" data-val="${o.val}">
+            <span class="d-radio">${sel ? "(•)" : "( )"}</span>
+            <div class="d-opt-body">
+              <span class="d-opt-label">${esc(o.label)}${o.rec ? '<span class="d-opt-rec">(Recommended)</span>' : ""}</span>
+              <span class="d-opt-note">${esc(o.note)}</span>
+            </div>
+          </div>
+        `;
+      }).join("");
+      return `
+        <div class="d-card ${onThisSurface ? "active-surface-card" : ""}">
+          <div class="d-head">
+            <span class="d-title"><span class="d-id">${d.id}</span> · ${esc(d.title)}</span>
+            <span class="pill-surface-tag">${esc(d.surfaceLabel)}</span>
+          </div>
+          <p class="d-desc">${esc(d.desc)}</p>
+          ${tierSubbar}
+          <div class="d-opts">${opts}</div>
+        </div>
+      `;
+    }).join("");
+  }
+
+  function updateAll() {
+    document.getElementById("specInput").value = formatSpecString(state.choices);
+    document.getElementById("widthSlider").value = state.cols;
+    document.getElementById("widthVal").textContent = `${state.cols}c`;
+    document.getElementById("liveChromeRight").textContent = `${state.cols} cols · ${state.view} · ${state.scenario}`;
+
+    document.querySelectorAll("#viewBar .chip").forEach(el => {
+      el.classList.toggle("active", el.dataset.view === state.view);
+    });
+    document.querySelectorAll("#scenarioBar .chip").forEach(el => {
+      el.classList.toggle("active", el.dataset.sc === state.scenario);
+    });
+    document.querySelectorAll(".width-ctrl .chip").forEach(el => {
+      el.classList.toggle("active", Number(el.dataset.w) === state.cols);
+    });
+
+    document.getElementById("liveScreen").innerHTML = renderTerminalHTML({
+      view: state.view,
+      scenario: state.scenario,
+      cols: state.cols,
+      coexistSubagents: state.coexistSubagents,
+      cockpitShaded: state.cockpitShaded,
+      choices: state.choices
+    });
+
+    const stageGrid = document.getElementById("stageGrid");
+    const pinnedCol = document.getElementById("pinnedCol");
+    const liveBadge = document.getElementById("liveBadge");
+    const pinBtn = document.getElementById("pinCompareBtn");
+
+    if (state.pinned) {
+      stageGrid.classList.add("compare-mode");
+      pinnedCol.style.display = "flex";
+      liveBadge.style.display = "inline-block";
+      pinBtn.classList.add("active");
+      pinBtn.textContent = "Update Pin (A)";
+      document.getElementById("pinnedLabel").textContent = formatSpecString(state.pinned);
+      document.getElementById("pinnedChromeTitle").textContent = `Pinned A · ${state.cols}c · ${state.view}`;
+      document.getElementById("pinnedScreen").innerHTML = renderTerminalHTML({
+        view: state.view,
+        scenario: state.scenario,
+        cols: state.cols,
+        coexistSubagents: state.coexistSubagents,
+        cockpitShaded: state.cockpitShaded,
+        choices: state.pinned
+      });
+    } else {
+      stageGrid.classList.remove("compare-mode");
+      pinnedCol.style.display = "none";
+      liveBadge.style.display = "none";
+      pinBtn.classList.remove("active");
+      pinBtn.textContent = "Pin A/B Compare";
+    }
+
+    renderDecisionCards();
+  }
+
+  // Event listeners
+  document.getElementById("viewBar").addEventListener("click", e => {
+    const chip = e.target.closest(".chip[data-view]");
+    if (!chip) return;
+    state.view = chip.dataset.view;
+    updateAll();
+  });
+
+  document.getElementById("scenarioBar").addEventListener("click", e => {
+    const chip = e.target.closest(".chip[data-sc]");
+    if (!chip) return;
+    state.scenario = chip.dataset.sc;
+    state.selectedNodeIdx = 0;
+    updateAll();
+  });
+
+  document.querySelector(".width-ctrl").addEventListener("click", e => {
+    const chip = e.target.closest(".chip[data-w]");
+    if (!chip) return;
+    state.cols = Number(chip.dataset.w);
+    updateAll();
+  });
+
+  document.getElementById("widthSlider").addEventListener("input", e => {
+    state.cols = Number(e.target.value);
+    updateAll();
+  });
+
+  document.getElementById("unstickToggle").addEventListener("change", e => {
+    document.querySelector(".sticky-top").style.position = e.target.checked ? "static" : "sticky";
+  });
+
+  document.getElementById("coexistSubagents").addEventListener("change", e => {
+    state.coexistSubagents = e.target.checked;
+    updateAll();
+  });
+
+  document.getElementById("cockpitShaded").addEventListener("change", e => {
+    state.cockpitShaded = e.target.checked;
+    updateAll();
+  });
+
+  // Smart click handler on D1..G1: updates choice AND auto-switches surface/scenario so change is ALWAYS visible!
+  document.getElementById("decisionsGrid").addEventListener("click", e => {
+    const qv = e.target.closest("[data-quick-view]");
+    if (qv) {
+      state.view = qv.dataset.quickView;
+      updateAll();
+      flashChange(`Switched surface → ${state.view}`);
+      return;
+    }
+
+    const opt = e.target.closest(".d-opt");
+    if (!opt) return;
+    const did = opt.dataset.did;
+    const val = opt.dataset.val;
+    state.choices[did] = val;
+
+    const meta = DECISIONS.find(d => d.id === did);
+    let note = `${did}:${val}`;
+    if (meta) {
+      if (meta.targetScenario && state.scenario !== meta.targetScenario) {
+        state.scenario = meta.targetScenario;
+        state.selectedNodeIdx = 0;
+        note += ` → switched to ${state.scenario}`;
+      } else if (!meta.targetScenario && state.scenario === "S6" && did !== "D6" && state.choices.D6 !== "sticky") {
+        // If user was on S6 (collapsed 1-line summary) and clicks D1/D2/D3, switch back to S1 so rows are visible!
+        state.scenario = "S1";
+        state.selectedNodeIdx = 0;
+        note += ` → switched to S1 (live run)`;
+      }
+      if (!meta.targetViews.includes(state.view)) {
+        state.view = meta.targetViews[0];
+        note += ` → switched to ${state.view}`;
+      }
+    }
+
+    updateAll();
+    flashChange(`Applied ${note}`);
+  });
+
+  document.getElementById("liveScreen").addEventListener("click", e => {
+    const row = e.target.closest("[data-node-idx]");
+    if (!row) return;
+    state.selectedNodeIdx = Number(row.dataset.nodeIdx);
+    updateAll();
+  });
+
+  document.getElementById("pinCompareBtn").addEventListener("click", () => {
+    state.pinned = { ...state.choices };
+    updateAll();
+    flashChange("Pinned current config as (A)");
+  });
+
+  document.getElementById("clearPinBtn").addEventListener("click", () => {
+    state.pinned = null;
+    updateAll();
+  });
+
+  document.getElementById("resetRecBtn").addEventListener("click", () => {
+    DECISIONS.forEach(d => {
+      const rec = d.options.find(o => o.rec) || d.options[0];
+      state.choices[d.id] = rec.val;
+    });
+    updateAll();
+    flashChange("Reset to Recommended");
+  });
+
+  const specInput = document.getElementById("specInput");
+  specInput.addEventListener("click", () => specInput.select());
+
+  document.getElementById("copyBtn").addEventListener("click", async () => {
+    const text = formatSpecString(state.choices);
+    const btn = document.getElementById("copyBtn");
+    let ok = false;
+    if (navigator.clipboard && window.isSecureContext) {
+      try { await navigator.clipboard.writeText(text); ok = true; } catch {}
+    }
+    if (!ok) {
+      specInput.value = text;
+      specInput.focus();
+      specInput.select();
+      try { ok = document.execCommand("copy"); } catch {}
+    }
+    btn.textContent = ok ? "Copied! Paste into Pi" : "Selected — Press Ctrl/Cmd+C";
+    btn.classList.add("active");
+    setTimeout(() => {
+      btn.textContent = "Copy TUI Spec";
+      btn.classList.remove("active");
+    }, 2200);
+  });
+
+  window.addEventListener("keydown", e => {
+    if (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA") return;
+    if (e.altKey && (e.key === "f" || e.key === "F")) {
+      e.preventDefault();
+      if (e.shiftKey) state.view = state.view === "overlay" ? "drawer" : "overlay";
+      else state.view = state.view === "compact" ? "drawer" : "compact";
+      updateAll();
+    } else if (e.key === "1") { state.view = "drawer"; updateAll(); }
+    else if (e.key === "2") { state.view = "compact"; updateAll(); }
+    else if (e.key === "3") { state.view = "overlay"; updateAll(); }
+    else if (e.key === "4") { state.view = "launch"; updateAll(); }
+    else if (state.view === "overlay" && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+      e.preventDefault();
+      const len = SCENARIOS[state.scenario].seats.length;
+      state.selectedNodeIdx = (state.selectedNodeIdx + (e.key === "ArrowDown" ? 1 : -1) + len) % len;
+      updateAll();
+    }
+  });
+
+  updateAll();
+})();
+</script>
+</body>
+</html>
