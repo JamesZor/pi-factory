@@ -492,11 +492,37 @@ export async function treeDiff(cwd: string, fromTree: string, toTree: string): P
 	return { diff: capText(`$ git diff ${fromTree.slice(0, 12)} ${toTree.slice(0, 12)}\n${d.stdout.trim() || "(empty)"}`), paths };
 }
 
-/** Full-scope snapshot for review_only Round 1: status + exact patch of HEAD tree → working-tree snapshot. */
-export async function scopeDiff(cwd: string, tmpDir: string): Promise<{ text: string; tree: string }> {
+/** Tree object of an explicit base commit (fails closed when it does not resolve to a commit). */
+export async function commitTree(cwd: string, rev: string): Promise<string> {
+	const root = await gitTopLevel(cwd);
+	if (!rev || rev.startsWith("-")) throw new Error(`invalid review base: ${JSON.stringify(rev)}`);
+	const r = await git(root, ["rev-parse", "--verify", "-q", "--end-of-options", `${rev}^{commit}^{tree}`]);
+	if (r.code !== 0 || !r.stdout.trim()) throw new Error(`review base ${JSON.stringify(rev)} does not resolve to a commit`);
+	return r.stdout.trim();
+}
+
+/**
+ * Full-scope snapshot for review_only Round 1: status + exact patch of `<base>` tree → working-tree snapshot.
+ * `base` defaults to HEAD; an explicit base (e.g. the HEAD~1 commit confirmed in the launcher on a clean tree)
+ * makes the reviewed patch exactly the comparison the user confirmed.
+ */
+export async function scopeDiff(cwd: string, tmpDir: string, base?: string, target?: string): Promise<{ text: string; tree: string }> {
 	const root = await gitTopLevel(cwd);
 	const status = await git(root, ["status", "--porcelain=v1", "-uall"]);
-	const tree = await snapshotTree(root, tmpDir);
-	const { diff } = await treeDiff(root, await headTree(root), tree);
-	return { text: capText(`$ git status --porcelain\n${status.stdout.trim() || "(clean)"}\n\n${diff}`), tree };
+	const cleanNow = status.code === 0 && !status.stdout.trim();
+	// If review_only runs on a clean checkout without an explicit base, default to HEAD~1 (if present) so the last commit is reviewed instead of an empty diff.
+	let effectiveBase = base;
+	if (!effectiveBase && !target && cleanNow) {
+		const prev = await git(root, ["rev-parse", "--verify", "-q", "HEAD~1^{commit}"]);
+		if (prev.code === 0 && /^[0-9a-f]{40,64}$/.test(prev.stdout.trim())) {
+			effectiveBase = prev.stdout.trim();
+		}
+	}
+	const baseTree = effectiveBase ? await commitTree(root, effectiveBase) : await headTree(root);
+	const tree = target ? await commitTree(root, target) : await snapshotTree(root, tmpDir);
+	const { diff } = await treeDiff(root, baseTree, tree);
+	const label = effectiveBase
+		? `Review base: ${effectiveBase} → ${target ? `pinned commit ${target}` : "working tree (includes commits since the base)"}\n`
+		: "";
+	return { text: capText(`${label}$ git status --porcelain\n${status.stdout.trim() || "(clean)"}\n\n${diff}`), tree };
 }

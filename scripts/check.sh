@@ -63,4 +63,4 @@ if [[ ${#TEST_FILES[@]} -eq 0 ]]; then
   echo "ERROR: No tests/*.test.ts files found" >&2
   exit 1
 fi
-node --import ./tests/_pi-loader.mjs --test "${TEST_FILES[@]}"
+node --import ./tests/_pi-loader.mjs --test --test-timeout=30000 "${TEST_FILES[@]}"

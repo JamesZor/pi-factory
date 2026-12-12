@@ -4,8 +4,10 @@
  * Registers:
  *  - "pi-factory" aboveEditor widget (D1:box-dag | D2:topbar | D3:urgency | D6:sticky | G1:spacer),
  *  - alt+w: drawer → compact → hidden (auto-pops drawer on needs_you; alt+f is Pi's cursorWordRight),
- *  - /factory [status|surface <mode>|clear|abort],
+ *  - /factory [launch|review [notes]|build [notes]|status|surface <mode>|clear|abort]
+ *    (bare /factory opens the D5:hybrid launcher, or shows status while a run is active),
  *  - factory_run tool (background by default; completion is steered back via pi.sendMessage),
+ *  - factory_propose tool (agent-recommended recipe → TUI pre-launch alignment → background run),
  *  - factory_status tool (status | abort | clear).
  * Cleans up child processes and the widget refresh interval on session_shutdown.
  */
@@ -19,11 +21,26 @@ import { Type } from "typebox";
 
 import { FactoryEngine, type FactoryRunInput, summarizeState } from "./engine.ts";
 import { PiRpcRunner, signalGroup } from "./runners/pi-rpc.ts";
-import { SURFACE_MODES, type AgentRunner, type FactoryResult, type FactoryState, type SurfaceMode, type WidgetView } from "./types.ts";
+import { SURFACE_MODES, type AgentRunner, type FactoryMode, type FactoryResult, type FactoryState, type LaunchSeed, type SurfaceMode, type WidgetView } from "./types.ts";
+import { sanitizeLine, sanitizeText } from "./sanitize.ts";
+import { type AlignResult, type LauncherContext, alignAndBuildRunInput } from "./ui/launcher.ts";
 import { type WidgetTheme, renderFactoryWidget } from "./ui/widget.ts";
 
 export const WIDGET_KEY = "pi-factory";
 const REFRESH_MS = 1000;
+
+/**
+ * Split `/factory` args into the subcommand and its VERBATIM payload. Pi passes everything after
+ * `/factory ` unchanged; only leading whitespace before the subcommand, the subcommand itself, and exactly
+ * ONE separator character are consumed — indentation and trailing whitespace inside the notes survive.
+ */
+export function parseFactoryArgs(args: string): { sub: string; payload: string } {
+	const m = /^\s*(\S+)/.exec(args);
+	if (!m) return { sub: "", payload: "" };
+	const after = args.slice(m[0].length);
+	const payload = after.length > 0 && /\s/.test(after[0]) ? after.slice(after.startsWith("\r\n") ? 2 : 1) : after;
+	return { sub: m[1], payload };
+}
 
 export interface PiFactoryOptions {
 	/** Override the agent runner (tests). */
@@ -44,6 +61,26 @@ const RunParams = Type.Object({
 	),
 	maxRepairs: Type.Optional(Type.Number({ description: "Max repair rounds before NEEDS YOU (default 2)." })),
 	background: Type.Optional(Type.Boolean({ description: "Run in the background (default true); a summary message arrives on completion." })),
+	autoRecon: Type.Optional(
+		Type.Boolean({ description: "Run the <1s JIT structural recon seat to build the context card (default: true when contextCard is omitted; false disables)." }),
+	),
+	reviewBase: Type.Optional(
+		Type.String({ description: "review_only: optional base git revision to diff from (e.g. HEAD~1 or main; auto-defaults to HEAD~1 when working tree is clean)." }),
+	),
+});
+
+const ProposeParams = Type.Object({
+	recommendedRecipe: StringEnum(["solo", "review_only", "build_review"] as const, {
+		description: "solo: stay single-agent (0x tax). review_only: read-only cross-family review. build_review: builder → gate → reviewers ⇄ repair.",
+	}),
+	task: Type.String({ description: "The user's task, VERBATIM (never paraphrased)." }),
+	reason: Type.String({ description: "One-sentence coordination-tax rationale for the recommendation." }),
+	estimatedTax: Type.String({ description: 'Estimated coordination tax, e.g. "~2.1x tokens, 2 parallel read-only lenses".' }),
+	lenses: Type.Optional(Type.Array(Type.String(), { description: 'Proposed reviewer lenses ("correctness", "security", "name=provider/model").' })),
+	owns: Type.Optional(Type.Array(Type.String(), { description: "build_review: Owns: path patterns the builder may change." })),
+	checkCommand: Type.Optional(Type.String({ description: "build_review: mechanical check command that must exit 0." })),
+	builderModel: Type.Optional(Type.String({ description: "provider/model for the builder." })),
+	maxRepairs: Type.Optional(Type.Number({ description: "Max repair rounds before NEEDS YOU (default 2)." })),
 });
 
 const StatusParams = Type.Object({
@@ -55,6 +92,10 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 	// Headless children spawned by pi-factory must never register pi-factory again (no recursion).
 	if (process.env.PI_FACTORY_CHILD === "1") return;
 	let disposed = false;
+	/** Bumped on every session_start/session_shutdown: async work started in one session never acts in another. */
+	let epoch = 0;
+	/** Aborted on session_shutdown: cancels in-flight recon/modals of launcher alignments. */
+	let sessionAbort = new AbortController();
 	let ctxRef: ExtensionContext | undefined;
 	let state: FactoryState | undefined;
 	let lastResult: FactoryResult | undefined;
@@ -171,7 +212,7 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 
 	function statusText(): string {
 		if (!state) return "pi-factory: no run in this session.";
-		return summarizeState(state);
+		return sanitizeText(summarizeState(state));
 	}
 
 	/** SIGTERM each child's process group, escalating to SIGKILL after 1000ms (timer cleared on exit). */
@@ -199,6 +240,8 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 	 * run cannot start in between and stale engines can never write state/widgets/messages.
 	 */
 	function startRun(input: FactoryRunInput): { engine: FactoryEngine; promise: Promise<FactoryResult>; isCurrent: () => boolean; finish: () => void } {
+		// Invariant: no engine (and so no child process) is ever created for a disposed session.
+		if (disposed) throw new Error("session has ended; refusing to start a run");
 		const holder: { e?: FactoryEngine } = {};
 		const isCurrent = () => !disposed && holder.e !== undefined && engine === holder.e;
 		const e = new FactoryEngine(
@@ -237,14 +280,121 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 		return { engine: e, promise, isCurrent, finish };
 	}
 
+	/** Background completion: steer the summary (or crash notice) back into the session, then release. */
+	function steerOnCompletion(started: ReturnType<typeof startRun>): void {
+		const { engine: e, promise, isCurrent, finish } = started;
+		promise.then(
+			(res) => {
+				try {
+					if (isCurrent()) pi.sendMessage({ customType: "pi-factory", content: sanitizeText(res.summary), display: true, details: res }, { triggerTurn: true, deliverAs: "steer" });
+				} catch {
+					// session gone
+				} finally {
+					finish();
+				}
+			},
+			(err: unknown) => {
+				try {
+					if (isCurrent()) {
+						pi.sendMessage(
+							{ customType: "pi-factory", content: sanitizeText(`pi-factory run ${e.state.runId} crashed: ${(err as Error)?.message ?? String(err)}`), display: true, details: { runId: e.state.runId } },
+							{ triggerTurn: true, deliverAs: "steer" },
+						);
+					}
+				} catch {
+					// ignore
+				} finally {
+					finish();
+				}
+			},
+		);
+	}
+
+	function startedText(e: FactoryEngine): string {
+		const lenses = e.packet.lenses.map((l) => `${l.name}=${l.model}${l.swappedFrom ? ` (swapped from ${l.swappedFrom})` : ""}`).join(", ");
+		return `pi-factory run ${e.state.runId} started in the background (${e.packet.mode}; builder ${e.packet.mode === "build_review" ? e.packet.builderModel : "n/a"}; lenses ${lenses}). A summary message will arrive on completion; do not poll. Run dir: ${e.store.dir}`;
+	}
+
+	function currentRunId(): string | undefined {
+		return engine?.state.runId;
+	}
+
+	function busyText(): string {
+		return `A pi-factory run (${engine?.state.runId ?? "?"}) is already active. Use /factory status or factory_status to inspect or abort it.`;
+	}
+
+	type LaunchOutcome =
+		| { kind: "launched"; engine: FactoryEngine }
+		| { kind: "solo"; reason: string }
+		| { kind: "unavailable"; reason: string }
+		| { kind: "busy" }
+		| { kind: "error"; error: string };
+
+	/**
+	 * D5:hybrid alignment → background run (shared by /factory and factory_propose).
+	 * Session-lifetime invariant: alignment is cancelled by session_shutdown (combined AbortSignal), and a
+	 * run is started only if the SAME session that began the alignment is still live afterwards.
+	 */
+	async function alignAndLaunch(ctx: ExtensionContext, seed: LaunchSeed, signal?: AbortSignal): Promise<LaunchOutcome> {
+		if (disposed) return { kind: "solo", reason: "session ended" };
+		if (engine) return { kind: "busy" };
+		const myEpoch = epoch;
+		const combined = signal ? AbortSignal.any([signal, sessionAbort.signal]) : sessionAbort.signal;
+		const stale = () => disposed || epoch !== myEpoch || sessionAbort.signal.aborted;
+		let aligned: AlignResult;
+		try {
+			aligned = await alignAndBuildRunInput(ctx as unknown as LauncherContext, { seed, signal: combined });
+		} catch (err) {
+			if (stale()) return { kind: "solo", reason: "session ended" };
+			return { kind: "error", error: (err as Error)?.message ?? String(err) };
+		}
+		if (stale()) return { kind: "solo", reason: "session ended" };
+		if (aligned.kind !== "launch") return aligned;
+		if (signal?.aborted) return { kind: "solo", reason: "cancelled" };
+		// Another run may have started while the modal was open.
+		if (engine) return { kind: "busy" };
+		let started: ReturnType<typeof startRun>;
+		try {
+			started = startRun(aligned.input);
+		} catch (err) {
+			return { kind: "error", error: (err as Error)?.message ?? String(err) };
+		}
+		steerOnCompletion(started);
+		return { kind: "launched", engine: started.engine };
+	}
+
+	function notifyOutcome(ctx: ExtensionContext, out: LaunchOutcome): void {
+		if (disposed && out.kind === "solo") return; // never notify into a torn-down session
+		switch (out.kind) {
+			case "launched":
+				ctx.ui.notify(sanitizeText(startedText(out.engine)), "info");
+				return;
+			case "solo":
+				ctx.ui.notify(`pi-factory: staying solo (${sanitizeLine(out.reason)}).`, "info");
+				return;
+			case "unavailable":
+				ctx.ui.notify(`pi-factory: ${out.reason}. Use factory_run with an explicit mode instead.`, "warning");
+				return;
+			case "busy":
+				ctx.ui.notify(busyText(), "warning");
+				return;
+			case "error":
+				ctx.ui.notify(sanitizeText(`pi-factory failed to start: ${out.error}`), "error");
+		}
+	}
+
 	pi.on("session_start", (_event, ctx) => {
 		disposed = false;
+		epoch++;
+		if (sessionAbort.signal.aborted) sessionAbort = new AbortController();
 		ctxRef = ctx;
 		installed = false;
 		installWidget();
 	});
 
 	pi.on("session_shutdown", () => {
+		epoch++;
+		sessionAbort.abort();
 		engine?.abort();
 		killChildren();
 		stopRefresh();
@@ -279,17 +429,42 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 		},
 	});
 
+	const COMMAND_COMPLETIONS = ["launch", "review", "build", "status", "clear", "abort", ...SURFACE_MODES.map((m) => `surface ${m}`)];
+
 	pi.registerCommand("factory", {
-		description: "pi-factory: status | surface <mode> | clear | abort",
+		description: "pi-factory: launch | review [notes] | build [notes] | status | surface <mode> | clear | abort",
 		getArgumentCompletions: (prefix) => {
-			const opts = ["status", "clear", "abort", ...SURFACE_MODES.map((m) => `surface ${m}`)];
-			const hits = opts.filter((o) => o.startsWith(prefix.trim()));
+			const hits = COMMAND_COMPLETIONS.filter((o) => o.startsWith(prefix.trim()));
 			return hits.length ? hits.map((v) => ({ value: v, label: v })) : null;
 		},
 		handler: async (args, ctx) => {
 			ctxRef = ctx;
-			const [sub = "status", arg] = args.trim().split(/\s+/).filter(Boolean);
+			const { sub, payload: rest } = parseFactoryArgs(args);
+			const arg = rest.split(/\s+/).filter(Boolean)[0];
 			switch (sub) {
+				case "": {
+					// Bare /factory: never interrupt an active run; otherwise open the quick launcher.
+					if (engine && state?.status === "running") {
+						ctx.ui.notify(statusText(), "info");
+						return;
+					}
+					notifyOutcome(ctx, await alignAndLaunch(ctx, {}));
+					return;
+				}
+				case "launch":
+					notifyOutcome(ctx, await alignAndLaunch(ctx, rest.trim() ? { task: rest } : {}));
+					return;
+				case "review":
+				case "build": {
+					const mode: FactoryMode = sub === "build" ? "build_review" : "review_only";
+					if (engine) {
+						ctx.ui.notify(busyText(), "warning");
+						return;
+					}
+					// Notes are passed VERBATIM; an empty build task is prompted for inside the launcher.
+					notifyOutcome(ctx, await alignAndLaunch(ctx, { mode, task: rest.trim() ? rest : undefined }));
+					return;
+				}
 				case "status":
 					ctx.ui.notify(statusText(), state?.status === "needs_you" ? "warning" : "info");
 					return;
@@ -311,7 +486,7 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 					ctx.ui.notify(abortRun(), "info");
 					return;
 				default:
-					ctx.ui.notify("Usage: /factory [status|surface <mode>|clear|abort]", "warning");
+					ctx.ui.notify("Usage: /factory [launch|review [notes]|build [notes]|status|surface <mode>|clear|abort]", "warning");
 			}
 		},
 	});
@@ -341,6 +516,8 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 				builderModel: params.builderModel,
 				lenses: params.lenses,
 				maxRepairs: params.maxRepairs,
+				autoRecon: params.autoRecon,
+				reviewBase: params.reviewBase,
 			};
 			let started: ReturnType<typeof startRun>;
 			try {
@@ -351,7 +528,7 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 					details: { error: (err as Error).message },
 				};
 			}
-			const { engine: e, promise, isCurrent, finish } = started;
+			const { engine: e, promise, finish } = started;
 			if (params.background === false) {
 				// Foreground: the tool call's AbortSignal aborts the run.
 				const onAbort = () => e.abort();
@@ -365,41 +542,67 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 					finish();
 				}
 			}
-			promise.then(
-				(res) => {
-					try {
-						if (isCurrent()) pi.sendMessage({ customType: "pi-factory", content: res.summary, display: true, details: res }, { triggerTurn: true, deliverAs: "steer" });
-					} catch {
-						// session gone
-					} finally {
-						finish();
-					}
-				},
-				(err: unknown) => {
-					try {
-						if (isCurrent()) {
-							pi.sendMessage(
-								{ customType: "pi-factory", content: `pi-factory run ${e.state.runId} crashed: ${(err as Error)?.message ?? String(err)}`, display: true, details: { runId: e.state.runId } },
-								{ triggerTurn: true, deliverAs: "steer" },
-							);
-						}
-					} catch {
-						// ignore
-					} finally {
-						finish();
-					}
-				},
-			);
-			const lenses = e.packet.lenses.map((l) => `${l.name}=${l.model}${l.swappedFrom ? ` (swapped from ${l.swappedFrom})` : ""}`).join(", ");
+			steerOnCompletion(started);
 			return {
-				content: [
-					{
-						type: "text",
-						text: `pi-factory run ${e.state.runId} started in the background (${e.packet.mode}; builder ${e.packet.mode === "build_review" ? e.packet.builderModel : "n/a"}; lenses ${lenses}). A summary message will arrive on completion; do not poll. Run dir: ${e.store.dir}`,
-					},
-				],
+				content: [{ type: "text", text: startedText(e) }],
 				details: { runId: e.state.runId, runDir: e.store.dir, background: true, lenses: e.packet.lenses },
 			};
+		},
+	});
+
+	pi.registerTool({
+		name: "factory_propose",
+		label: "Factory Propose",
+		description:
+			"Propose a pi-factory recipe for the user's task after weighing the coordination tax (see the `factory` skill). recommendedRecipe 'solo' returns immediately without any UI. Otherwise opens a 1-key TUI pre-launch alignment card (Enter = launch the inferred plan; the user may customise lenses/watch-outs, switch mode, or stay solo) and starts a background run on confirmation. Pass the user's task VERBATIM.",
+		promptSnippet: "factory_propose: recommend solo | review_only | build_review and let the user confirm with one key",
+		parameters: ProposeParams,
+		async execute(_id, params, signal, _onUpdate, ctx) {
+			ctxRef = ctx;
+			if (params.recommendedRecipe === "solo") {
+				return {
+					content: [{ type: "text", text: `pi-factory: staying solo — ${sanitizeLine(params.reason)} (coordination tax avoided: ${sanitizeLine(params.estimatedTax)}). Continue the task directly.` }],
+					details: { decision: "solo", reason: params.reason },
+				};
+			}
+			if (engine) {
+				return { content: [{ type: "text", text: busyText() }], details: { decision: "busy", error: "busy", runId: engine.state.runId } };
+			}
+			const seed: LaunchSeed = {
+				mode: params.recommendedRecipe === "build_review" ? "build_review" : "review_only",
+				task: params.task,
+				reason: params.reason,
+				estimatedTax: params.estimatedTax,
+				lenses: params.lenses,
+				owns: params.owns,
+				checkCommand: params.checkCommand,
+				builderModel: params.builderModel,
+				maxRepairs: params.maxRepairs,
+			};
+			const out = await alignAndLaunch(ctx, seed, signal);
+			switch (out.kind) {
+				case "launched": {
+					const e = out.engine;
+					return {
+						content: [{ type: "text", text: startedText(e) }],
+						details: { decision: "launched", runId: e.state.runId, runDir: e.store.dir, mode: e.packet.mode, lenses: e.packet.lenses },
+					};
+				}
+				case "solo":
+					return {
+						content: [{ type: "text", text: `pi-factory: the user chose to stay solo (${sanitizeLine(out.reason)}). Continue the task directly without orchestration.` }],
+						details: { decision: "solo", reason: out.reason },
+					};
+				case "unavailable":
+					return {
+						content: [{ type: "text", text: `pi-factory: ${out.reason}. Ask the user in chat, then call factory_run with an explicit mode if they agree.` }],
+						details: { decision: "unavailable", kind: "unavailable", reason: out.reason },
+					};
+				case "busy":
+					return { content: [{ type: "text", text: busyText() }], details: { decision: "busy", error: "busy", runId: currentRunId() } };
+				default:
+					return { content: [{ type: "text", text: `pi-factory failed to start: ${out.error}` }], details: { decision: "error", error: out.error } };
+			}
 		},
 	});
 

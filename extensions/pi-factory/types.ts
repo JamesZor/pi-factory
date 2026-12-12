@@ -21,9 +21,9 @@ export type NeedsYouReason =
 	| "check_failed"
 	| "runner_error";
 
-export type SeatRole = "builder" | "gate" | "reviewer";
+export type SeatRole = "recon" | "builder" | "gate" | "reviewer";
 export type SeatStatus = "pending" | "working" | "needs_you" | "done" | "failed";
-export type Phase = "build" | "gate" | "review" | "repair" | "done";
+export type Phase = "recon" | "build" | "gate" | "review" | "repair" | "done";
 
 export type SurfaceMode = "topbar" | "topbar-rail" | "rail" | "clean" | "shaded" | "framed";
 export const SURFACE_MODES: readonly SurfaceMode[] = ["topbar", "topbar-rail", "rail", "clean", "shaded", "framed"];
@@ -73,6 +73,10 @@ export interface RunPacket {
 	lenses: LensSpec[];
 	maxRepairs: number;
 	createdAt: string;
+	/** review_only: commit the review scope is diffed from (default HEAD). */
+	reviewBase?: string;
+	/** review_only: optional pinned target commit (used when clean-tree HEAD~1..HEAD was confirmed). */
+	reviewTarget?: string;
 }
 
 /** Live telemetry streamed by a runner. */
@@ -177,6 +181,77 @@ export interface GateResult {
 	tail?: string;
 	logPath?: string;
 	durationMs: number;
+}
+
+// --- Slice 1: JIT recon -----------------------------------------------------------------
+
+export interface ReconSignature {
+	/** Repo-relative path (POSIX separators). */
+	file: string;
+	/** 1-indexed line number. */
+	line: number;
+	kind: string;
+	name: string;
+	/** Sanitised, clipped declaration line. */
+	text: string;
+}
+
+export interface ReconSkip {
+	path: string;
+	reason: string;
+}
+
+export interface ReconResult {
+	isGit: boolean;
+	/** Repository top-level (or the cwd when not a git repository). */
+	root: string;
+	branch?: string;
+	/** Short HEAD sha, `"UNBORN"` for a repo without commits, `""` outside git. */
+	head: string;
+	dirtyPaths: string[];
+	/** `HEAD~1..HEAD` paths (only when the tree is clean and HEAD~1 exists). */
+	changedPaths: string[];
+	/** Full sha of the HEAD~1 commit `changedPaths` was computed against (set iff changedPaths was computed). */
+	recentBase?: string;
+	/** Full sha of HEAD when `recentBase` was computed on a clean tree. */
+	recentHead?: string;
+	/** Files actually scanned. */
+	files: string[];
+	skipped: ReconSkip[];
+	signatures: ReconSignature[];
+	/** Compact card (≤ maxLines lines, ≤ 3500 chars). */
+	contextCard: string;
+	durationMs: number;
+	error?: string;
+}
+
+// --- Slice 1: launcher / factory_propose -----------------------------------------------
+
+export type FactoryRecipe = "solo" | FactoryMode;
+
+/** Seed for the D5:hybrid pre-launch alignment. Every field is optional; recon fills the gaps. */
+export interface LaunchSeed {
+	mode?: FactoryMode;
+	/** Verbatim user task. */
+	task?: string;
+	lenses?: string[];
+	owns?: string[];
+	checkCommand?: string;
+	builderModel?: string;
+	maxRepairs?: number;
+	contextCard?: string;
+	/** Coordination-tax rationale / estimate shown in the launcher title (factory_propose). */
+	reason?: string;
+	estimatedTax?: string;
+}
+
+export interface LaunchInference {
+	mode: FactoryMode;
+	lenses: string[];
+	checkCommand?: string;
+	owns: string[];
+	fileCount: number;
+	summary: string;
 }
 
 export interface FactoryResult {

@@ -31,6 +31,10 @@ import { renderFactoryWidget, sortSeatsByUrgency } from "../extensions/pi-factor
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FAKE_PI = path.join(HERE, "fixtures", "fake-pi.mjs");
 
+// Hermetic: never inherit PI_FACTORY_CHILD from a pi-factory builder running this suite (the dedicated
+// "PI_FACTORY_CHILD=1 → extension registers nothing" test sets it explicitly).
+delete process.env.PI_FACTORY_CHILD;
+
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "pi-factory-test-"));
 process.env.PI_FACTORY_RUNS_DIR = path.join(TMP, "runs");
 process.env.PI_FAKE_DIR = path.join(TMP, "sessions");

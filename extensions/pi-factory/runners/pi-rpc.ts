@@ -589,7 +589,7 @@ export class PiRpcRunner implements AgentRunner {
 		clearTimeout(wallTimer);
 		if (idleTimer) clearTimeout(idleTimer);
 		opts.signal?.removeEventListener("abort", onAbort);
-		if (status === "aborted") write({ type: "abort" });
+		if (status !== "ok") write({ type: "abort" });
 		await shutdownChild(child, exitPromise, () => exited);
 		await new Promise<void>((resolve) => {
 			if (!stderrLog) return resolve();

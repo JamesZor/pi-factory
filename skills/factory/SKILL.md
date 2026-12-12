@@ -1,0 +1,67 @@
+---
+name: factory
+description: Decide whether a coding task deserves multi-agent orchestration (pi-factory) or should stay solo, using the 7-pattern coordination-tax flowchart, then launch cross-family review or build⇄review loops via factory_propose / factory_run. Use when the user asks for a review team, cross-family verification, a build-and-review loop, "factory", "council", parallel lanes, or when a change is large or high-stakes enough that an independent verifier would pay for itself.
+---
+
+# pi-factory: coordination-tax decision guide
+
+Multi-agent orchestration has a **coordination tax**: extra tokens, latency and hand-off loss. Research
+(Kim et al. 2026; CooperBench arXiv:2601.13295; Li et al. arXiv:2610.10263) shows it *hurts* routine or
+tightly sequential edits once a solo agent is already capable (≳45% solo success). **Solo is the default.**
+Only orchestrate when the structure of the work pays for the tax.
+
+## The 7-pattern decision flowchart
+
+Walk the questions top to bottom and stop at the first "yes".
+
+```
+0. Did the user EXPLICITLY ask for an independent review, council, or factory loop?
+      └─ yes → honour the request (`review_only`, `build_review`, or `council`), even on a small diff.
+1. Is the edit small, routine, or tightly sequential (one file, one idea, obvious check),
+   or is solo capability clearly above ~45% headroom for this task?
+      └─ yes → STAY SOLO (0x tax). Just do the work. Do not call any factory tool.
+2. Does the user explicitly ask for an independent review / second opinion of EXISTING changes,
+   or are the changes medium/high-stakes (security boundaries, subprocesses, data loss, concurrency)?
+      └─ yes → review_only  (Pattern 1 separate verifier + Pattern 5 specialist lenses; read-only, no loop)
+3. Does the task need an autonomous builder whose output must pass a mechanical gate AND
+   cross-family specialist review before it is accepted (a well-specified feature/slice with a check command)?
+      └─ yes → build_review (Pattern 1 + 5 + 7: build → check → reviewers ⇄ bounded repair loop)
+4. Is it an open design question with real trade-offs where independent model families should weigh in?
+      └─ yes → council       (Pattern 4 — upcoming; for now: review_only with 3 lenses, or stay solo and ask)
+5. Can the work be split into DISJOINT lanes with non-overlapping Owns: paths?
+      └─ yes → parallel_lanes (Pattern 2 — upcoming; for now: sequential build_review per lane)
+6. Several candidate solutions scored by a deterministic eval?  → best_of_n (Pattern 3 — reserved, V1.1)
+7. Otherwise → STAY SOLO.
+```
+
+Rule of thumb for the estimate you report: `review_only` ≈ 1.5–2.5x tokens (one read-only pass per lens);
+`build_review` ≈ 3–6x (builder + gate + lenses, up to 2 repair rounds).
+
+## Pattern 6 — pass instructions verbatim (hard rule)
+
+**Never paraphrase, summarise, "clean up" or re-scope the user's requirements.** Copy the user's own words
+into `task` exactly as written (typos included). Put your additions — decisions made in the session,
+constraints, file pointers — in the separate `contextCard` (≤40 lines), never inside `task`. Each seat
+receives both verbatim; a middle-manager rewrite is exactly the telephone game this tool exists to avoid.
+
+## Which tool to call
+
+- **`factory_propose`** (preferred when *you* are recommending orchestration): pass
+  `recommendedRecipe` (`solo` | `review_only` | `build_review`), the verbatim `task`, a one-sentence `reason`
+  grounded in the flowchart, and `estimatedTax` (e.g. `"~2.1x tokens, 2 parallel read-only lenses"`), plus
+  optional `lenses`, `owns`, `checkCommand`, `builderModel`, `maxRepairs`.
+  - `solo` returns immediately with no UI — use it to record that you considered and declined orchestration.
+  - Otherwise the user sees a 1-key alignment card (Enter = launch the inferred plan; or customise
+    lenses/watch-outs, switch mode, or stay solo). Result `details.decision` is `launched` (with `runId`,
+    `runDir`), `solo`, `busy`, or `unavailable` (non-TUI: ask in chat, then use `factory_run`).
+- **`factory_run`**: when the user has *already* told you exactly what to run (mode, lenses, owns, check),
+  or in non-interactive modes. Background by default — a summary message arrives on completion; **do not
+  poll**. Omit `contextCard` to let the `<1s` JIT recon seat build one (`autoRecon: false` disables it).
+- **`factory_status`**: inspect, abort or clear the current run.
+- Users can launch directly with `/factory`, `/factory review [notes]`, `/factory build [notes]`.
+
+## After a run
+
+- `VERIFIED · APPROVED[_WITH_NOTES]`: report the outcome and any P2/NIT notes; do not re-review.
+- `NEEDS YOU`: surface the reason (blocking P0/P1 findings, check failure, owns violation, quota pause)
+  and ask the user how to proceed. Only P0/P1 block; never inflate severities.

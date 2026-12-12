@@ -14,6 +14,7 @@
 
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
+import { sanitizeLine } from "../sanitize.ts";
 import type { FactoryState, SeatState, SurfaceMode } from "../types.ts";
 
 /** Minimal slice of pi's Theme (keeps the renderer testable with a fake theme). */
@@ -64,13 +65,13 @@ export function formatElapsed(ms: number): string {
 }
 
 function sanitize(s: string | undefined): string {
-	return (s ?? "").replace(/[\x00-\x1f\x7f]+/g, " ").replace(/\s+/g, " ").trim();
+	return sanitizeLine(s);
 }
 
 function shortModel(model: string): string {
 	if (model === "mechanical") return "check";
 	const id = model.includes("/") ? model.slice(model.indexOf("/") + 1) : model;
-	return id.replace(/^claude-/, "").replace(/:.*$/, "");
+	return sanitizeLine(id.replace(/^claude-/, "").replace(/:.*$/, ""));
 }
 
 export function seatUrgency(s: SeatState): number {
@@ -186,7 +187,10 @@ function composeRow(row: Row, width: number): Seg[] {
 // --- model → rows ----------------------------------------------------------------------
 
 function upstreamLabel(state: FactoryState): { label: string; color: string } {
-	if (state.mode === "review_only") return { label: "✓ Scope", color: "success" };
+	const r = state.seats.find((s) => s.role === "recon");
+	if (r && (r.status === "working" || r.status === "pending")) return { label: "● JIT Recon", color: "accent" };
+	if (r && (r.status === "needs_you" || r.status === "failed")) return { label: "! JIT Recon", color: "warning" };
+	if (state.mode === "review_only") return r ? { label: "✓ JIT Recon", color: "success" } : { label: "✓ Scope", color: "success" };
 	const b = state.seats.find((s) => s.role === "builder");
 	const g = state.seats.find((s) => s.role === "gate");
 	if (b && (b.status === "working" || b.status === "pending")) return { label: `● Build${b.turn ? `·T${b.turn}` : ""}`, color: "accent" };
@@ -326,11 +330,11 @@ function seatRow(s: SeatState, now: number): Row {
 	const urgent = s.status === "needs_you" || s.status === "failed";
 	const ep = sanitize(s.epistemic);
 	const epColor = urgent ? "warning" : /verified|clean|reported/.test(ep) ? "success" : "accent";
-	const turn = s.role === "gate" ? "" : ` T${s.turn}`;
+	const turn = s.role === "gate" || s.role === "recon" ? "" : ` T${s.turn}`;
 	return {
 		left: [
 			{ t: `${ic.t} `, c: ic.c, b: ic.b },
-			{ t: s.role === "builder" ? "Builder" : s.role === "gate" ? "Check" : s.label, c: urgent ? "warning" : "text", b: urgent },
+			{ t: s.role === "builder" ? "Builder" : s.role === "gate" ? "Check" : s.role === "recon" ? "JIT Recon" : sanitize(s.label), c: urgent ? "warning" : "text", b: urgent },
 			{ t: ` [${shortModel(s.model)}${turn}] `, c: "dim" },
 			{ t: sanitize(s.activity), c: s.status === "working" ? "text" : "muted" },
 		],

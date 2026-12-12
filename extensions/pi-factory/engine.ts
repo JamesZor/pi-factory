@@ -22,6 +22,7 @@ import {
 	treeDiff,
 	verifyWorkingTreeUnchanged,
 } from "./context.ts";
+import { runStructuralRecon } from "./recon.ts";
 import { RunStore, newRunId } from "./store.ts";
 import type {
 	AgentRunner,
@@ -291,6 +292,7 @@ ${frame(packet)}
 - Owns (you may only create/modify these paths): ${packet.owns.length ? packet.owns.join(", ") : "(unrestricted)"}
 - Mechanical check that must exit 0: ${packet.checkCommand ? `\`${packet.checkCommand}\`` : "(none)"}
 - Use the native read/edit/write tools. Do not weaken tests or skip requirements.
+- If you run mutation checks, mutate only in /tmp copies or guard restoration with \`trap '...' EXIT\` and wrap every test command in \`timeout 30\`.
 - Finish with a short report: what changed, how you verified it.`;
 }
 
@@ -344,6 +346,7 @@ ${items.join("\n") || "(see gate failure above)"}
 - Identify the underlying INVARIANT or BUG CLASS behind each finding and fix the class everywhere it applies,
   not just the quoted repro.
 - Add or strengthen tests that would have caught the class, and prove the fix by running them.
+- If you run mutation checks, mutate only in /tmp copies or guard restoration with \`trap '...' EXIT\` and wrap every test command in \`timeout 30\`.
 - Stay within Owns: ${packet.owns.length ? packet.owns.join(", ") : "(unrestricted)"}.
 - Check that must exit 0: ${packet.checkCommand ? `\`${packet.checkCommand}\`` : "(none)"}.
 - Finish with: the invariant you restored, what you changed, and the test evidence.`;
@@ -362,6 +365,26 @@ export interface FactoryRunInput {
 	lenses?: Array<string | LensSpec>;
 	maxRepairs?: number;
 	runId?: string;
+	/**
+	 * Run the `<1s` JIT structural recon seat before build/review and use its card as `packet.contextCard`.
+	 * Default: `true` when `contextCard` is empty/omitted; `false` when a card is supplied or `autoRecon === false`.
+	 */
+	autoRecon?: boolean;
+	/**
+	 * review_only: commit to diff the review scope from (default HEAD). Set by the launcher to the exact HEAD~1
+	 * commit it showed on a clean tree, so reviewers see precisely the comparison the user confirmed.
+	 */
+	reviewBase?: string;
+	reviewTarget?: string;
+}
+
+export const RECON_SEAT_ID = "recon";
+export const RECON_SEAT_MODEL = "local/ast-outline";
+
+/** Effective autoRecon decision for a run input (pure). */
+export function shouldAutoRecon(input: Pick<FactoryRunInput, "contextCard" | "autoRecon">): boolean {
+	if (input.autoRecon === false) return false;
+	return !(input.contextCard ?? "").trim();
 }
 
 export interface FactoryEngineOptions {
@@ -396,10 +419,12 @@ export class FactoryEngine {
 	private lastReviewedTree?: string;
 	private approvedWithNotes = false;
 	private readonly opts: FactoryEngineOptions;
+	private readonly autoRecon: boolean;
 
 	constructor(opts: FactoryEngineOptions, input: FactoryRunInput) {
 		this.opts = opts;
 		this.now = opts.now ?? Date.now;
+		this.autoRecon = shouldAutoRecon(input);
 		const runId = input.runId ?? newRunId();
 		const cwd = path.resolve(input.cwd);
 		const builderModel = input.builderModel || DEFAULT_BUILDER_MODEL;
@@ -416,6 +441,8 @@ export class FactoryEngine {
 			lenses,
 			maxRepairs: Math.max(0, input.maxRepairs ?? DEFAULT_MAX_REPAIRS),
 			createdAt: new Date(this.now()).toISOString(),
+			reviewBase: input.mode === "review_only" && input.reviewBase ? input.reviewBase : undefined,
+			reviewTarget: input.mode === "review_only" && input.reviewTarget ? input.reviewTarget : undefined,
 		};
 		this.store = new RunStore(cwd, runId, opts.runsRoot);
 		const seats: SeatState[] = [];
@@ -429,6 +456,9 @@ export class FactoryEngine {
 			totalTokens: 0,
 			cost: 0,
 		});
+		if (this.autoRecon) {
+			seats.push(seat({ id: RECON_SEAT_ID, role: "recon", label: "JIT Recon", model: RECON_SEAT_MODEL, epistemic: "Recon · pending" }));
+		}
 		if (input.mode === "build_review") {
 			seats.push(seat({ id: "builder", role: "builder", label: "Builder", model: builderModel, epistemic: "Code · pending" }));
 			seats.push(seat({ id: "gate", role: "gate", label: "Check", model: "mechanical", epistemic: "Check · pending" }));
@@ -440,7 +470,7 @@ export class FactoryEngine {
 			mode: input.mode,
 			cwd,
 			status: "running",
-			phase: input.mode === "build_review" ? "build" : "review",
+			phase: this.autoRecon ? "recon" : input.mode === "build_review" ? "build" : "review",
 			round: 1,
 			maxRepairs: this.packet.maxRepairs,
 			startedAt: this.now(),
@@ -522,8 +552,9 @@ export class FactoryEngine {
 		} catch {
 			// ignore
 		}
-		this.emit("run_start", { mode: this.packet.mode, lenses: this.packet.lenses, builderModel: this.packet.builderModel });
+		this.emit("run_start", { mode: this.packet.mode, lenses: this.packet.lenses, builderModel: this.packet.builderModel, autoRecon: this.autoRecon });
 		try {
+			if (this.autoRecon) await this.runRecon();
 			if (this.packet.mode === "review_only") await this.runReviewOnly();
 			else await this.runBuildReview();
 		} catch (err) {
@@ -568,8 +599,43 @@ export class FactoryEngine {
 		};
 	}
 
+	/** JIT structural recon seat: populates `packet.contextCard` and re-writes `packet.json`. Never fails the run. */
+	private async runRecon(): Promise<void> {
+		const s = this.seat(RECON_SEAT_ID);
+		s.status = "working";
+		s.round = 1;
+		s.startedAt = this.now();
+		s.activity = "git status + structural outline";
+		s.epistemic = "Recon · running";
+		this.state.phase = "recon";
+		this.emit("recon_start");
+		try {
+			const r = await runStructuralRecon({ cwd: this.packet.cwd });
+			this.packet.contextCard = r.contextCard;
+			// The card advertises HEAD~1..HEAD on a clean tree: review exactly that comparison.
+			if (this.packet.mode === "review_only" && !this.packet.reviewBase && r.recentBase) this.packet.reviewBase = r.recentBase;
+			s.activity = `${r.files.length} file(s) · ${r.signatures.length} signature(s) · ${r.durationMs}ms`;
+			s.epistemic = "Recon · verified";
+			this.emit("recon_end", { files: r.files, signatures: r.signatures.length, dirty: r.dirtyPaths.length, durationMs: r.durationMs, skipped: r.skipped });
+		} catch (err) {
+			s.activity = `recon unavailable: ${(err as Error)?.message ?? String(err)}`;
+			s.epistemic = "Recon · skipped";
+			this.emit("recon_end", { error: s.activity });
+		}
+		s.status = "done";
+		s.endedAt = this.now();
+		this.state.phase = this.packet.mode === "build_review" ? "build" : "review";
+		try {
+			this.store.writePacket(this.packet);
+		} catch {
+			// ignore
+		}
+		this.emit();
+		this.checkAbort();
+	}
+
 	private async runReviewOnly(): Promise<void> {
-		const { text: scope, tree } = await scopeDiff(this.packet.cwd, this.store.path("tmp"));
+		const { text: scope, tree } = await scopeDiff(this.packet.cwd, this.store.path("tmp"), this.packet.reviewBase, this.packet.reviewTarget);
 		const outcome = await this.reviewWave(1, scope, [], tree);
 		this.state.prevReviewedSha = this.lastReviewedTree;
 		this.state.headSha = await gitHead(this.packet.cwd);
@@ -827,7 +893,7 @@ export function summarizeState(s: FactoryState): string {
 	const lines = [head];
 	if (s.needsYouReason) lines.push(`Reason: ${s.needsYouReason}${s.message ? ` — ${s.message.split("\n")[0]}` : ""}`);
 	for (const seat of s.seats) {
-		lines.push(`- ${seat.label} [${seat.role === "gate" ? "gate" : shortModel(seat.model)}] ${seat.status} · ${seat.epistemic}${seat.verdict ? ` · ${seat.verdict}` : ""}`);
+		lines.push(`- ${seat.label} [${seat.role === "gate" ? "gate" : seat.role === "recon" ? "recon" : shortModel(seat.model)}] ${seat.status} · ${seat.epistemic}${seat.verdict ? ` · ${seat.verdict}` : ""}`);
 	}
 	if (s.openFindings.length) {
 		lines.push("Open P0/P1:");
