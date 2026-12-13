@@ -247,11 +247,16 @@ function flowBlock(nodes: Node[], w: number, c: Ctx): Block {
 	let row = "";
 	let rowKeys: string[] = [];
 	let prev: string | undefined;
+	const emitted = new Set<string>();
+	const titleCap = w < 64 ? 10 : w < 90 ? 18 : 28;
 	const flush = () => {
 		if (!row) return;
 		const start = out.lines.length;
 		out.lines.push(row);
-		for (const key of rowKeys) out.marks.push({ key, start, end: start });
+		for (const key of rowKeys) {
+			out.marks.push({ key, start, end: start });
+			emitted.add(key);
+		}
 		maybeInline(out, rowKeys, w, c);
 		row = "";
 		rowKeys = [];
@@ -261,15 +266,19 @@ function flowBlock(nodes: Node[], w: number, c: Ctx): Block {
 		const key = n.t.key;
 		const sel = key === c.selectedKey;
 		const badges = badgeList(n);
-		const title = S(n.t.title, 32);
+		const title = S(n.t.title, titleCap);
 		const text = `${sel ? "▸" : ""}${statusGlyph(n.status)} ${S(key)}${title ? ` ${title}` : ""}${badges.length ? ` ${badges.join(" ")}` : ""}`;
 		const natural = `[${text}]`;
 		if (visibleWidth(natural) <= w) {
-			const conn = prev !== undefined && n.t.blockedBy.includes(prev) ? "──▶" : "  ";
-			if (row && visibleWidth(row) + visibleWidth(conn) + visibleWidth(natural) <= w) row += conn + style(c, sel, natural);
-			else {
+			const dependsOnPrev = prev !== undefined && n.t.blockedBy.includes(prev);
+			const conn = dependsOnPrev ? "──▶" : "  ";
+			if (row && visibleWidth(row) + visibleWidth(conn) + visibleWidth(natural) <= w) {
+				row += conn + style(c, sel, natural);
+			} else {
 				flush();
-				row = style(c, sel, natural);
+				const dependsOnEarlierRow = n.t.blockedBy.some((b) => emitted.has(b));
+				const lead = dependsOnEarlierRow && visibleWidth(natural) + 3 <= w ? c.theme.fg("dim", "└─▶") : "";
+				row = lead + style(c, sel, natural);
 			}
 			rowKeys.push(key);
 			prev = key;
@@ -278,6 +287,7 @@ function flowBlock(nodes: Node[], w: number, c: Ctx): Block {
 			const start = out.lines.length;
 			for (const l of wrapWords(text, w - 2)) out.lines.push(style(c, sel, `[${padTo(l, w - 2)}]`));
 			out.marks.push({ key, start, end: out.lines.length - 1 });
+			emitted.add(key);
 			maybeInline(out, [key], w, c);
 		}
 	}

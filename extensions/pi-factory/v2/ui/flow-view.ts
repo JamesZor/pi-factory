@@ -212,6 +212,53 @@ function pipeline(tokens: string[], width: number): string[] {
 	return lines;
 }
 
+/** Render a 2D 4-line box-and-wire DAG (`┌────┐──▶┌────┐`) when width >= 22. */
+function renderBoxDag(
+	nodes: DisplayNode[],
+	width: number,
+	t: InspectorTheme,
+	opts: { selectedId?: string; isOpen?: (n: DisplayNode) => boolean } = {},
+): string[] {
+	if (!nodes.length || width < 22) return [];
+	const boxW = Math.min(18, Math.max(14, Math.floor((width - 4) / Math.min(3, nodes.length)) - 3));
+	const inner = Math.max(8, boxW - 4);
+	const cards = nodes.map((n) => {
+		const sel = n.id === opts.selectedId;
+		const mark = n.spec?.kind === "loop" ? (opts.isOpen?.(n) ? " ▾" : " ▸") : "";
+		const titleRaw = `${NODE_GLYPH[n.status]} ${S(n.id, 40)}${mark}`;
+		const subRaw = nodeDetail(n.spec) || n.status;
+		const top = `┏${"━".repeat(inner + 2)}┓`;
+		const l1 = `┃ ${padTo(truncateToWidth(titleRaw, inner, "…"), inner)} ┃`;
+		const l2 = `┃ ${padTo(truncateToWidth(subRaw, inner, "…"), inner)} ┃`;
+		const bot = `┗${"━".repeat(inner + 2)}┛`;
+		const color = sel ? "accent" : NODE_COLOR[n.status];
+		return [
+			sel ? t.bold(t.fg(color, top)) : t.fg(color, top),
+			sel ? t.bold(t.fg(color, l1)) : t.fg(color, l1),
+			t.fg("dim", l2),
+			sel ? t.bold(t.fg(color, bot)) : t.fg(color, bot),
+		];
+	});
+	const cardVisW = inner + 4;
+	const out: string[] = [];
+	let i = 0;
+	let rowIdx = 0;
+	while (i < cards.length) {
+		const leadW = rowIdx > 0 && cardVisW + 4 <= width ? 4 : 0;
+		const avail = width - leadW;
+		const perRow = Math.max(1, Math.floor((avail + 3) / (cardVisW + 3)));
+		const slice = cards.slice(i, i + perRow);
+		for (let r = 0; r < 4; r++) {
+			const lead = leadW ? (r === 1 ? t.fg("dim", "└─▶ ") : "    ") : "";
+			const sep = r === 1 ? t.fg("dim", "──▶") : "   ";
+			out.push(truncateToWidth(lead + slice.map((c) => c[r]).join(sep), width, "…"));
+		}
+		i += slice.length;
+		rowIdx++;
+	}
+	return out;
+}
+
 function box(title: string, content: string[], width: number, t: InspectorTheme): string[] {
 	const w = Math.max(10, width);
 	const inner = w - 4;
@@ -265,7 +312,10 @@ function subGraphBox(data: FlowManagerData, flow: FlowCheckpoint, loop: Extract<
 	const { nodes, missing } = subNodes(data, flow, loop);
 	const content: string[] = [];
 	if (missing) content.push(t.fg("warning", `spec "${S(loop.subgraph, 80)}" not found — showing recorded nodes`));
-	if (nodes.length) content.push(...pipeline(nodes.map(n => nodeToken(n, t)), inner));
+	if (nodes.length) {
+		content.push(...pipeline(nodes.map(n => nodeToken(n, t)), inner));
+		if (inner >= 32) content.push(...renderBoxDag(nodes, inner, t));
+	}
 	else content.push(t.fg("dim", "(no sub-graph nodes recorded)"));
 	if (loop.over === "tickets") {
 		content.push("", ...ticketRows(flow, inner, t));
@@ -373,15 +423,43 @@ function footerHints(width: number): string {
 	return joined();
 }
 
-function emptyState(data: FlowManagerData, width: number, t: InspectorTheme): string[] {
-	const out: string[] = [];
-	const row = (spec: WorkflowSpec) => out.push(...wrapWords(`• ${S(spec.id, 80)} · ${S(spec.label, 120)} · ${spec.isolation === "branch_build" ? "build" : "research"} · ${Array.isArray(spec.nodes) ? spec.nodes.length : 0} nodes`, width).map((l, i) => (i ? `  ${l}` : l)));
-	out.push(t.fg("dim", "No flows have run yet."), "", "Available workflows:");
+function blueprintNodes(spec: SubGraphSpec): DisplayNode[] {
+	return topoNodes(spec.nodes, spec.edges).map((n) => ({ id: n.id, spec: n, status: "pending" as const }));
+}
+
+function emptyState(data: FlowManagerData, leftW: number, rightW: number, t: InspectorTheme): { main: string[]; side: string[] } {
+	const main: string[] = [];
+	const side: string[] = [];
+	const row = (spec: WorkflowSpec) => main.push(...wrapWords(`• ${S(spec.id, 80)} · ${S(spec.label, 120)} · ${spec.isolation === "branch_build" ? "build" : "research"} · ${Array.isArray(spec.nodes) ? spec.nodes.length : 0} nodes`, leftW).map((l, i) => (i ? `  ${l}` : l)));
+	main.push(t.fg("dim", "No flows have run yet. Showing factory workflow blueprints:"), "", "Available workflows:");
 	for (const spec of BUILTIN_WORKFLOWS.values()) row(spec);
-	out.push("", "Custom (.factory/workflows/*.json):");
-	if (!data.workflows.length) out.push(t.fg("dim", "  none"));
+	main.push("Custom (.factory/workflows/*.json):");
+	if (!data.workflows.length) main.push(t.fg("dim", "  none"));
 	for (const spec of data.workflows) if (spec && typeof spec.id === "string") row(spec);
-	return out;
+
+	const sprintWf = BUILTIN_WORKFLOWS.get("sprint-build");
+	if (sprintWf && leftW >= 26) {
+		main.push("", t.bold(t.fg("accent", `Blueprint: ${sprintWf.id} (branch_build)`)));
+		const wfNodes = blueprintNodes(sprintWf);
+		main.push(...renderBoxDag(wfNodes, leftW, t, { isOpen: (n) => n.spec?.kind === "loop" }));
+		const ticketSg = BUILTIN_SUBGRAPHS.get("ticket-build");
+		if (ticketSg && leftW >= 30) {
+			main.push(...box(`Sub-Graph: ${ticketSg.id} (tickets · disjoint_parallel)`, renderBoxDag(blueprintNodes(ticketSg), Math.max(22, leftW - 4), t), leftW, t));
+		}
+	}
+
+	const researchWf = BUILTIN_WORKFLOWS.get("research");
+	if (researchWf && rightW >= 26) {
+		side.push(t.bold(t.fg("accent", `Blueprint: ${researchWf.id} (read_research)`)));
+		side.push(...renderBoxDag(blueprintNodes(researchWf), rightW, t));
+	}
+	for (const custom of data.workflows) {
+		if (custom && typeof custom.id === "string" && Array.isArray(custom.nodes) && rightW >= 26) {
+			side.push("", t.bold(t.fg("accent", `Custom: ${S(custom.id, 60)}`)));
+			side.push(...renderBoxDag(blueprintNodes(custom), rightW, t));
+		}
+	}
+	return { main, side };
 }
 
 function layout(data: FlowManagerData, state: FlowViewState, width: number, opts: FlowRenderOptions): Laid {
@@ -416,7 +494,9 @@ function layout(data: FlowManagerData, state: FlowViewState, width: number, opts
 	let canExpand = false;
 
 	if (!flow) {
-		main = emptyState(data, leftW, t);
+		const emp = emptyState(data, leftW, rightW, t);
+		main = emp.main;
+		side = split ? emp.side.map((l) => truncateToWidth(l, rightW, "…")) : emp.side;
 	} else {
 		const spec = resolveWorkflow(data, flow);
 		const nodes = flowNodes(spec, flow);
@@ -432,6 +512,9 @@ function layout(data: FlowManagerData, state: FlowViewState, width: number, opts
 				selected: n.id === selected,
 				mark: n.spec?.kind === "loop" ? (isOpen(n) ? "▾" : "▸") : undefined,
 			})), leftW));
+			if (leftW >= 32 && H >= 14) {
+				main.push(...renderBoxDag(nodes, leftW, t, { selectedId: selected, isOpen }));
+			}
 		}
 		if (!spec) {
 			main.push("", ...wrapWords(`workflow "${S(flow.workflowId, 80)}" spec not found — showing recorded nodes`, leftW).map(l => t.fg("warning", l)));

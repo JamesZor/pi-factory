@@ -218,7 +218,7 @@ describe("workflow DAG canvas", () => {
 		assert.match(screen(v), /tickets: TicketBatch batch-1 sha deadbeef\b/);
 		v.handleInput("j");
 		assert.match(screen(v), /Node approve/);
-		assert.match(screen(v), /tickets: TicketBatch batch-1 sha deadbeef ←\s+│ ticketize\.tickets/);
+		assert.match(screen(v), /tickets: TicketBatch batch-1 sha deadbeef ←[\s\S]*│ ticketize\.tickets/);
 		v.handleInput("j"); v.handleInput("j");
 		assert.match(screen(v), /Node state/);
 		assert.match(screen(v), /verdict: \(not produced yet\)/);
