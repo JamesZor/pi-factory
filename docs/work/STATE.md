@@ -26,3 +26,16 @@
 
 ## V1.1 Future Backlog (Deferred by Design)
 - **`best_of_n` Tournament Execution (`BestOfNReservation` reserved in `types.ts`):** Parallel candidate worktrees scored by blind cross-family judges when benchmarks justify the `N×` token multiplier.
+
+---
+
+## V2 Design & Self-Hosted Ticket DAG Complete (`feat/v2-design-and-flow`)
+
+- **Interactive Workbench & Visual Spec (`workbench/v2.html` + `docs/v2-design-brief.md`):**
+  - Settled `Q1–Q14` Grill decisions and locked V2 TUI spec:
+    `V1:box-swimlanes | V2:split-accordion | V3:inline-container | V4:flow-tabs | V5:ready-card | V6:dual-wizard | V7:tri-ledger`
+- **4-Seat Cross-Family Council Synthesis (`20261213-130444-4a8947` → `ARCHITECTURE-V2.md`):**
+  - 4 proposals (`Proposal A` 14 Borda pts, `Proposal B` 12 pts, Minimalist Challenger `Proposal C` 8 pts, `Proposal D` 6 pts).
+  - Key traps resolved in `ARCHITECTURE-V2.md`: lazy rebase outside live `tmux` worktrees, non-checked-out default target ref (`refs/heads/factory/<flowSlug>`) + explicit `/factory land`, `pf-<repoSlug>` tmux naming (no `:`/`.`), `**Field:**` native `trackercheck` compatibility (no YAML frontmatter), single-line JSONL op-log `merge=union` (never on Markdown), short-lived POSIX `mkdirSync` lockdirs under `<git-common-dir>/pi-factory-locks/` (no single-DB SQLite deadlock, no blind TTL stealing), read-only `mockup_gate` browser preview + terminal lock, and trailing-comma ballot normalizer in `council.ts` (`E0-01`).
+- **Next Step (Awaiting Green Light for V2 Phase 1):**
+  - Build `E0-01` (`v2/types.ts` + `council.ts` trailing-comma fix) via V1 `build_review` → run 4-lane V1 `parallel_lanes` wave (`E1-01..04`: store/locks, graph kernel, 3-tier memory, lazy-rebase CAS publisher) → land `E1-05` bootstrap manager → cut over so **V2's own `ticket_loop` self-hosts `E2-01..E4-01`**.
