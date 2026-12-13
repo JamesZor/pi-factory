@@ -2,6 +2,11 @@ import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { GitHybridStore } from "../store/index.ts";
 import type { LeaseManager, ProjectConfig, ProjectStore, StorePresetKind } from "../types.ts";
+import { SqliteGitStore } from "./sqlite-git.ts";
+import { TrackercheckStore } from "./trackercheck.ts";
+
+export { SqliteGitStore, TrackercheckStore };
+export { validateWithTrackercheckBin } from "./trackercheck.ts";
 
 export function isStorePreset(value: unknown): value is StorePresetKind {
 	return value === "git-hybrid" || value === "sqlite-git" || value === "trackercheck";
@@ -25,7 +30,7 @@ export function readProjectConfig(repoRoot: string): ProjectConfig | undefined {
 export function openPresetStore(repoRoot: string, leases: LeaseManager, preset = readProjectConfig(repoRoot)?.preset ?? "git-hybrid"): ProjectStore {
 	switch (preset) {
 		case "git-hybrid": return new GitHybridStore(repoRoot, leases);
-		case "sqlite-git":
-		case "trackercheck": throw new Error(`preset_not_loaded: ${preset}`);
+		case "sqlite-git": return new SqliteGitStore(repoRoot, leases);
+		case "trackercheck": return new TrackercheckStore(repoRoot, leases);
 	}
 }
