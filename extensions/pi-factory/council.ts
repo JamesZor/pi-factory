@@ -244,6 +244,44 @@ export interface CouncilBallot {
 
 export type ParsedBallot = { ok: true; ballot: CouncilBallot } | { ok: false; reason: "parse_error"; detail: string };
 
+function isJsonWhitespace(ch: string | undefined): boolean {
+	return ch === " " || ch === "\t" || ch === "\n" || ch === "\r";
+}
+
+/** Remove only trailing commas after values, leaving other syntax checks to JSON.parse. */
+export function stripJsonTrailingCommas(raw: string): string {
+	let inString = false;
+	let escaped = false;
+	let previous = "";
+	let start = 0;
+	const chunks: string[] = [];
+	for (let i = 0; i < raw.length; i++) {
+		const ch = raw[i]!;
+		if (inString) {
+			if (escaped) escaped = false;
+			else if (ch === "\\") escaped = true;
+			else if (ch === '"') inString = false;
+			continue;
+		}
+		if (isJsonWhitespace(ch)) continue;
+		if (ch === '"') inString = true;
+		// A value can end in a quote, a closing delimiter, a digit, or the last letter of true/false/null.
+		if (ch === "," && /^["\]}0-9el]$/.test(previous)) {
+			let next = i + 1;
+			while (isJsonWhitespace(raw[next])) next++;
+			if (raw[next] === "}" || raw[next] === "]") {
+				chunks.push(raw.slice(start, i));
+				start = i + 1;
+			}
+		}
+		// Track the source token, not the normalized output, so repeated commas never collapse.
+		previous = ch;
+	}
+	if (start === 0) return raw;
+	chunks.push(raw.slice(start));
+	return chunks.join("");
+}
+
 function extractJsonBlock(text: string): { kind: "ok"; body: string } | { kind: "invalid"; detail: string } | { kind: "none" } {
 	const candidates: string[] = [];
 	const lines = text.replace(/\r\n?/g, "\n").split("\n");
@@ -266,7 +304,7 @@ function extractJsonBlock(text: string): { kind: "ok"; body: string } | { kind: 
 					candidates.push(body);
 				} else if (openLang === "") {
 					try {
-						const o = JSON.parse(body) as unknown;
+						const o = JSON.parse(stripJsonTrailingCommas(body)) as unknown;
 						if (typeof o === "object" && o !== null && ("critiques" in (o as object) || "ranking" in (o as object))) {
 							candidates.push(body);
 						}
@@ -375,16 +413,17 @@ export function parseCouncilBallot(text: string, expectedLabels: readonly string
 	if (block.kind === "none") return { ok: false, reason: "parse_error", detail: "no JSON ballot block found" };
 	if (block.kind === "invalid") return { ok: false, reason: "parse_error", detail: block.detail };
 
+	const body = stripJsonTrailingCommas(block.body);
 	let parsed: unknown;
 	try {
-		parsed = JSON.parse(block.body);
+		parsed = JSON.parse(body);
 	} catch (err) {
 		return { ok: false, reason: "parse_error", detail: `malformed JSON ballot: ${(err as Error).message}` };
 	}
 	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
 		return { ok: false, reason: "parse_error", detail: "ballot is not a JSON object" };
 	}
-	const keyScan = scanJsonObjectKeys(block.body);
+	const keyScan = scanJsonObjectKeys(body);
 	if (!keyScan.ok) return { ok: false, reason: "parse_error", detail: keyScan.detail };
 	const o = parsed as Record<string, unknown>;
 	const topKeys = keyScan.topKeys;

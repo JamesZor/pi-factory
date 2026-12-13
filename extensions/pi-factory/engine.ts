@@ -474,6 +474,8 @@ export function shouldAutoRecon(input: Pick<FactoryRunInput, "contextCard" | "au
 
 export interface FactoryEngineOptions {
 	runner: AgentRunner;
+	/** Thinking effort for read-only reviewers and council seats (default `"medium"`). */
+	reviewerThinking?: ThinkingLevel;
 	onState?: (state: FactoryState) => void;
 	runsRoot?: string;
 	timeouts?: { builderMs?: number; reviewerMs?: number; idleMs?: number; checkMs?: number };
@@ -1028,6 +1030,7 @@ export class FactoryEngine {
 					prompt: councilProposalPrompt(this.packet, specs[i]!),
 					model: s.model,
 					readOnly: true,
+					thinking: this.opts.reviewerThinking ?? "medium",
 					stderrLogPath: this.store.path(`${s.id}-propose.stderr.log`),
 					timeoutMs: this.opts.timeouts?.reviewerMs,
 					idleTimeoutMs: this.opts.timeouts?.idleMs,
@@ -1109,6 +1112,7 @@ export class FactoryEngine {
 					prompt: councilCritiquePrompt(this.packet, specs[i]!, anonymized),
 					model: s.model,
 					readOnly: true,
+					thinking: this.opts.reviewerThinking ?? "medium",
 					stderrLogPath: this.store.path(`${s.id}-critique.stderr.log`),
 					timeoutMs: this.opts.timeouts?.reviewerMs,
 					idleTimeoutMs: this.opts.timeouts?.idleMs,
@@ -1695,6 +1699,7 @@ export class FactoryEngine {
 					prompt: reviewerPrompt(lc.packet, lc.lenses[i]!, round, scope, ledger),
 					model: s.model,
 					readOnly: true,
+					thinking: this.opts.reviewerThinking ?? "medium",
 					stderrLogPath: this.store.path(`${s.id}.stderr.log`),
 					timeoutMs: this.opts.timeouts?.reviewerMs,
 					idleTimeoutMs: this.opts.timeouts?.idleMs,
@@ -1997,6 +2002,7 @@ export class FactoryEngine {
 					prompt: reviewerPrompt(this.packet, lenses[i], round, scope, ledger),
 					model: s.model,
 					readOnly: true,
+					thinking: this.opts.reviewerThinking ?? "medium",
 					stderrLogPath: this.store.path(`${s.id}.stderr.log`),
 					timeoutMs: this.opts.timeouts?.reviewerMs,
 					idleTimeoutMs: this.opts.timeouts?.idleMs,
