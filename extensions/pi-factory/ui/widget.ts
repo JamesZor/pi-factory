@@ -18,7 +18,7 @@ import { sanitizeLine } from "../sanitize.ts";
 import type { FactoryState, LaneState, SeatState, SeatStatus, SurfaceMode } from "../types.ts";
 
 /** Hint advertised in the drawer header for the D4:split Overlay Inspector. */
-export const INSPECT_HINT = "alt+shift+w inspect";
+export const INSPECT_HINT = "alt+i inspect";
 
 /** Minimal slice of pi's Theme (keeps the renderer testable with a fake theme). */
 export interface WidgetTheme {

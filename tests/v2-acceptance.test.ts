@@ -421,3 +421,32 @@ test("Scenario 3c: trackercheck preserves native '# 01: Title' / '**Status:**' m
 	await controller.handleCommand("board", "", ctx);
 	assert.deepEqual(errors(notices), []);
 });
+
+test("Scenario 4: Alt+I (inspect) and Alt+M (board) SSH/tmux-safe shortcuts register alongside Alt+W and Alt+Shift+W", async t => {
+	const mod = (await import("../extensions/pi-factory/index.ts")).default;
+	const shortcuts = new Map<string, { description?: string; handler: (ctx: unknown) => Promise<void> | void }>();
+	mod({
+		on() {},
+		registerShortcut(key: string, opts: { description?: string; handler: (ctx: unknown) => Promise<void> | void }) {
+			shortcuts.set(key, opts);
+		},
+		registerCommand() {},
+		registerTool() {},
+		sendMessage() {},
+	} as never);
+	assert.ok(shortcuts.has("alt+w"));
+	assert.ok(shortcuts.has("alt+i"));
+	assert.ok(shortcuts.has("alt+m"));
+	assert.ok(shortcuts.has("alt+shift+w"));
+
+	const cwd = makeRepo(t);
+	const { ctx, notices } = uiHarness(cwd);
+	await shortcuts.get("alt+m")!.handler(ctx);
+	assert.match(notices.at(-1)?.text ?? "", /not initialized/i);
+	new FlowManager(cwd).initProject({ preset: "git-hybrid" });
+	notices.length = 0;
+	await shortcuts.get("alt+m")!.handler({ ...ctx, hasUI: false });
+	assert.deepEqual(errors(notices), []);
+	assert.match(notices.at(-1)?.text ?? "", /no tickets/i);
+});
+

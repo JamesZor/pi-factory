@@ -689,8 +689,24 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 		},
 	});
 
-	pi.registerShortcut(INSPECT_SHORTCUT, {
+	pi.registerShortcut("alt+i", {
 		description: "pi-factory: open the D4:split overlay inspector",
+		handler: async (ctx) => {
+			ctxRef = ctx;
+			await inspect(ctx);
+		},
+	});
+
+	pi.registerShortcut("alt+m", {
+		description: "pi-factory: open the V2 project board (/factory board)",
+		handler: async (ctx) => {
+			ctxRef = ctx;
+			await v2.handleCommand("board", "", ctx);
+		},
+	});
+
+	pi.registerShortcut(INSPECT_SHORTCUT, {
+		description: "pi-factory: open the D4:split overlay inspector (CSI-u alias)",
 		handler: async (ctx) => {
 			ctxRef = ctx;
 			await inspect(ctx);

@@ -33,7 +33,8 @@ Verify the full test suite (`574` tests across `103` suites):
 | Shortcut | Action |
 |---|---|
 | **`Alt+W`** | Cycle live V1 Mission Control widget (`drawer` → `compact` → `hidden`) |
-| **`Alt+Shift+W`** | Open `D4:split` V1 Run Overlay Inspector (`/factory inspect`) |
+| **`Alt+I`** *(or `Alt+Shift+W`)* | Open `D4:split` V1 Run Overlay Inspector (`/factory inspect`) |
+| **`Alt+M`** | Open V2 Project Swimlane Board (`/factory board`) |
 
 ### V1 Ad-Hoc Orchestration Commands *(Zero Repo Setup Required)*
 | Slash Command / Tool | What It Does |
