@@ -34,3 +34,4 @@
 {"v":1,"opId":"2f3df6d5-a891-4f79-80b7-3b22cd237b85","lc":34,"ts":"2026-12-13T16:49:47.608Z","actor":"local","kind":"ticket_transition","payload":{"key":"E2-02","status":"done","expectedRev":1,"publishedCommit":"16ceb57"}}
 {"v":1,"opId":"9d415e4b-b6e0-496d-bbb0-b30ae838947e","lc":35,"ts":"2026-12-13T16:49:47.611Z","actor":"local","kind":"ticket_transition","payload":{"key":"E2-03","status":"done","expectedRev":1,"publishedCommit":"16ceb57"}}
 {"v":1,"opId":"67eb3129-fb90-4bbc-a364-97582632b20f","lc":36,"ts":"2026-12-13T16:49:47.613Z","actor":"local","kind":"ticket_transition","payload":{"key":"E2-04","status":"done","expectedRev":1,"publishedCommit":"16ceb57"}}
+{"v":1,"opId":"e5e70fba-89b8-4975-beb1-524d4757489b","lc":37,"ts":"2026-12-13T17:19:18.305Z","actor":"local","kind":"ticket_transition","payload":{"key":"E3-01","status":"done","expectedRev":1,"publishedCommit":"aedce10"}}
