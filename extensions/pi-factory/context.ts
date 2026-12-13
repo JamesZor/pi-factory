@@ -43,13 +43,29 @@ const NESTED_MAX_DEPTH = 3;
 
 const GIT_SAFE = ["--no-optional-locks", "-c", "core.fsmonitor=false"];
 const GIT_MAX_BUFFER = 64 * 1024 * 1024;
+const SCRUBBED_GIT_ENV = [
+	"GIT_DIR",
+	"GIT_WORK_TREE",
+	"GIT_INDEX_FILE",
+	"GIT_OBJECT_DIRECTORY",
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+	"GIT_COMMON_DIR",
+	"GIT_NAMESPACE",
+	"GIT_PREFIX",
+];
+
+function cleanGitEnv(extra?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+	const env: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
+	for (const k of SCRUBBED_GIT_ENV) delete env[k];
+	return { ...env, ...extra };
+}
 
 export function git(cwd: string, args: string[], opts: { timeoutMs?: number; env?: NodeJS.ProcessEnv } = {}): Promise<{ code: number; stdout: string; stderr: string }> {
 	return new Promise((resolve) => {
 		execFile(
 			"git",
 			["-C", cwd, ...GIT_SAFE, ...args],
-			{ encoding: "utf8", maxBuffer: GIT_MAX_BUFFER, timeout: opts.timeoutMs ?? 30_000, env: { ...process.env, GIT_TERMINAL_PROMPT: "0", ...opts.env } },
+			{ encoding: "utf8", maxBuffer: GIT_MAX_BUFFER, timeout: opts.timeoutMs ?? 30_000, env: cleanGitEnv(opts.env) },
 			(err, stdout, stderr) => {
 				const code = err ? (typeof (err as { code?: unknown }).code === "number" ? ((err as { code: number }).code) : 1) : 0;
 				resolve({ code, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
@@ -400,7 +416,13 @@ export async function runMechanicalGate(opts: MechanicalGateOptions): Promise<Ga
 	await new Promise<void>((resolve) => log.end(`\n[exit ${result.exitCode}${result.timedOut ? " timeout" : ""}]\n`, () => resolve()));
 	const durationMs = Date.now() - started;
 	if (result.exitCode === 0 && !result.timedOut) {
-		return { ok: true, changedPaths, exitCode: 0, logPath: opts.logPath, durationMs };
+		// Re-validate Owns AFTER the check command runs so check-generated out-of-scope files never slip through to review/integration.
+		const post = await changedPathsSince(opts.baselineDigest);
+		const postViolations = ownsViolations(post.changedPaths, opts.owns);
+		if (postViolations.length > 0) {
+			return { ok: false, reason: "owns_violation", changedPaths: post.changedPaths, violatingPaths: postViolations, logPath: opts.logPath, durationMs: Date.now() - started };
+		}
+		return { ok: true, changedPaths: post.changedPaths, exitCode: 0, logPath: opts.logPath, durationMs: Date.now() - started };
 	}
 	return {
 		ok: false,

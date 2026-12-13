@@ -10,20 +10,35 @@
  * unchanged (Pattern 6). Only P0/P1 findings block; anything unparseable fails closed.
  */
 
+import fs from "node:fs";
 import path from "node:path";
 
 import {
 	type WorkingTreeDigest,
 	captureWorkingTreeDigest,
 	gitHead,
+	gitTopLevel,
 	runMechanicalGate,
 	scopeDiff,
 	snapshotTree,
 	treeDiff,
 	verifyWorkingTreeUnchanged,
 } from "./context.ts";
+import {
+	type AnonymizedProposal,
+	type CouncilBallot,
+	anonymizeProposals,
+	councilCritiquePrompt,
+	councilProposalPrompt,
+	parseCouncilBallot,
+	resolveCouncilSeats,
+	synthesizeCouncil,
+} from "./council.ts";
 import { runStructuralRecon } from "./recon.ts";
-import { RunStore, newRunId } from "./store.ts";
+import { parseCliModel } from "./runners/external-cli.ts";
+import { DEFAULT_BUILDER_THINKING } from "./runners/pi-rpc.ts";
+import { RunStore, newRunId, writeFileAtomic } from "./store.ts";
+import { type ShowMeServer, type ShowMeServerOptions, startShowMeServer } from "./ui/html-server.ts";
 import type {
 	AgentRunner,
 	FactoryMode,
@@ -32,6 +47,7 @@ import type {
 	Family,
 	Finding,
 	GateResult,
+	IsolationMode,
 	LensSpec,
 	NeedsYouReason,
 	ParsedVerdict,
@@ -40,8 +56,20 @@ import type {
 	RunnerTelemetry,
 	SeatState,
 	Severity,
+	ThinkingLevel,
 	Verdict,
 } from "./types.ts";
+import {
+	type ScratchWorktree,
+	WorktreeUnavailableError,
+	createScratchWorktree,
+	integrateScratchWorktree,
+	probeWorktreeSupport,
+	reattachScratchWorktree,
+	removeScratchWorktree,
+	rewriteCheckCommandForWorktree,
+	worktreeUnchanged,
+} from "./worktree.ts";
 
 // --- model routing -----------------------------------------------------------------
 
@@ -55,6 +83,14 @@ const SECURITY_LENS_RE = /secur|secret|boundary|sandbox|runtime|ux/i;
 
 export function providerFamily(model: string | undefined): Family {
 	if (!model) return "unknown";
+	const cli = parseCliModel(model);
+	if (cli) {
+		const slug = (cli.model ?? "").toLowerCase();
+		if (/claude|opus|sonnet|haiku/.test(slug)) return "anthropic";
+		if (/^gpt|^o\d|codex/.test(slug)) return "openai";
+		if (/gemini/.test(slug)) return "google";
+		return cli.backend === "claude" ? "anthropic" : "google";
+	}
 	const lower = model.toLowerCase();
 	const slash = lower.indexOf("/");
 	const provider = slash >= 0 ? lower.slice(0, slash) : "";
@@ -72,13 +108,13 @@ export function defaultModelForLens(name: string): string {
 	return SECURITY_LENS_RE.test(name) ? DEFAULT_SECURITY_MODEL : DEFAULT_CORRECTNESS_MODEL;
 }
 
-/** Accepts `"correctness"`, `"security=google-ai-ultra/gemini-4-neon"`, or `{ name, model }`. */
+/** Accepts `"correctness"`, `"security=google-ai-ultra/gemini-4-neon"`, `"cli:agy"`, or `{ name, model }`. */
 export function parseLens(input: string | LensSpec): LensSpec {
 	if (typeof input !== "string") return { name: input.name, model: input.model || defaultModelForLens(input.name) };
 	const s = input.trim();
 	const eq = s.indexOf("=");
 	if (eq > 0) return { name: s.slice(0, eq).trim(), model: s.slice(eq + 1).trim() || defaultModelForLens(s.slice(0, eq)) };
-	if (s.includes("/")) return { name: "correctness", model: s };
+	if (s.includes("/") || parseCliModel(s)) return { name: "correctness", model: s };
 	return { name: s || "correctness", model: defaultModelForLens(s) };
 }
 
@@ -91,7 +127,9 @@ export class UnknownBuilderFamilyError extends Error {
 	}
 }
 
-function providerPrefix(model: string): string {
+export function providerPrefix(model: string): string {
+	const cli = parseCliModel(model);
+	if (cli) return `cli:${cli.backend}`;
 	const i = model.indexOf("/");
 	return i >= 0 ? model.slice(0, i).toLowerCase() : "";
 }
@@ -376,6 +414,22 @@ export interface FactoryRunInput {
 	 */
 	reviewBase?: string;
 	reviewTarget?: string;
+	/** build_review execution isolation: scratch `git worktree` (default when cwd is a git repo with a commit) or `"inplace"`. */
+	isolation?: IsolationMode;
+	/** build_review: explicit thinking effort for the builder (default `"medium"`). */
+	builderThinking?: ThinkingLevel;
+	/** build_review: optional persisted `builderSessionFile` to resume/extend a paused builder session. */
+	resumeSessionFile?: string;
+	/** build_review: optional preserved `worktreePath` from an earlier paused run so prior edits/commits survive resume. */
+	resumeWorktreePath?: string;
+	/** council: custom cross-family seats ("role=provider/model"). Default: architect + systems + adversary. */
+	councilSeats?: Array<string | LensSpec>;
+	/** council: Stage-1 unanchored first pass (omits contextCard in proposals, supplies it in blind critique). */
+	unanchored?: boolean;
+	/** council: append Minimalist Challenger seat (`cpro/claude-sonnet-5-5`). */
+	challenger?: boolean;
+	/** council: launch ephemeral loopback ShowMe HTML comparator on synthesis. */
+	showMe?: boolean;
 }
 
 export const RECON_SEAT_ID = "recon";
@@ -393,6 +447,8 @@ export interface FactoryEngineOptions {
 	runsRoot?: string;
 	timeouts?: { builderMs?: number; reviewerMs?: number; idleMs?: number; checkMs?: number };
 	now?: () => number;
+	showMeOptions?: ShowMeServerOptions;
+	onShowMeServer?: (server: ShowMeServer) => void;
 }
 
 class Halt extends Error {
@@ -406,6 +462,11 @@ class Halt extends Error {
 }
 
 function shortModel(model: string): string {
+	const cli = parseCliModel(model);
+	if (cli) {
+		if (!cli.model) return `cli:${cli.backend}`;
+		return `cli:${cli.model.replace(/^claude-/, "").replace(/:.*$/, "")}`;
+	}
 	const id = model.includes("/") ? model.slice(model.indexOf("/") + 1) : model;
 	return id.replace(/^claude-/, "").replace(/:.*$/, "");
 }
@@ -420,15 +481,27 @@ export class FactoryEngine {
 	private approvedWithNotes = false;
 	private readonly opts: FactoryEngineOptions;
 	private readonly autoRecon: boolean;
+	private readonly requestedIsolation?: IsolationMode;
+	private readonly builderThinking: ThinkingLevel;
+	private readonly resumeSessionFile?: string;
+	private readonly resumeWorktreePath?: string;
+	private scratchWt?: ScratchWorktree;
+	private effectiveCheckCommand?: string;
 
 	constructor(opts: FactoryEngineOptions, input: FactoryRunInput) {
 		this.opts = opts;
 		this.now = opts.now ?? Date.now;
 		this.autoRecon = shouldAutoRecon(input);
+		this.requestedIsolation = input.mode === "build_review" ? input.isolation : undefined;
+		this.builderThinking = input.builderThinking ?? DEFAULT_BUILDER_THINKING;
+		this.resumeSessionFile = input.mode === "build_review" && input.resumeSessionFile ? input.resumeSessionFile : undefined;
+		this.resumeWorktreePath = input.mode === "build_review" && input.resumeWorktreePath ? input.resumeWorktreePath : undefined;
 		const runId = input.runId ?? newRunId();
 		const cwd = path.resolve(input.cwd);
 		const builderModel = input.builderModel || DEFAULT_BUILDER_MODEL;
-		const lenses = resolveLenses(input.mode, builderModel, input.lenses);
+		const isCouncil = input.mode === "council";
+		const councilSeats = isCouncil ? resolveCouncilSeats(input.councilSeats ?? input.lenses, input.challenger) : undefined;
+		const lenses = isCouncil ? [] : resolveLenses(input.mode, builderModel, input.lenses);
 		this.packet = {
 			runId,
 			mode: input.mode,
@@ -439,11 +512,16 @@ export class FactoryEngine {
 			checkCommand: input.checkCommand || undefined,
 			builderModel,
 			lenses,
-			maxRepairs: Math.max(0, input.maxRepairs ?? DEFAULT_MAX_REPAIRS),
+			maxRepairs: isCouncil ? 1 : Math.max(0, input.maxRepairs ?? DEFAULT_MAX_REPAIRS),
 			createdAt: new Date(this.now()).toISOString(),
 			reviewBase: input.mode === "review_only" && input.reviewBase ? input.reviewBase : undefined,
 			reviewTarget: input.mode === "review_only" && input.reviewTarget ? input.reviewTarget : undefined,
+			councilSeats,
+			unanchored: isCouncil ? Boolean(input.unanchored) : undefined,
+			challenger: isCouncil ? Boolean(input.challenger) : undefined,
+			showMe: isCouncil ? Boolean(input.showMe) : undefined,
 		};
+		this.effectiveCheckCommand = this.packet.checkCommand;
 		this.store = new RunStore(cwd, runId, opts.runsRoot);
 		const seats: SeatState[] = [];
 		const seat = (s: Omit<SeatState, "family" | "status" | "round" | "turn" | "activity" | "totalTokens" | "cost">): SeatState => ({
@@ -463,14 +541,18 @@ export class FactoryEngine {
 			seats.push(seat({ id: "builder", role: "builder", label: "Builder", model: builderModel, epistemic: "Code · pending" }));
 			seats.push(seat({ id: "gate", role: "gate", label: "Check", model: "mechanical", epistemic: "Check · pending" }));
 		}
-		lenses.forEach((l, i) => seats.push(seat({ id: `reviewer-${i}`, role: "reviewer", label: l.name, lens: l.name, model: l.model, epistemic: "Audit · pending" })));
+		if (councilSeats) {
+			councilSeats.forEach((c, i) => seats.push(seat({ id: `council-${i}`, role: "council", label: c.name, lens: c.name, model: c.model, epistemic: "Council · pending" })));
+		} else {
+			lenses.forEach((l, i) => seats.push(seat({ id: `reviewer-${i}`, role: "reviewer", label: l.name, lens: l.name, model: l.model, epistemic: "Audit · pending" })));
+		}
 		this.state = {
 			runId,
 			repoSlug: this.store.slug,
 			mode: input.mode,
 			cwd,
 			status: "running",
-			phase: this.autoRecon ? "recon" : input.mode === "build_review" ? "build" : "review",
+			phase: this.autoRecon ? "recon" : input.mode === "build_review" ? "build" : isCouncil ? "propose" : "review",
 			round: 1,
 			maxRepairs: this.packet.maxRepairs,
 			startedAt: this.now(),
@@ -546,16 +628,91 @@ export class FactoryEngine {
 		throw new Halt("needs_you", "runner_error", `${seat.label} (${seat.model}) ${r.status}: ${r.error ?? ""}${r.stderrTail ? `\nstderr tail:\n${r.stderrTail.slice(-1200)}` : ""}`);
 	}
 
+	private execCwd(): string {
+		return this.scratchWt ? this.scratchWt.wtCwd : this.packet.cwd;
+	}
+
+	private async prepareBuildIsolation(): Promise<void> {
+		if (this.packet.mode !== "build_review") return;
+		if (this.resumeWorktreePath) {
+			try {
+				const wt = await reattachScratchWorktree(this.resumeWorktreePath, this.packet.cwd);
+				this.scratchWt = wt;
+				this.packet.isolation = "worktree";
+				this.state.isolation = "worktree";
+				this.state.worktreePath = wt.wtRoot;
+				this.state.worktreeBranch = wt.branch;
+				this.effectiveCheckCommand = rewriteCheckCommandForWorktree(this.packet.checkCommand, wt.repoRoot, wt.wtRoot);
+				try {
+					this.store.writePacket(this.packet);
+				} catch {
+					// ignore
+				}
+				this.emit("worktree_reattached", { wtRoot: wt.wtRoot, wtCwd: wt.wtCwd, branch: wt.branch, baseHead: wt.baseHead });
+				return;
+			} catch (err) {
+				if (err instanceof WorktreeUnavailableError) throw new Halt("needs_you", "worktree_unavailable", err.message);
+				throw err;
+			}
+		}
+		if (this.requestedIsolation === "inplace") {
+			const top = await probeWorktreeSupport(this.packet.cwd);
+			if (!top.ok && (top.reason === "not_git" || top.reason === "sparse")) {
+				throw new Halt("needs_you", "worktree_unavailable", top.detail);
+			}
+			this.packet.isolation = "inplace";
+			this.state.isolation = "inplace";
+			return;
+		}
+		const probe = await probeWorktreeSupport(this.packet.cwd);
+		if (!probe.ok) {
+			if (this.requestedIsolation === "worktree" || probe.reason === "sparse" || probe.reason === "not_git") {
+				throw new Halt("needs_you", "worktree_unavailable", probe.detail);
+			}
+			// Omitted isolation on an unborn git repo (git init without commits yet): fall back cleanly to inplace.
+			this.packet.isolation = "inplace";
+			this.state.isolation = "inplace";
+			this.emit("worktree_fallback", { reason: probe.reason, detail: probe.detail });
+			return;
+		}
+		try {
+			const wt = await createScratchWorktree({
+				cwd: this.packet.cwd,
+				runDir: this.store.dir,
+				runId: this.packet.runId,
+				laneId: "build",
+				tmpDir: this.store.path("tmp"),
+			});
+			this.scratchWt = wt;
+			this.packet.isolation = "worktree";
+			this.state.isolation = "worktree";
+			this.state.worktreePath = wt.wtRoot;
+			this.state.worktreeBranch = wt.branch;
+			this.effectiveCheckCommand = rewriteCheckCommandForWorktree(this.packet.checkCommand, wt.repoRoot, wt.wtRoot);
+			try {
+				this.store.writePacket(this.packet);
+			} catch {
+				// ignore
+			}
+			this.emit("worktree_created", { wtRoot: wt.wtRoot, wtCwd: wt.wtCwd, branch: wt.branch, baseHead: wt.baseHead });
+		} catch (err) {
+			if (err instanceof WorktreeUnavailableError) throw new Halt("needs_you", "worktree_unavailable", err.message);
+			throw err;
+		}
+	}
+
 	async run(): Promise<FactoryResult> {
 		try {
 			this.store.writePacket(this.packet);
 		} catch {
 			// ignore
 		}
-		this.emit("run_start", { mode: this.packet.mode, lenses: this.packet.lenses, builderModel: this.packet.builderModel, autoRecon: this.autoRecon });
+		this.emit("run_start", { mode: this.packet.mode, lenses: this.packet.lenses, builderModel: this.packet.builderModel, autoRecon: this.autoRecon, requestedIsolation: this.requestedIsolation });
 		try {
+			await this.prepareBuildIsolation();
 			if (this.autoRecon) await this.runRecon();
 			if (this.packet.mode === "review_only") await this.runReviewOnly();
+			else if (this.packet.mode === "council") await this.runCouncil();
 			else await this.runBuildReview();
 		} catch (err) {
 			if (err instanceof Halt) {
@@ -569,6 +726,21 @@ export class FactoryEngine {
 			}
 		}
 		if (this.controller.signal.aborted && this.state.status === "running") this.state.status = "aborted";
+		if (this.scratchWt) {
+			const wt = this.scratchWt;
+			const shouldRemove =
+				this.state.status === "aborted" ||
+				(!this.state.builderSessionFile && (await worktreeUnchanged(wt, this.store.path("tmp"))));
+			if (shouldRemove) {
+				await removeScratchWorktree(wt);
+				this.scratchWt = undefined;
+				this.state.worktreePath = undefined;
+				this.state.worktreeBranch = undefined;
+				this.emit("worktree_removed", { reason: this.state.status });
+			} else {
+				this.emit("worktree_preserved", { wtRoot: wt.wtRoot, branch: wt.branch, status: this.state.status });
+			}
+		}
 		this.state.phase = "done";
 		this.state.endedAt = this.now();
 		for (const s of this.state.seats) {
@@ -578,7 +750,7 @@ export class FactoryEngine {
 			}
 		}
 		const result = this.result();
-		this.emit("run_end", { status: result.status, verdict: result.verdict, reason: result.needsYouReason, rounds: result.rounds });
+		this.emit("run_end", { status: result.status, verdict: result.verdict, reason: result.needsYouReason, rounds: result.rounds, isolation: result.isolation, worktreePath: result.worktreePath });
 		return result;
 	}
 
@@ -596,6 +768,11 @@ export class FactoryEngine {
 			runDir: s.runDir,
 			builderSessionFile: s.builderSessionFile,
 			message: s.message,
+			isolation: s.isolation,
+			worktreePath: s.worktreePath,
+			worktreeBranch: s.worktreeBranch,
+			council: s.council,
+			showMeUrl: s.showMeUrl,
 		};
 	}
 
@@ -610,7 +787,7 @@ export class FactoryEngine {
 		this.state.phase = "recon";
 		this.emit("recon_start");
 		try {
-			const r = await runStructuralRecon({ cwd: this.packet.cwd });
+			const r = await runStructuralRecon({ cwd: this.execCwd() });
 			this.packet.contextCard = r.contextCard;
 			// The card advertises HEAD~1..HEAD on a clean tree: review exactly that comparison.
 			if (this.packet.mode === "review_only" && !this.packet.reviewBase && r.recentBase) this.packet.reviewBase = r.recentBase;
@@ -624,7 +801,7 @@ export class FactoryEngine {
 		}
 		s.status = "done";
 		s.endedAt = this.now();
-		this.state.phase = this.packet.mode === "build_review" ? "build" : "review";
+		this.state.phase = this.packet.mode === "build_review" ? "build" : this.packet.mode === "council" ? "propose" : "review";
 		try {
 			this.store.writePacket(this.packet);
 		} catch {
@@ -632,6 +809,253 @@ export class FactoryEngine {
 		}
 		this.emit();
 		this.checkAbort();
+	}
+
+	/**
+	 * Capture digest when `cwd` is inside a git repository. Walk ancestors for a `.git` marker first so
+	 * git discovery refusals (e.g. `safe.directory` ownership errors) or `core.sparseCheckout=true` fail
+	 * closed instead of silently disabling `DIRTY_MUTATION`.
+	 */
+	private async captureCouncilDigest(cwd: string): Promise<WorkingTreeDigest | undefined> {
+		let cur = path.resolve(cwd);
+		let hasGitMarker = false;
+		for (;;) {
+			if (fs.existsSync(path.join(cur, ".git"))) {
+				hasGitMarker = true;
+				break;
+			}
+			const parent = path.dirname(cur);
+			if (parent === cur) break;
+			cur = parent;
+		}
+		if (!hasGitMarker) {
+			try {
+				await gitTopLevel(cwd);
+			} catch {
+				return undefined; // genuinely outside any git repository
+			}
+		}
+		return await captureWorkingTreeDigest(cwd);
+	}
+
+	private async runCouncil(): Promise<void> {
+		const cwd = this.execCwd();
+		const specs = this.packet.councilSeats ?? [];
+		const seats = this.state.seats.filter((s) => s.role === "council");
+
+		// Stage 1: parallel independent proposals (read-only + digest-guarded).
+		this.state.phase = "propose";
+		this.state.round = 1;
+		const beforePropose = await this.captureCouncilDigest(cwd);
+		for (const s of seats) {
+			s.status = "working";
+			s.round = 1;
+			s.startedAt = this.now();
+			s.endedAt = undefined;
+			s.activity = this.packet.unanchored ? "proposing (unanchored)" : "proposing";
+			s.epistemic = "Propose · running";
+		}
+		this.emit("council_propose_start", { unanchored: Boolean(this.packet.unanchored), challenger: Boolean(this.packet.challenger), seats: specs.length });
+		const propResults = await Promise.all(
+			seats.map((s, i) =>
+				this.opts.runner.run({
+					cwd,
+					prompt: councilProposalPrompt(this.packet, specs[i]!),
+					model: s.model,
+					readOnly: true,
+					stderrLogPath: this.store.path(`${s.id}-propose.stderr.log`),
+					timeoutMs: this.opts.timeouts?.reviewerMs,
+					idleTimeoutMs: this.opts.timeouts?.idleMs,
+					signal: this.controller.signal,
+					onTelemetry: this.telemetryInto(s),
+				}),
+			),
+		);
+		if (beforePropose) {
+			const guard1 = await verifyWorkingTreeUnchanged(cwd, beforePropose);
+			if (!guard1.ok) {
+				for (const s of seats) {
+					s.status = "needs_you";
+					s.epistemic = "Council · DIRTY_MUTATION";
+					s.endedAt = this.now();
+				}
+				this.emit("dirty_mutation", { stage: "propose", changedPaths: guard1.changedPaths });
+				throw new Halt("needs_you", "DIRTY_MUTATION", `DIRTY_MUTATION: read-only council proposal modified the working tree: ${guard1.changedPaths.join(", ")}`);
+			}
+		}
+		this.checkAbort();
+		const rawProposals: string[] = [];
+		propResults.forEach((r, i) => {
+			const s = seats[i]!;
+			this.classifyRunner(s, r);
+			if (!r.text.trim()) {
+				s.status = "needs_you";
+				s.epistemic = "Propose · empty";
+				s.endedAt = this.now();
+				throw new Halt("needs_you", "parse_error", `council seat ${s.label} (${s.model}) produced an empty proposal`);
+			}
+			rawProposals.push(r.text);
+			s.activity = "proposal submitted";
+			s.epistemic = "Propose · done";
+		});
+		try {
+			writeFileAtomic(
+				this.store.path("council-proposals.json"),
+				`${JSON.stringify(
+					seats.map((s, i) => ({ seatId: s.id, label: s.label, model: s.model, family: s.family, text: rawProposals[i] })),
+					null,
+					2,
+				)}\n`,
+			);
+		} catch {
+			// ignore
+		}
+		this.emit("council_propose_end", { count: rawProposals.length });
+
+		// Stage 2: blind anonymized critique & ranking (read-only + digest-guarded).
+		this.state.phase = "critique";
+		this.state.round = 2;
+		const anonymized: AnonymizedProposal[] = anonymizeProposals(this.packet.runId, seats, rawProposals);
+		try {
+			writeFileAtomic(
+				this.store.path("council-anonymization.json"),
+				`${JSON.stringify(
+					anonymized.map((a) => ({ label: a.label, seatId: a.seatId, seatLabel: a.seatLabel, model: a.model, family: a.family })),
+					null,
+					2,
+				)}\n`,
+			);
+		} catch {
+			// ignore
+		}
+		const beforeCritique = await this.captureCouncilDigest(cwd);
+		for (const s of seats) {
+			s.status = "working";
+			s.round = 2;
+			s.turn = 0;
+			s.activity = "blind critique & ranking";
+			s.epistemic = "Critique · running";
+		}
+		this.emit("council_critique_start", { labels: anonymized.map((a) => a.label) });
+		const critResults = await Promise.all(
+			seats.map((s, i) =>
+				this.opts.runner.run({
+					cwd,
+					prompt: councilCritiquePrompt(this.packet, specs[i]!, anonymized),
+					model: s.model,
+					readOnly: true,
+					stderrLogPath: this.store.path(`${s.id}-critique.stderr.log`),
+					timeoutMs: this.opts.timeouts?.reviewerMs,
+					idleTimeoutMs: this.opts.timeouts?.idleMs,
+					signal: this.controller.signal,
+					onTelemetry: this.telemetryInto(s),
+				}),
+			),
+		);
+		if (beforeCritique) {
+			const guard2 = await verifyWorkingTreeUnchanged(cwd, beforeCritique);
+			if (!guard2.ok) {
+				for (const s of seats) {
+					s.status = "needs_you";
+					s.epistemic = "Council · DIRTY_MUTATION";
+					s.endedAt = this.now();
+				}
+				this.emit("dirty_mutation", { stage: "critique", changedPaths: guard2.changedPaths });
+				throw new Halt("needs_you", "DIRTY_MUTATION", `DIRTY_MUTATION: read-only council critique modified the working tree: ${guard2.changedPaths.join(", ")}`);
+			}
+		}
+		this.checkAbort();
+		const expectedLabels = anonymized.map((a) => a.label);
+		const validBallots: Array<{ seatLabel: string; model: string; ballot: CouncilBallot }> = [];
+		let badSeat: { seat: SeatState; detail: string } | undefined;
+		critResults.forEach((r, i) => {
+			const s = seats[i]!;
+			this.classifyRunner(s, r);
+			try {
+				this.store.appendEvent("council_ballot_output", { seat: s.id, label: s.label, model: s.model, text: r.text });
+			} catch {
+				// ignore
+			}
+			const parsed = parseCouncilBallot(r.text, expectedLabels);
+			s.endedAt = this.now();
+			if (!parsed.ok) {
+				s.status = "needs_you";
+				s.activity = "invalid ballot";
+				s.epistemic = "Critique · parse error";
+				badSeat ??= { seat: s, detail: parsed.detail };
+				return;
+			}
+			s.status = "done";
+			s.activity = `ranked ${parsed.ballot.ranking.join(">")}`;
+			s.epistemic = parsed.ballot.clashes.length ? `Ranked · ${parsed.ballot.clashes.length} clash(es)` : "Ranked · clean";
+			validBallots.push({ seatLabel: s.label, model: s.model, ballot: parsed.ballot });
+		});
+		this.emit("council_critique_end", { validBallots: validBallots.length });
+		if (badSeat) {
+			throw new Halt("needs_you", "parse_error", `council judge ${badSeat.seat.label} (${badSeat.seat.model}) produced an invalid ballot: ${badSeat.detail}`);
+		}
+
+		// Stage 3: deterministic clash-preserving Borda synthesis (+ optional ShowMe comparator).
+		this.state.phase = "synthesize";
+		const synthesis = synthesizeCouncil(anonymized, validBallots);
+		this.state.council = synthesis;
+		try {
+			writeFileAtomic(this.store.path("council-synthesis.json"), `${JSON.stringify(synthesis, null, 2)}\n`);
+			writeFileAtomic(this.store.path("council-report.md"), synthesis.reportMarkdown);
+		} catch {
+			// ignore
+		}
+		if (this.packet.showMe) {
+			const rankByLabel = new Map(synthesis.rankings.map((r) => [r.label, r]));
+			const server = await startShowMeServer(
+				{
+					runId: this.packet.runId,
+					task: this.packet.verbatimPrompt,
+					unanchored: this.packet.unanchored,
+					challenger: this.packet.challenger,
+					synthesis,
+					proposals: anonymized.map((a) => {
+						const rk = rankByLabel.get(a.label);
+						return {
+							label: a.label,
+							seatId: a.seatId,
+							seatLabel: a.seatLabel,
+							model: a.model,
+							family: a.family,
+							text: a.rawText,
+							bordaScore: rk?.bordaScore ?? 0,
+							firstPlaceVotes: rk?.firstPlaceVotes ?? 0,
+							rank: rk?.rank ?? 0,
+							critiques: validBallots.map((b) => ({
+								reviewerLabel: b.seatLabel,
+								reviewerModel: b.model,
+								critique: b.ballot.critiques[a.label] ?? "",
+							})),
+						};
+					}),
+				},
+				{ preferredPort: 8765, ...this.opts.showMeOptions },
+			);
+			this.state.showMeUrl = server.url;
+			this.opts.onShowMeServer?.(server);
+			this.emit("council_showme_started", { url: server.url, port: server.port });
+		}
+		this.emit("council_synthesized", {
+			winner: synthesis.winner ? `${synthesis.winner.label}:${synthesis.winner.seatLabel}` : null,
+			tiedTop: synthesis.tiedTop,
+			clashes: synthesis.clashes.length,
+			traps: synthesis.traps.length,
+		});
+
+		if (synthesis.clashes.length > 0) {
+			throw new Halt(
+				"needs_you",
+				"council_clashes",
+				`${synthesis.clashes.length} open architectural clash(es) require your ruling: ${synthesis.clashes.map((c) => c.topic).join(" | ")}`,
+			);
+		}
+		this.state.verdict = synthesis.traps.length > 0 ? "APPROVED_WITH_NOTES" : "APPROVED";
+		this.state.status = "verified";
 	}
 
 	private async runReviewOnly(): Promise<void> {
@@ -644,13 +1068,13 @@ export class FactoryEngine {
 	}
 
 	private async runBuildReview(): Promise<void> {
-		const cwd = this.packet.cwd;
+		const cwd = this.execCwd();
 		const tmpDir = this.store.path("tmp");
-		const baselineDigest = await captureWorkingTreeDigest(cwd);
+		// On a reattached preserved worktree, keep the ORIGINAL setup baseline so Owns and Round-1 review cover all prior + resumed edits.
+		const baselineDigest = this.scratchWt ? this.scratchWt.scratchBaselineDigest : await captureWorkingTreeDigest(cwd);
 		const baseHead = baselineDigest.head;
-		// Exact tree snapshot of the pre-build working tree (dirty edits included; .git/index untouched).
-		const baseTree = await snapshotTree(cwd, tmpDir);
-		this.emit("baseline", { head: baseHead, tree: baseTree, dirtyPaths: Object.keys(baselineDigest.entries).length });
+		const baseTree = this.scratchWt ? this.scratchWt.scratchBaseTree : await snapshotTree(cwd, tmpDir);
+		this.emit("baseline", { head: baseHead, tree: baseTree, dirtyPaths: Object.keys(baselineDigest.entries).length, isolation: this.state.isolation, resumed: Boolean(this.resumeWorktreePath || this.resumeSessionFile) });
 
 		// Build
 		const builder = this.seat("builder");
@@ -658,11 +1082,13 @@ export class FactoryEngine {
 		builder.round = 1;
 		builder.startedAt = this.now();
 		builder.epistemic = "Code · running";
-		this.emit("build_start");
+		this.emit("build_start", { cwd });
 		const br = await this.opts.runner.run({
 			cwd,
 			prompt: builderPrompt(this.packet),
 			model: this.packet.builderModel,
+			thinking: this.builderThinking,
+			sessionFile: this.resumeSessionFile,
 			stderrLogPath: this.store.path("builder.stderr.log"),
 			timeoutMs: this.opts.timeouts?.builderMs,
 			idleTimeoutMs: this.opts.timeouts?.idleMs,
@@ -702,9 +1128,29 @@ export class FactoryEngine {
 				prevReviewedTree = currTree;
 				this.state.prevReviewedSha = currTree;
 				this.state.headSha = await gitHead(cwd);
-				this.settleVerdict(outcome);
 				ledger = outcome.blocking;
-				if (ledger.length === 0) return; // verified
+				if (ledger.length === 0) {
+					this.checkAbort();
+					if (this.scratchWt) {
+						const wt = this.scratchWt;
+						const integ = await integrateScratchWorktree(wt, currTree, { runId: this.packet.runId, tmpDir, signal: this.controller.signal });
+						if (this.controller.signal.aborted) throw new Halt("aborted", undefined, "run aborted");
+						if (!integ.ok) {
+							this.emit("worktree_conflict", { reason: integ.reason, detail: integ.detail, paths: integ.paths });
+							throw new Halt("needs_you", "worktree_conflict", `${integ.detail} (worktree preserved at ${wt.wtRoot})`);
+						}
+						await removeScratchWorktree(wt);
+						this.scratchWt = undefined;
+						this.state.worktreePath = undefined;
+						this.state.worktreeBranch = undefined;
+						this.state.headSha = await gitHead(this.packet.cwd);
+						this.emit("worktree_integrated", { paths: integ.paths, headAdvanced: integ.headAdvanced, wtHead: integ.wtHead });
+					}
+					this.checkAbort();
+					this.settleVerdict(outcome);
+					return; // verified
+				}
+				this.settleVerdict(outcome);
 			}
 			// Blocking findings or a failed check → bounded repair.
 			const repairsDone = round - 1;
@@ -728,13 +1174,14 @@ export class FactoryEngine {
 		g.status = "working";
 		g.round = round;
 		g.startedAt = this.now();
-		g.activity = this.packet.checkCommand ? `$ ${this.packet.checkCommand}` : "owns check";
+		const cmd = this.effectiveCheckCommand;
+		g.activity = cmd ? `$ ${this.packet.checkCommand ?? cmd}` : "owns check";
 		g.epistemic = "Check · running";
 		this.state.phase = "gate";
 		this.emit("gate_start", { round });
 		const res = await runMechanicalGate({
-			cwd: this.packet.cwd,
-			checkCommand: this.packet.checkCommand,
+			cwd: this.execCwd(),
+			checkCommand: cmd,
 			owns: this.packet.owns,
 			baselineDigest: baseline,
 			logPath: this.store.path(`check-r${round}.log`),
@@ -775,9 +1222,10 @@ export class FactoryEngine {
 		builder.epistemic = "Code · repairing";
 		this.emit("repair_start", { round, sessionFile, findings: ledger });
 		const r = await this.opts.runner.run({
-			cwd: this.packet.cwd,
+			cwd: this.execCwd(),
 			prompt: repairPrompt(this.packet, round, ledger, gate),
 			model: this.packet.builderModel,
+			thinking: this.builderThinking,
 			sessionFile,
 			stderrLogPath: this.store.path("builder.stderr.log"),
 			timeoutMs: this.opts.timeouts?.builderMs,
@@ -796,7 +1244,7 @@ export class FactoryEngine {
 	private async reviewWave(round: number, scope: string, ledger: Finding[], reviewedTree?: string): Promise<{ verdicts: ParsedVerdict[]; blocking: Finding[]; notes: Finding[] }> {
 		this.state.phase = "review";
 		this.state.round = round;
-		const cwd = this.packet.cwd;
+		const cwd = this.execCwd();
 		const before = await captureWorkingTreeDigest(cwd);
 		this.lastReviewedTree = reviewedTree;
 		const reviewers = this.state.seats.filter((s) => s.role === "reviewer");
@@ -903,7 +1351,22 @@ export function summarizeState(s: FactoryState): string {
 		lines.push("Notes (non-blocking):");
 		for (const f of s.notes.slice(0, 12)) lines.push(`  [${f.severity}] ${f.file ? `${f.file} — ` : ""}${f.title}${f.lens ? ` (${f.lens})` : ""}`);
 	}
+	if (s.council) {
+		if (s.council.winner) {
+			lines.push(`Council winner: Proposal ${s.council.winner.label} (${s.council.winner.seatLabel} · ${shortModel(s.council.winner.model)}, ${s.council.winner.bordaScore} Borda pts)`);
+		}
+		if (s.council.clashes.length) {
+			lines.push("Open architectural clashes:");
+			for (const c of s.council.clashes) lines.push(`  [CLASH] ${c.topic}`);
+		}
+		if (s.council.traps.length) {
+			lines.push("Traps caught:");
+			for (const t of s.council.traps.slice(0, 8)) lines.push(`  [TRAP] ${t.text} (${t.reportedBy.join(", ")})`);
+		}
+	}
+	if (s.showMeUrl) lines.push(`ShowMe comparator: ${s.showMeUrl}`);
 	if (s.builderSessionFile) lines.push(`Builder session: ${s.builderSessionFile}`);
+	if (s.worktreePath) lines.push(`Preserved worktree: ${s.worktreePath}${s.worktreeBranch ? ` (branch ${s.worktreeBranch})` : ""}`);
 	if (s.runDir) lines.push(`Run dir: ${s.runDir}`);
 	return lines.join("\n");
 }

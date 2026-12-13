@@ -22,3 +22,24 @@
    - Consider enforcing a sensible timeout in `./scripts/check.sh` (or the factory's check runner) so a stuck test fails fast rather than blocking indefinitely.
 3. **Builder prompt / hygiene for temporary mutations:**
    - Instruct builders that any script temporarily modifying source files to verify tests must wrap cleanup in `trap '...' EXIT` and run each test invocation under `timeout` (or mutate only inside a temp copy/worktree).
+
+
+---
+
+# Dogfooding Note — 2026-12-12 (Run `20261212-231354-86d382` — Builder 30m Wall-Clock Guillotine)
+
+## What happened
+
+1. The Slice 2A builder (`cpro/claude-opus-5-5`) inherited `thinkingLevel: "high"` and spent ~20 minutes burning 10k–26k output tokens per turn (~96k tokens across 6 turns) on tiny `grep` scouting calls.
+2. Once it finished scouting and started actively writing code (`worktree.ts`, `runners/external-cli.ts`, `types.ts`), the blind 30-minute wall-clock timeout (`defaultTimeoutMs = 30 * 60_000` in `runners/pi-rpc.ts` / `runners/external-cli.ts`) unconditionally killed it (`SIGTERM` → `SIGKILL`) mid-flight right as it was making progress.
+
+## Follow-up fixes requested
+
+1. **Replace the blind 30m wall-clock kill with a soft progress check (keep idle watchdog as hard kill):**
+   - **Idle / hang watchdog (hard kill):** Keep killing after N minutes (e.g., 5–10m) of zero RPC/output events — that catches genuinely wedged processes/tests.
+   - **Soft progress check instead of instant 30m guillotine:** Inspect live builder progress (recent `write`/`edit` or test tool calls, dirty diff, current turn activity):
+     - **Actively writing/testing:** Auto-extend in bounded chunks (e.g., +15m up to a higher hard safety ceiling like 60m) and/or send an RPC `steer` nudge (*"Checkpoint reached — finish current edits, run check, and wrap up cleanly"*) instead of killing mid-edit.
+     - **Stalled in pure scouting (0 file writes after ~10–15m):** Send an RPC `steer` nudge (*"Stop scouting and start implementing files now"*) well before minute 30.
+     - **Checkpoint escalation:** If a hard checkpoint is reached, surface `NEEDS YOU` with an easy **Extend / Resume builder session** action (reusing the persisted `builderSessionFile`) rather than discarding momentum.
+2. **Explicit default thinking level for headless builders:**
+   - Do not let headless `PiRpcRunner` builders blindly inherit `high` thinking (which caused 2–4m/turn over-deliberation on `opus-5-5`). Default headless builders to `--thinking medium` (configurable via `RunOptions`).

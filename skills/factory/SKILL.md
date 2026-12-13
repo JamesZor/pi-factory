@@ -25,9 +25,9 @@ Walk the questions top to bottom and stop at the first "yes".
       └─ yes → review_only  (Pattern 1 separate verifier + Pattern 5 specialist lenses; read-only, no loop)
 3. Does the task need an autonomous builder whose output must pass a mechanical gate AND
    cross-family specialist review before it is accepted (a well-specified feature/slice with a check command)?
-      └─ yes → build_review (Pattern 1 + 5 + 7: build → check → reviewers ⇄ bounded repair loop)
+      └─ yes → build_review (Pattern 1 + 5 + 7: isolated scratch git worktree build → check → reviewers ⇄ bounded repair loop)
 4. Is it an open design question with real trade-offs where independent model families should weigh in?
-      └─ yes → council       (Pattern 4 — upcoming; for now: review_only with 3 lenses, or stay solo and ask)
+      └─ yes → council       (Pattern 4: 3 cross-family proposals → blind Proposal A..D critique + Borda rank → clash-preserving synthesis)
 5. Can the work be split into DISJOINT lanes with non-overlapping Owns: paths?
       └─ yes → parallel_lanes (Pattern 2 — upcoming; for now: sequential build_review per lane)
 6. Several candidate solutions scored by a deterministic eval?  → best_of_n (Pattern 3 — reserved, V1.1)
@@ -35,7 +35,8 @@ Walk the questions top to bottom and stop at the first "yes".
 ```
 
 Rule of thumb for the estimate you report: `review_only` ≈ 1.5–2.5x tokens (one read-only pass per lens);
-`build_review` ≈ 3–6x (builder + gate + lenses, up to 2 repair rounds).
+`build_review` ≈ 3–6x (isolated scratch-worktree builder + gate + lenses, up to 2 repair rounds);
+`council` ≈ 3–5x (3–4 parallel proposals + blind peer critique/ranking wave).
 
 ## Pattern 6 — pass instructions verbatim (hard rule)
 
@@ -47,7 +48,7 @@ receives both verbatim; a middle-manager rewrite is exactly the telephone game t
 ## Which tool to call
 
 - **`factory_propose`** (preferred when *you* are recommending orchestration): pass
-  `recommendedRecipe` (`solo` | `review_only` | `build_review`), the verbatim `task`, a one-sentence `reason`
+  `recommendedRecipe` (`solo` | `review_only` | `build_review` | `council`), the verbatim `task`, a one-sentence `reason`
   grounded in the flowchart, and `estimatedTax` (e.g. `"~2.1x tokens, 2 parallel read-only lenses"`), plus
   optional `lenses`, `owns`, `checkCommand`, `builderModel`, `maxRepairs`.
   - `solo` returns immediately with no UI — use it to record that you considered and declined orchestration.
@@ -58,7 +59,8 @@ receives both verbatim; a middle-manager rewrite is exactly the telephone game t
   or in non-interactive modes. Background by default — a summary message arrives on completion; **do not
   poll**. Omit `contextCard` to let the `<1s` JIT recon seat build one (`autoRecon: false` disables it).
 - **`factory_status`**: inspect, abort or clear the current run.
-- Users can launch directly with `/factory`, `/factory review [notes]`, `/factory build [notes]`.
+- Users can launch directly with `/factory`, `/factory review [notes]`, `/factory build [notes]`, `/factory council [question]`.
+- External CLI fallback (`ExternalCliRunner`): any seat (`builderModel`, `lenses`, `councilSeats`) accepts `cli:claude[/<model>]` or `cli:agy[/<model>]` when a Pi provider hits 5-hour quota or OAuth expiry.
 
 ## After a run
 

@@ -104,6 +104,13 @@ export const SWITCH_MODE_OPTION = "Switch mode (Review Report-Only vs Build ⇄ 
 export const SOLO_OPTION = "Stay Solo (0x coordination tax — cancel)";
 export const LAUNCHER_OPTIONS = [LAUNCH_OPTION, CUSTOMISE_OPTION, SWITCH_MODE_OPTION, SOLO_OPTION] as const;
 
+export const COUNCIL_PRESETS: ReadonlyArray<{ label: string; unanchored: boolean; challenger: boolean; showMe: boolean }> = [
+	{ label: "3 cross-family seats (Context-Anchored)", unanchored: false, challenger: false, showMe: false },
+	{ label: "3 seats + Unanchored First Pass", unanchored: true, challenger: false, showMe: false },
+	{ label: "4 seats (+ Minimalist Challenger)", unanchored: false, challenger: true, showMe: false },
+	{ label: "4 seats (+ Challenger + Unanchored + ShowMe :8765)", unanchored: true, challenger: true, showMe: true },
+];
+
 export const LENS_PRESETS: ReadonlyArray<{ label: string; lenses: string[] }> = [
 	{ label: "Correctness only", lenses: ["correctness"] },
 	{ label: "Correctness + Security", lenses: ["correctness", "security"] },
@@ -169,13 +176,29 @@ export function inferOwns(paths: readonly string[]): string[] {
 	return out.size ? [...out].sort() : [];
 }
 
-function planSummary(p: { mode: FactoryMode; lenses: string[]; owns: string[]; checkCommand?: string; builderModel?: string }, recon: ReconResult): string {
+function planSummary(
+	p: { mode: FactoryMode; lenses: string[]; owns: string[]; checkCommand?: string; builderModel?: string; unanchored?: boolean; challenger?: boolean; showMe?: boolean },
+	recon: ReconResult,
+): string {
 	const scope = recon.dirtyPaths.length
 		? `${recon.dirtyPaths.length} dirty file(s)`
 		: recon.changedPaths.length
 			? `${recon.changedPaths.length} file(s) in HEAD~1..HEAD`
 			: "clean tree";
 	const where = recon.isGit ? `${sanitizeLine(recon.branch ?? "?", 60)}@${sanitizeLine(recon.head)}` : "no git";
+	if (p.mode === "council") {
+		const seatCount = p.challenger ? 4 : 3;
+		return [
+			"Model Council",
+			`${seatCount} seats (blind A..${p.challenger ? "D" : "C"})`,
+			where,
+			p.unanchored ? "unanchored" : "anchored",
+			p.challenger ? "+challenger" : "",
+			p.showMe ? "+ShowMe" : "",
+		]
+			.filter(Boolean)
+			.join(" · ");
+	}
 	const build = p.mode === "build_review";
 	return [
 		build ? "Build ⇄ Repair" : "Review report-only",
@@ -196,7 +219,10 @@ export function inferLaunchPlan(recon: ReconResult, seed: LaunchSeed = {}, cwd: 
 	const lenses = seed.lenses && seed.lenses.length ? [...seed.lenses] : inferLenses(touched);
 	const checkCommand = seed.checkCommand?.trim() ? seed.checkCommand : inferCheckCommand(cwd, recon.isGit ? recon.root : undefined);
 	const owns = seed.owns && seed.owns.length ? [...seed.owns] : inferOwns(touched);
-	const summary = planSummary({ mode, lenses, owns, checkCommand, builderModel: seed.builderModel }, recon);
+	const summary = planSummary(
+		{ mode, lenses, owns, checkCommand, builderModel: seed.builderModel, unanchored: seed.unanchored, challenger: seed.challenger, showMe: seed.showMe },
+		recon,
+	);
 	return { mode, lenses, checkCommand, owns, fileCount: touched.length, summary };
 }
 
@@ -211,6 +237,7 @@ export function unsafeSeedFields(seed: LaunchSeed): string[] {
 	if (seed.builderModel !== undefined && hasTerminalControls(seed.builderModel)) bad.push("builderModel");
 	if (seed.owns?.some(hasTerminalControls)) bad.push("owns");
 	if (seed.lenses?.some(hasTerminalControls)) bad.push("lenses");
+	if (seed.councilSeats?.some(hasTerminalControls)) bad.push("councilSeats");
 	return bad;
 }
 
@@ -279,6 +306,9 @@ export async function alignAndBuildRunInput(ctx: LauncherContext, opts: AlignOpt
 			let checkCommand = inferred.checkCommand;
 			let watchOut: string | undefined;
 			let task = seed.task?.trim() ? seed.task : undefined;
+			let unanchored = Boolean(seed.unanchored);
+			let challenger = Boolean(seed.challenger);
+			let showMe = Boolean(seed.showMe);
 
 			const choice = await ctx.ui.select(bannerTitle(inferred, seed), [...LAUNCHER_OPTIONS], dialog);
 			if (choice === undefined) return cancelled;
@@ -286,10 +316,19 @@ export async function alignAndBuildRunInput(ctx: LauncherContext, opts: AlignOpt
 			if (!(LAUNCHER_OPTIONS as readonly string[]).includes(choice)) return cancelled;
 
 			if (choice === CUSTOMISE_OPTION) {
-				const preset = await ctx.ui.select("Lens preset", LENS_PRESETS.map((p) => p.label), dialog);
-				const picked = LENS_PRESETS.find((p) => p.label === preset);
-				if (!picked) return cancelled;
-				lenses = [...picked.lenses];
+				if (mode === "council") {
+					const preset = await ctx.ui.select("Council options", COUNCIL_PRESETS.map((p) => p.label), dialog);
+					const picked = COUNCIL_PRESETS.find((p) => p.label === preset);
+					if (!picked) return cancelled;
+					unanchored = picked.unanchored;
+					challenger = picked.challenger;
+					showMe = picked.showMe;
+				} else {
+					const preset = await ctx.ui.select("Lens preset", LENS_PRESETS.map((p) => p.label), dialog);
+					const picked = LENS_PRESETS.find((p) => p.label === preset);
+					if (!picked) return cancelled;
+					lenses = [...picked.lenses];
+				}
 				const w = await ctx.ui.input("Custom watch-out focus (optional; Enter = none, Esc = cancel)", "e.g. race in session_shutdown cleanup", dialog);
 				if (w === undefined) return cancelled;
 				if (w.trim()) watchOut = w;
@@ -322,6 +361,12 @@ export async function alignAndBuildRunInput(ctx: LauncherContext, opts: AlignOpt
 				if (!t.trim()) return { kind: "solo", reason: "no build task given" } as const;
 				task = t;
 			}
+			if (mode === "council" && !task) {
+				const t = await ctx.ui.input("Council question (verbatim design or trade-off question)", "Describe the architectural choice", dialog);
+				if (t === undefined) return cancelled;
+				if (!t.trim()) return { kind: "solo", reason: "no council question given" } as const;
+				task = t;
+			}
 			if (!task) task = DEFAULT_REVIEW_TASK;
 			// Watch-out is appended verbatim to the task and the context card (Pattern 6).
 			if (watchOut) task = `${task}\n\nWatch-out focus (verbatim from the user): ${watchOut}`;
@@ -333,7 +378,7 @@ export async function alignAndBuildRunInput(ctx: LauncherContext, opts: AlignOpt
 				task,
 				contextCard,
 				cwd: ctx.cwd,
-				lenses,
+				lenses: mode === "council" ? undefined : lenses,
 				owns: mode === "build_review" ? owns : undefined,
 				checkCommand: mode === "build_review" ? checkCommand : undefined,
 				builderModel: seed.builderModel,
@@ -343,6 +388,10 @@ export async function alignAndBuildRunInput(ctx: LauncherContext, opts: AlignOpt
 				// Clean tree: the banner advertised HEAD~1..HEAD, so pin BOTH base and target commit shas.
 				reviewBase: mode === "review_only" && recon.dirtyPaths.length === 0 ? recon.recentBase : undefined,
 				reviewTarget: mode === "review_only" && recon.dirtyPaths.length === 0 && recon.recentBase ? recon.recentHead : undefined,
+				councilSeats: mode === "council" ? seed.councilSeats : undefined,
+				unanchored: mode === "council" ? unanchored : undefined,
+				challenger: mode === "council" ? challenger : undefined,
+				showMe: mode === "council" ? showMe : undefined,
 			};
 			return { kind: "launch", input, inference: { ...inferred, mode, lenses, owns, checkCommand }, recon, watchOut } as const;
 		}, { signal });

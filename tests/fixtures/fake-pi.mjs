@@ -36,6 +36,7 @@ const uiWaiters = new Map();
 // A resumed session already has assistant text from earlier turns.
 let lastText = sessionArg ? "Verdict: APPROVED (stale text from a previous turn)" : null;
 const uiResponses = [];
+const steers = [];
 
 function usage(input, output) {
 	return { input, output, cacheRead: 0, cacheWrite: 0, totalTokens: input + output, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: (input + output) / 1e6 } };
@@ -178,6 +179,25 @@ async function handlePrompt(id, prompt) {
 		const resp = await Promise.race([waiter, sleep(3000).then(() => null)]);
 		text = resp?.cancelled ? "ui:cancelled" : "ui:timeout";
 	}
+	if (prompt.includes("#scouting-nudge")) {
+		await emit({ type: "turn_start" });
+		await emit({ type: "tool_execution_start", toolCallId: "tc-r", toolName: "read", args: { path: "README.md" } });
+		await sleep(160);
+		await emit({ type: "tool_execution_end", toolCallId: "tc-r", toolName: "read", isError: false });
+		text = `steers:${steers.length}:${steers[0] ?? ""}`;
+	}
+	if (prompt.includes("#soft-extend")) {
+		await emit({ type: "turn_start" });
+		await emit({ type: "tool_execution_start", toolCallId: "tc-w", toolName: "write", args: { path: "src/a.ts" } });
+		await sleep(220);
+		await emit({ type: "tool_execution_end", toolCallId: "tc-w", toolName: "write", isError: false });
+		text = `extended-ok:steers=${steers.length}`;
+	}
+	if (prompt.includes("#no-write-stall")) {
+		await emit({ type: "turn_start" });
+		await emit({ type: "tool_execution_start", toolCallId: "tc-r2", toolName: "read", args: { path: "README.md" } });
+		await sleep(350);
+	}
 	if (prompt.includes("#uievents")) {
 		await emit({ type: "extension_ui_request", id: "st-1", method: "setStatus", statusKey: "k", statusText: "busy" });
 		await emit({ type: "extension_ui_request", id: "wd-1", method: "setWidget", widgetKey: "w", widgetLines: ["x"] });
@@ -248,6 +268,9 @@ async function handle(cmd) {
 			}
 			return;
 		}
+		case "steer":
+			steers.push(String(cmd.message ?? ""));
+			return emit({ id: cmd.id, type: "response", command: "steer", success: true });
 		case "abort":
 			return emit({ id: cmd.id, type: "response", command: "abort", success: true });
 		default:

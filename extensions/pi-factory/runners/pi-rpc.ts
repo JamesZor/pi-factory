@@ -12,7 +12,7 @@
  *  - wall-clock, idle-event and AbortSignal limits; shutdown = end stdin → 1500ms → SIGTERM → 1000ms → SIGKILL.
  */
 
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -22,6 +22,10 @@ import type { AgentRunner, RunOptions, RunnerResult, RunnerStatus, RunnerTelemet
 export const STDERR_TAIL_BYTES = 8 * 1024;
 /** Every headless child: no extension discovery (so pi-factory/host extensions never load recursively). */
 export const HEADLESS_ARGS = ["--no-extensions"];
+/** Default thinking effort for headless builders (`medium` avoids 2–5m/turn over-deliberation on scouting). */
+export const DEFAULT_BUILDER_THINKING = "medium";
+/** Default thinking effort for headless read-only verifiers/council when `defaultThinking` is enabled. */
+export const DEFAULT_THINKING = "high";
 /** Read-only reviewer tool allowlist (combined with HEADLESS_ARGS). */
 export const READ_ONLY_ARGS = ["--tools", "read,grep,find,ls,bash", "--exclude-tools", "edit,write"];
 const BLOCKING_UI_METHODS = new Set(["select", "confirm", "input", "editor"]);
@@ -51,9 +55,23 @@ export function buildSpawnCommand(piBin: string, args: string[]): { command: str
 	return { command: piBin, argv: ["--mode", "rpc", ...args] };
 }
 
-export function buildRunArgs(opts: Pick<RunOptions, "model" | "sessionFile" | "readOnly" | "extraArgs">): string[] {
+const SAFE_ARG_CONTROL_RE = /[\x00-\x1f\x7f]/;
+
+function assertSafeRpcFlagValue(name: string, value: string | undefined): void {
+	if (value === undefined) return;
+	if (value === "") throw new Error(`${name} must not be empty`);
+	if (value.startsWith("-")) throw new Error(`${name} must not start with "-": ${JSON.stringify(value)}`);
+	if (SAFE_ARG_CONTROL_RE.test(value)) throw new Error(`${name} must not contain control characters: ${JSON.stringify(value)}`);
+}
+
+export function buildRunArgs(opts: Pick<RunOptions, "model" | "thinking" | "sessionFile" | "readOnly" | "extraArgs">, defaultThinking?: string): string[] {
+	assertSafeRpcFlagValue("model", opts.model);
+	assertSafeRpcFlagValue("sessionFile", opts.sessionFile);
+	const effThinking = opts.thinking ?? defaultThinking;
+	assertSafeRpcFlagValue("thinking", effThinking);
 	const args: string[] = [...HEADLESS_ARGS];
 	if (opts.model) args.push("--model", opts.model);
+	if (effThinking && !opts.model?.includes(":") && !(opts.extraArgs ?? []).includes("--thinking")) args.push("--thinking", effThinking);
 	if (opts.sessionFile) args.push("--session", opts.sessionFile);
 	if (opts.readOnly) args.push(...READ_ONLY_ARGS);
 	if (opts.extraArgs) args.push(...opts.extraArgs);
@@ -160,6 +178,18 @@ function summarizeArgs(args: unknown): string {
 	return one.length > 60 ? `${one.slice(0, 59)}…` : one;
 }
 
+function cwdStatusFingerprint(cwd: string): string {
+	try {
+		return execFileSync("git", ["-C", cwd, "--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-uall"], {
+			encoding: "utf8",
+			timeout: 3000,
+			stdio: ["ignore", "pipe", "ignore"],
+		});
+	} catch {
+		return "";
+	}
+}
+
 /** Control-flow marker: the prompt was handled without an assistant turn (status ok, text ""). */
 class HandledNoTurn extends Error {}
 
@@ -175,6 +205,8 @@ export interface PiRpcRunnerOptions {
 	piBin?: string;
 	/** Extra args appended to every run (before per-run `extraArgs`). */
 	baseArgs?: string[];
+	/** Default `--thinking <level>` passed unless `model` carries `:<thinking>` or `extraArgs` passes `--thinking`. */
+	defaultThinking?: string;
 	env?: NodeJS.ProcessEnv;
 	defaultTimeoutMs?: number;
 	defaultIdleTimeoutMs?: number;
@@ -227,7 +259,7 @@ export class PiRpcRunner implements AgentRunner {
 	}
 
 	async run(opts: RunOptions): Promise<RunnerResult> {
-		const args = [...(this.options.baseArgs ?? []), ...buildRunArgs(opts)];
+		const args = [...(this.options.baseArgs ?? []), ...buildRunArgs(opts, this.options.defaultThinking)];
 		const { command, argv } = buildSpawnCommand(this.piBin, args);
 		const timeoutMs = opts.timeoutMs ?? this.options.defaultTimeoutMs ?? 30 * 60_000;
 		const idleTimeoutMs = opts.idleTimeoutMs ?? this.options.defaultIdleTimeoutMs ?? 10 * 60_000;
@@ -328,9 +360,18 @@ export class PiRpcRunner implements AgentRunner {
 			});
 		});
 
-		const wallTimer = setTimeout(() => fail("timeout", `wall-clock timeout after ${timeoutMs}ms`), timeoutMs);
-		let idleTimer: ReturnType<typeof setTimeout> | undefined;
+		const useSoftDefault = !opts.readOnly && opts.timeoutMs === undefined && this.options.defaultTimeoutMs === undefined;
+		const scoutingNudgeMs = opts.progressPolicy?.scoutingNudgeMs ?? (useSoftDefault ? 12 * 60_000 : 0);
+		const extensionChunkMs = opts.progressPolicy?.extensionChunkMs ?? (useSoftDefault ? 15 * 60_000 : 0);
+		const maxWallMs = Math.max(timeoutMs, opts.progressPolicy?.maxTimeoutMs ?? (useSoftDefault ? 60 * 60_000 : timeoutMs));
+		let writeEditCount = 0;
+		let windowActiveProgress = false;
+		let elapsedBudgetMs = timeoutMs;
+		let lastFingerprint = (scoutingNudgeMs > 0 || extensionChunkMs > 0) ? cwdStatusFingerprint(opts.cwd) : "";
 		let finished = false;
+		let wallTimer: ReturnType<typeof setTimeout>;
+		let scoutingTimer: ReturnType<typeof setTimeout> | undefined;
+		let idleTimer: ReturnType<typeof setTimeout> | undefined;
 		const bumpIdle = () => {
 			if (idleTimer) clearTimeout(idleTimer);
 			if (finished) return; // late records after the protocol phase must not re-arm the timer
@@ -350,6 +391,49 @@ export class PiRpcRunner implements AgentRunner {
 			}
 		};
 		child.stdin?.on("error", () => {});
+
+		const hasFileChanges = (): boolean => {
+			const cur = cwdStatusFingerprint(opts.cwd);
+			if (cur !== lastFingerprint) {
+				lastFingerprint = cur;
+				writeEditCount += 1;
+				windowActiveProgress = true;
+				return true;
+			}
+			return false;
+		};
+
+		const onWallCheckpoint = () => {
+			if (finished) return;
+			if (!windowActiveProgress) hasFileChanges();
+			if (extensionChunkMs > 0 && windowActiveProgress && elapsedBudgetMs < maxWallMs) {
+				const grant = Math.min(extensionChunkMs, maxWallMs - elapsedBudgetMs);
+				windowActiveProgress = false;
+				elapsedBudgetMs += grant;
+				telemetry.activity = `checkpoint extended (+${Math.max(1, Math.round(grant / 60_000))}m)`;
+				emit();
+				write({
+					type: "steer",
+					message:
+						"Wall-clock checkpoint reached (auto-extended because active file edits/tests were detected). Finish your current edits, run the mechanical check, and wrap up cleanly.",
+				});
+				wallTimer = setTimeout(onWallCheckpoint, grant);
+				return;
+			}
+			fail("timeout", `wall-clock timeout after ${elapsedBudgetMs}ms`);
+		};
+		wallTimer = setTimeout(onWallCheckpoint, timeoutMs);
+		if (scoutingNudgeMs > 0) {
+			scoutingTimer = setTimeout(() => {
+				if (finished || writeEditCount > 0 || hasFileChanges()) return;
+				telemetry.activity = "nudged: start writing";
+				emit();
+				write({
+					type: "steer",
+					message: "Progress checkpoint: no file writes or edits recorded yet. Stop scouting and begin implementing the required files now.",
+				});
+			}, scoutingNudgeMs);
+		}
 
 		/** Pending requests keyed by id; a response must match BOTH the id and the expected command. */
 		const pending = new Map<string, { command: string; resolve: (resp: Json) => void }>();
@@ -454,6 +538,12 @@ export class PiRpcRunner implements AgentRunner {
 				}
 				case "tool_execution_start": {
 					const name = typeof msg.toolName === "string" ? msg.toolName : "tool";
+					if (name === "write" || name === "edit") {
+						writeEditCount += 1;
+						windowActiveProgress = true;
+					} else if (name === "bash" && writeEditCount > 0) {
+						windowActiveProgress = true;
+					}
 					telemetry.toolName = name;
 					const a = summarizeArgs(msg.args);
 					telemetry.activity = a ? `${name} ${a}` : name;
@@ -587,6 +677,7 @@ export class PiRpcRunner implements AgentRunner {
 		// --- shutdown ----------------------------------------------------------------------
 		finished = true;
 		clearTimeout(wallTimer);
+		if (scoutingTimer) clearTimeout(scoutingTimer);
 		if (idleTimer) clearTimeout(idleTimer);
 		opts.signal?.removeEventListener("abort", onAbort);
 		if (status !== "ok") write({ type: "abort" });

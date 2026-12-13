@@ -2,7 +2,7 @@
  * pi-factory — shared Stage-0 types (pure; no runtime imports).
  */
 
-export type FactoryMode = "review_only" | "build_review";
+export type FactoryMode = "review_only" | "build_review" | "council";
 export type Family = "anthropic" | "openai" | "google" | "unknown";
 export type Severity = "P0" | "P1" | "P2" | "NIT";
 export type Verdict = "APPROVED" | "APPROVED_WITH_NOTES" | "REQUEST_CHANGES";
@@ -19,11 +19,20 @@ export type NeedsYouReason =
 	| "quota_paused"
 	| "owns_violation"
 	| "check_failed"
-	| "runner_error";
+	| "runner_error"
+	/** Live checkout drifted / scratch HEAD diverged / unsafe delta: verified work NOT integrated (worktree preserved). */
+	| "worktree_conflict"
+	/** `isolation: "worktree"` could not be honoured (non-git, unborn HEAD, sparse checkout, or setup failure). */
+	| "worktree_unavailable"
+	/** `council` uncovered irreducible architectural clashes (or a tied top Borda vote) requiring human ruling. */
+	| "council_clashes";
 
-export type SeatRole = "recon" | "builder" | "gate" | "reviewer";
+/** build_review execution isolation: scratch `git worktree` (default in a git repo with a commit) or in place. */
+export type IsolationMode = "worktree" | "inplace";
+
+export type SeatRole = "recon" | "builder" | "gate" | "reviewer" | "council";
 export type SeatStatus = "pending" | "working" | "needs_you" | "done" | "failed";
-export type Phase = "recon" | "build" | "gate" | "review" | "repair" | "done";
+export type Phase = "recon" | "build" | "gate" | "review" | "repair" | "propose" | "critique" | "synthesize" | "done";
 
 export type SurfaceMode = "topbar" | "topbar-rail" | "rail" | "clean" | "shaded" | "framed";
 export const SURFACE_MODES: readonly SurfaceMode[] = ["topbar", "topbar-rail", "rail", "clean", "shaded", "framed"];
@@ -77,6 +86,44 @@ export interface RunPacket {
 	reviewBase?: string;
 	/** review_only: optional pinned target commit (used when clean-tree HEAD~1..HEAD was confirmed). */
 	reviewTarget?: string;
+	/** Effective isolation (set once the run has probed the repository). */
+	isolation?: IsolationMode;
+	/** council: participating cross-family proposer/judge seats. */
+	councilSeats?: LensSpec[];
+	/** council: Stage-1 unanchored first pass (omits contextCard in proposals, supplies it in blind critique). */
+	unanchored?: boolean;
+	/** council: include 4th Minimalist Challenger seat (Ousterhout Design It Twice). */
+	challenger?: boolean;
+	/** council: serve ephemeral loopback ShowMe HTML comparator on completion. */
+	showMe?: boolean;
+}
+
+export interface CouncilClash {
+	topic: string;
+	positions: string[];
+	recommended?: string;
+	reportedBy: string[];
+}
+
+export interface CouncilRankEntry {
+	label: string;
+	seatId: string;
+	seatLabel: string;
+	model: string;
+	family: Family;
+	bordaScore: number;
+	firstPlaceVotes: number;
+	rank: number;
+}
+
+export interface CouncilSynthesis {
+	winner?: CouncilRankEntry;
+	tiedTop: boolean;
+	rankings: CouncilRankEntry[];
+	agreements: string[];
+	traps: Array<{ text: string; reportedBy: string[] }>;
+	clashes: CouncilClash[];
+	reportMarkdown: string;
 }
 
 /** Live telemetry streamed by a runner. */
@@ -106,10 +153,23 @@ export interface RunnerResult {
 	signal: string | null;
 }
 
+export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+
+export interface ProgressPolicy {
+	/** Send an RPC `steer` nudge if 0 write/edit tool calls have occurred after this many ms (0 disables). */
+	scoutingNudgeMs?: number;
+	/** Auto-extend wall-clock budget by this chunk when active write/edit/test progress occurred in the window (0 disables). */
+	extensionChunkMs?: number;
+	/** Hard upper ceiling on total wall-clock duration across all auto-extensions. */
+	maxTimeoutMs?: number;
+}
+
 export interface RunOptions {
 	cwd: string;
 	prompt: string;
 	model?: string;
+	/** Explicit `--thinking <level>` passed to headless Pi RPC children (builders default to `"medium"`). */
+	thinking?: ThinkingLevel;
 	/** Resume an existing session file (`--session <file>`). */
 	sessionFile?: string;
 	/** Read-only reviewer: `--no-extensions --tools read,grep,find,ls,bash --exclude-tools edit,write`. */
@@ -118,6 +178,8 @@ export interface RunOptions {
 	stderrLogPath?: string;
 	timeoutMs?: number;
 	idleTimeoutMs?: number;
+	/** Soft wall-clock progress check & pure-scouting nudge policy (PiRpcRunner builders). */
+	progressPolicy?: ProgressPolicy;
 	signal?: AbortSignal;
 	onTelemetry?: (t: RunnerTelemetry) => void;
 }
@@ -170,6 +232,15 @@ export interface FactoryState {
 	headSha?: string;
 	runDir?: string;
 	builderSessionFile?: string;
+	/** Effective isolation of this run (undefined until decided). */
+	isolation?: IsolationMode;
+	/** Scratch worktree root (set while it exists; preserved on needs_you/failed, cleared after removal). */
+	worktreePath?: string;
+	worktreeBranch?: string;
+	/** council: deterministic clash-preserving Borda synthesis. */
+	council?: CouncilSynthesis;
+	/** council: URL of ephemeral ShowMe HTML comparator when `showMe` was enabled. */
+	showMeUrl?: string;
 }
 
 export interface GateResult {
@@ -243,6 +314,10 @@ export interface LaunchSeed {
 	/** Coordination-tax rationale / estimate shown in the launcher title (factory_propose). */
 	reason?: string;
 	estimatedTax?: string;
+	councilSeats?: string[];
+	unanchored?: boolean;
+	challenger?: boolean;
+	showMe?: boolean;
 }
 
 export interface LaunchInference {
@@ -266,4 +341,10 @@ export interface FactoryResult {
 	runDir?: string;
 	builderSessionFile?: string;
 	message?: string;
+	isolation?: IsolationMode;
+	/** Preserved scratch worktree (needs_you / failed) so no builder work is lost. */
+	worktreePath?: string;
+	worktreeBranch?: string;
+	council?: CouncilSynthesis;
+	showMeUrl?: string;
 }

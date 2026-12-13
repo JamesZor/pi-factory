@@ -20,9 +20,12 @@ import type { TUI } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 
 import { FactoryEngine, type FactoryRunInput, summarizeState } from "./engine.ts";
-import { PiRpcRunner, signalGroup } from "./runners/pi-rpc.ts";
+import { CompositeRunner } from "./runners/external-cli.ts";
+import { signalGroup } from "./runners/pi-rpc.ts";
 import { SURFACE_MODES, type AgentRunner, type FactoryMode, type FactoryResult, type FactoryState, type LaunchSeed, type SurfaceMode, type WidgetView } from "./types.ts";
+import { RunStore } from "./store.ts";
 import { sanitizeLine, sanitizeText } from "./sanitize.ts";
+import type { ShowMeServer } from "./ui/html-server.ts";
 import { type AlignResult, type LauncherContext, alignAndBuildRunInput } from "./ui/launcher.ts";
 import { type WidgetTheme, renderFactoryWidget } from "./ui/widget.ts";
 
@@ -49,13 +52,15 @@ export interface PiFactoryOptions {
 }
 
 const RunParams = Type.Object({
-	mode: StringEnum(["review_only", "build_review"] as const, { description: "review_only: read-only cross-family review. build_review: build → gate → review ⇄ repair." }),
-	task: Type.String({ description: "The user's instruction, VERBATIM (never paraphrased)." }),
+	mode: StringEnum(["review_only", "build_review", "council"] as const, {
+		description: "review_only: read-only cross-family review. build_review: isolated build → gate → review ⇄ repair. council: 3-stage blind-ranked cross-family design council.",
+	}),
+	task: Type.String({ description: "The user's instruction or council design question, VERBATIM (never paraphrased)." }),
 	contextCard: Type.Optional(Type.String({ description: "≤40-line decisions/context card passed verbatim to every seat." })),
 	cwd: Type.Optional(Type.String({ description: "Repository directory (defaults to the session cwd)." })),
 	owns: Type.Optional(Type.Array(Type.String(), { description: "Owns: path patterns the builder may change (dir/ prefix, exact file, or * / ** glob)." })),
 	checkCommand: Type.Optional(Type.String({ description: "Mechanical check command; must exit 0 (run via sh -c, stdin /dev/null)." })),
-	builderModel: Type.Optional(Type.String({ description: "provider/model for the builder (default cpro/claude-opus-5-5)." })),
+	builderModel: Type.Optional(Type.String({ description: "provider/model for the builder (default cpro/claude-opus-5-5, or cli:claude / cli:agy)." })),
 	lenses: Type.Optional(
 		Type.Array(Type.String(), { description: 'Reviewer lenses: "correctness", "security", or "name=provider/model". Default: correctness.' }),
 	),
@@ -67,11 +72,33 @@ const RunParams = Type.Object({
 	reviewBase: Type.Optional(
 		Type.String({ description: "review_only: optional base git revision to diff from (e.g. HEAD~1 or main; auto-defaults to HEAD~1 when working tree is clean)." }),
 	),
+	isolation: Type.Optional(
+		StringEnum(["worktree", "inplace"] as const, {
+			description: "build_review execution isolation: scratch git worktree (default when cwd is a git repository with a commit) or inplace.",
+		}),
+	),
+	builderThinking: Type.Optional(
+		StringEnum(["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const, {
+			description: 'build_review: builder thinking level (default "medium" to prevent over-deliberation on scouting).',
+		}),
+	),
+	resumeSessionFile: Type.Optional(
+		Type.String({ description: "build_review: optional builderSessionFile to resume/extend a quota-paused or checkpointed builder session." }),
+	),
+	resumeWorktreePath: Type.Optional(
+		Type.String({ description: "build_review: optional preserved worktreePath from a paused run so prior edits & commits survive resume." }),
+	),
+	councilSeats: Type.Optional(
+		Type.Array(Type.String(), { description: 'council: custom seats ("role=provider/model"). Default: architect + systems + adversary across 3 families.' }),
+	),
+	unanchored: Type.Optional(Type.Boolean({ description: "council: Stage-1 unanchored first pass (omits contextCard in proposals, supplies it in blind critique)." })),
+	challenger: Type.Optional(Type.Boolean({ description: "council: append 4th Minimalist Challenger seat (Ousterhout Design It Twice)." })),
+	showMe: Type.Optional(Type.Boolean({ description: "council: serve ephemeral loopback ShowMe HTML comparator on completion." })),
 });
 
 const ProposeParams = Type.Object({
-	recommendedRecipe: StringEnum(["solo", "review_only", "build_review"] as const, {
-		description: "solo: stay single-agent (0x tax). review_only: read-only cross-family review. build_review: builder → gate → reviewers ⇄ repair.",
+	recommendedRecipe: StringEnum(["solo", "review_only", "build_review", "council"] as const, {
+		description: "solo: stay single-agent (0x tax). review_only: read-only cross-family review. build_review: isolated builder → gate → reviewers ⇄ repair. council: blind-ranked design council.",
 	}),
 	task: Type.String({ description: "The user's task, VERBATIM (never paraphrased)." }),
 	reason: Type.String({ description: "One-sentence coordination-tax rationale for the recommendation." }),
@@ -106,15 +133,24 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 	let tuiRef: TUI | undefined;
 	let refreshTimer: ReturnType<typeof setInterval> | undefined;
 	let lastStatus: string | undefined;
+	let activeShowMe: ShowMeServer | undefined;
 	const children = new Set<ChildProcess>();
 
+	function closeShowMe(): void {
+		const srv = activeShowMe;
+		activeShowMe = undefined;
+		if (srv) void srv.close();
+	}
+
+	const onChildSpawn = (child: ChildProcess) => {
+		children.add(child);
+		child.once("exit", () => children.delete(child));
+	};
 	const runner: AgentRunner =
 		options.runner ??
-		new PiRpcRunner({
-			onSpawn: (child) => {
-				children.add(child);
-				child.once("exit", () => children.delete(child));
-			},
+		new CompositeRunner({
+			cliOptions: { onSpawn: onChildSpawn },
+			piOptions: { onSpawn: onChildSpawn },
 		});
 
 	const hasUI = () => !disposed && !!ctxRef?.hasUI;
@@ -196,6 +232,7 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 
 	function clearWidget(): string {
 		if (engine && state?.status === "running") return "A run is active; use /factory abort first.";
+		closeShowMe();
 		state = undefined;
 		lastResult = undefined;
 		lastStatus = undefined;
@@ -242,6 +279,7 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 	function startRun(input: FactoryRunInput): { engine: FactoryEngine; promise: Promise<FactoryResult>; isCurrent: () => boolean; finish: () => void } {
 		// Invariant: no engine (and so no child process) is ever created for a disposed session.
 		if (disposed) throw new Error("session has ended; refusing to start a run");
+		closeShowMe();
 		const holder: { e?: FactoryEngine } = {};
 		const isCurrent = () => !disposed && holder.e !== undefined && engine === holder.e;
 		const e = new FactoryEngine(
@@ -251,6 +289,14 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 					if (isCurrent()) onState(s);
 				},
 				runsRoot: options.runsRoot,
+				onShowMeServer: (srv) => {
+					if (!isCurrent()) {
+						void srv.close();
+						return;
+					}
+					closeShowMe();
+					activeShowMe = srv;
+				},
 			},
 			input,
 		);
@@ -311,6 +357,10 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 	}
 
 	function startedText(e: FactoryEngine): string {
+		if (e.packet.mode === "council") {
+			const seats = (e.packet.councilSeats ?? []).map((s) => `${s.name}=${s.model}`).join(", ");
+			return `pi-factory run ${e.state.runId} started in the background (council; seats ${seats}). A summary message will arrive on completion; do not poll. Run dir: ${e.store.dir}`;
+		}
 		const lenses = e.packet.lenses.map((l) => `${l.name}=${l.model}${l.swappedFrom ? ` (swapped from ${l.swappedFrom})` : ""}`).join(", ");
 		return `pi-factory run ${e.state.runId} started in the background (${e.packet.mode}; builder ${e.packet.mode === "build_review" ? e.packet.builderModel : "n/a"}; lenses ${lenses}). A summary message will arrive on completion; do not poll. Run dir: ${e.store.dir}`;
 	}
@@ -396,6 +446,7 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 		epoch++;
 		sessionAbort.abort();
 		engine?.abort();
+		closeShowMe();
 		killChildren();
 		stopRefresh();
 		// Remove the widget while ctxRef is still valid, then drop every reference to the old session.
@@ -429,10 +480,10 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 		},
 	});
 
-	const COMMAND_COMPLETIONS = ["launch", "review", "build", "status", "clear", "abort", ...SURFACE_MODES.map((m) => `surface ${m}`)];
+	const COMMAND_COMPLETIONS = ["launch", "review", "build", "council", "resume", "status", "clear", "abort", ...SURFACE_MODES.map((m) => `surface ${m}`)];
 
 	pi.registerCommand("factory", {
-		description: "pi-factory: launch | review [notes] | build [notes] | status | surface <mode> | clear | abort",
+		description: "pi-factory: launch | review [notes] | build [notes] | council [question] | resume [notes] | status | surface <mode> | clear | abort",
 		getArgumentCompletions: (prefix) => {
 			const hits = COMMAND_COMPLETIONS.filter((o) => o.startsWith(prefix.trim()));
 			return hits.length ? hits.map((v) => ({ value: v, label: v })) : null;
@@ -455,14 +506,51 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 					notifyOutcome(ctx, await alignAndLaunch(ctx, rest.trim() ? { task: rest } : {}));
 					return;
 				case "review":
-				case "build": {
-					const mode: FactoryMode = sub === "build" ? "build_review" : "review_only";
+				case "build":
+				case "council": {
+					const mode: FactoryMode = sub === "build" ? "build_review" : sub === "council" ? "council" : "review_only";
 					if (engine) {
 						ctx.ui.notify(busyText(), "warning");
 						return;
 					}
-					// Notes are passed VERBATIM; an empty build task is prompted for inside the launcher.
+					// Notes are passed VERBATIM; an empty build/council task is prompted for inside the launcher.
 					notifyOutcome(ctx, await alignAndLaunch(ctx, { mode, task: rest.trim() ? rest : undefined }));
+					return;
+				}
+				case "resume": {
+					if (engine) {
+						ctx.ui.notify(busyText(), "warning");
+						return;
+					}
+					if (!state || state.mode !== "build_review" || !state.builderSessionFile) {
+						ctx.ui.notify("pi-factory: no paused build_review session to resume in this session.", "warning");
+						return;
+					}
+					const prevPacket = state.runDir ? new RunStore(state.cwd, state.runId, options.runsRoot).readPacket() : undefined;
+					const resumeTask = rest.trim()
+						? `${prevPacket?.verbatimPrompt ? `${prevPacket.verbatimPrompt}\n\n` : ""}Resume instruction (verbatim): ${rest}`
+						: (prevPacket?.verbatimPrompt ?? "Continue from your current progress, finish any remaining edits, run the check command, and wrap up cleanly.");
+					try {
+						const started = startRun({
+							mode: "build_review",
+							task: resumeTask,
+							contextCard: prevPacket?.contextCard,
+							cwd: state.cwd,
+							owns: prevPacket?.owns,
+							checkCommand: prevPacket?.checkCommand,
+							builderModel: prevPacket?.builderModel,
+							lenses: prevPacket?.lenses,
+							maxRepairs: prevPacket?.maxRepairs,
+							autoRecon: false,
+							isolation: state.worktreePath ? "worktree" : prevPacket?.isolation,
+							resumeSessionFile: state.builderSessionFile,
+							resumeWorktreePath: state.worktreePath,
+						});
+						steerOnCompletion(started);
+						ctx.ui.notify(sanitizeText(startedText(started.engine)), "info");
+					} catch (err) {
+						ctx.ui.notify(`pi-factory failed to resume: ${sanitizeLine((err as Error)?.message ?? String(err))}`, "error");
+					}
 					return;
 				}
 				case "status":
@@ -486,7 +574,7 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 					ctx.ui.notify(abortRun(), "info");
 					return;
 				default:
-					ctx.ui.notify("Usage: /factory [launch|review [notes]|build [notes]|status|surface <mode>|clear|abort]", "warning");
+					ctx.ui.notify("Usage: /factory [launch|review [notes]|build [notes]|council [question]|resume [notes]|status|surface <mode>|clear|abort]", "warning");
 			}
 		},
 	});
@@ -495,8 +583,8 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 		name: "factory_run",
 		label: "Factory Run",
 		description:
-			"Run a deterministic pi-factory pipeline: review_only (parallel read-only cross-family reviewers, digest-guarded) or build_review (builder → mechanical gate → reviewers ⇄ bounded repair loop on P0/P1). Pass the user's task VERBATIM. Background by default; a summary message arrives when it finishes.",
-		promptSnippet: "factory_run: cross-family review / build⇄review loops with a live TUI widget",
+			"Run a deterministic pi-factory pipeline: review_only (parallel read-only cross-family reviewers, digest-guarded), build_review (isolated scratch git worktree builder → mechanical gate → reviewers ⇄ bounded repair loop on P0/P1), or council (3-stage blind-ranked cross-family model council with clash-preserving synthesis and optional ShowMe HTML comparator). Pass the user's task VERBATIM. Background by default; a summary message arrives when it finishes.",
+		promptSnippet: "factory_run: cross-family review / isolated build⇄review / blind-ranked model council",
 		parameters: RunParams,
 		async execute(_id, params, signal, _onUpdate, ctx) {
 			ctxRef = ctx;
@@ -507,7 +595,7 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 				};
 			}
 			const input: FactoryRunInput = {
-				mode: params.mode === "build_review" ? "build_review" : "review_only",
+				mode: params.mode === "build_review" ? "build_review" : params.mode === "council" ? "council" : "review_only",
 				task: params.task,
 				contextCard: params.contextCard,
 				cwd: params.cwd || ctx.cwd,
@@ -518,6 +606,18 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 				maxRepairs: params.maxRepairs,
 				autoRecon: params.autoRecon,
 				reviewBase: params.reviewBase,
+				isolation: params.isolation === "inplace" ? "inplace" : params.isolation === "worktree" ? "worktree" : undefined,
+				builderThinking:
+					typeof params.builderThinking === "string" &&
+					(["off", "minimal", "low", "medium", "high", "xhigh", "max"] as readonly string[]).includes(params.builderThinking)
+						? (params.builderThinking as FactoryRunInput["builderThinking"])
+						: undefined,
+				resumeSessionFile: params.resumeSessionFile,
+				resumeWorktreePath: params.resumeWorktreePath,
+				councilSeats: params.councilSeats,
+				unanchored: params.unanchored,
+				challenger: params.challenger,
+				showMe: params.showMe,
 			};
 			let started: ReturnType<typeof startRun>;
 			try {
@@ -569,7 +669,7 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 				return { content: [{ type: "text", text: busyText() }], details: { decision: "busy", error: "busy", runId: engine.state.runId } };
 			}
 			const seed: LaunchSeed = {
-				mode: params.recommendedRecipe === "build_review" ? "build_review" : "review_only",
+				mode: params.recommendedRecipe === "build_review" ? "build_review" : params.recommendedRecipe === "council" ? "council" : "review_only",
 				task: params.task,
 				reason: params.reason,
 				estimatedTax: params.estimatedTax,

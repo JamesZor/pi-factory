@@ -70,6 +70,12 @@ function sanitize(s: string | undefined): string {
 
 function shortModel(model: string): string {
 	if (model === "mechanical") return "check";
+	if (model.startsWith("cli:")) {
+		const rest = model.slice(4);
+		const slash = rest.indexOf("/");
+		const label = slash >= 0 && rest.slice(slash + 1) ? rest.slice(slash + 1).replace(/^claude-/, "").replace(/:.*$/, "") : rest;
+		return sanitizeLine(`cli:${label}`);
+	}
 	const id = model.includes("/") ? model.slice(model.indexOf("/") + 1) : model;
 	return sanitizeLine(id.replace(/^claude-/, "").replace(/:.*$/, ""));
 }
@@ -190,6 +196,12 @@ function upstreamLabel(state: FactoryState): { label: string; color: string } {
 	const r = state.seats.find((s) => s.role === "recon");
 	if (r && (r.status === "working" || r.status === "pending")) return { label: "● JIT Recon", color: "accent" };
 	if (r && (r.status === "needs_you" || r.status === "failed")) return { label: "! JIT Recon", color: "warning" };
+	if (state.mode === "council") {
+		if (state.phase === "propose") return { label: "● Propose", color: "accent" };
+		if (state.phase === "critique") return { label: "● Blind Rank", color: "accent" };
+		if (state.phase === "synthesize") return { label: "● Synthesize", color: "accent" };
+		return { label: "✓ Anon Rank", color: "success" };
+	}
 	if (state.mode === "review_only") return r ? { label: "✓ JIT Recon", color: "success" } : { label: "✓ Scope", color: "success" };
 	const b = state.seats.find((s) => s.role === "builder");
 	const g = state.seats.find((s) => s.role === "gate");
@@ -202,10 +214,14 @@ function upstreamLabel(state: FactoryState): { label: string; color: string } {
 }
 
 function downstreamLabel(state: FactoryState): { label: string; color: string } {
+	if (state.mode === "council" && state.needsYouReason === "council_clashes") return { label: "! Clashes", color: "warning" };
 	if (state.status === "needs_you" || state.status === "failed") return { label: "! NEEDS YOU", color: "warning" };
 	if (state.status === "aborted") return { label: "✗ Aborted", color: "error" };
-	if (state.status === "verified") return { label: `✓ ${state.verdict === "APPROVED_WITH_NOTES" ? "Approved+notes" : "Approved"}`, color: "success" };
-	return { label: "○ Verdict", color: "dim" };
+	if (state.status === "verified") {
+		if (state.mode === "council") return { label: "✓ Consensus", color: "success" };
+		return { label: `✓ ${state.verdict === "APPROVED_WITH_NOTES" ? "Approved+notes" : "Approved"}`, color: "success" };
+	}
+	return { label: state.mode === "council" ? "○ Synthesis" : "○ Verdict", color: "dim" };
 }
 
 function seatShortStat(s: SeatState): string {
@@ -218,8 +234,14 @@ function seatShortStat(s: SeatState): string {
 }
 
 function reviewerSeats(state: FactoryState): SeatState[] {
-	const r = state.seats.filter((s) => s.role === "reviewer");
+	const r = state.seats.filter((s) => s.role === "reviewer" || s.role === "council");
 	return r.length ? r : state.seats;
+}
+
+function widgetModeLabel(state: FactoryState): string {
+	if (state.mode === "council") return "council";
+	if (state.mode === "review_only") return "review";
+	return state.isolation === "worktree" ? "build⇄review[wt]" : "build⇄review";
 }
 
 function headerRow(state: FactoryState, now: number, view: "drawer" | "compact", withTitle: boolean): Row {
@@ -229,7 +251,9 @@ function headerRow(state: FactoryState, now: number, view: "drawer" | "compact",
 		{ t: ` · ${formatElapsed((state.endedAt ?? now) - state.startedAt)} · Alt+W${view === "drawer" ? "▴" : "▾"}`, c: "dim" },
 	];
 	const left: Seg[] = [{ t: "Π ", c: urgent ? "warning" : state.status === "verified" ? "success" : "accent", b: true }];
-	if (withTitle) left.push({ t: state.mode === "review_only" ? "review" : "build⇄review", c: "text", b: true }, { t: ` ${state.runId}`, c: "dim" });
+	if (withTitle) {
+		left.push({ t: widgetModeLabel(state), c: "text", b: true }, { t: ` ${state.runId}`, c: "dim" });
+	}
 	return { left, right };
 }
 
@@ -410,7 +434,7 @@ export function renderFactoryWidget(state: FactoryState | undefined, width: numb
 
 	if (framed) {
 		const rc = railColor(state);
-		const title = ` Π factory · ${state.mode === "review_only" ? "review" : "build⇄review"} `;
+		const title = ` Π factory · ${widgetModeLabel(state)} `;
 		const info = ` R${state.round}/${state.maxRepairs + 1} · ${formatElapsed((state.endedAt ?? now) - state.startedAt)} `;
 		const fill = width - 2 - visibleWidth(title) - visibleWidth(info);
 		if (fill >= 1) out.push(paint(theme, [{ t: "╭", c: rc }, { t: title, c: "text", b: true }, { t: "─".repeat(fill), c: "borderMuted" }, { t: info, c: "muted" }, { t: "╮", c: rc }]));
