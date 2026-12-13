@@ -8,8 +8,9 @@ import type { NodeHandlers } from "../graph/index.ts";
 import { FileLeaseManager, resolveGitCommonLocksDir } from "../locks.ts";
 import { renderDecisionsMarkdown, renderFindingsMarkdown, renderStateMarkdown } from "../memory/index.ts";
 import { mockupGate } from "../nodes/mockup-gate.ts";
-import { runSequentialTicketLoop } from "../nodes/ticket-loop.ts";
+import { resolveTicketLoopSchedule, runTicketLoop, withPublishSerial } from "../nodes/ticket-loop.ts";
 import type { CandidateReviewer, TicketExecutor } from "../nodes/ticket-loop.ts";
+import { eligibleReadyTickets } from "../store/index.ts";
 import { openPresetStore, readProjectConfig } from "../presets/index.ts";
 import { runTmuxTicket } from "../tmux/index.ts";
 import { sha256Hex } from "../types.ts";
@@ -28,7 +29,17 @@ export const TICKET_LOOP_WORKFLOW = deepFreeze<WorkflowSpec>({
 		{ id: "state", kind: "memory", op: "write", tier: "state" },
 	],
 });
-const workflows = new Map([...BUILTIN_WORKFLOWS, [TICKET_LOOP_WORKFLOW.id, TICKET_LOOP_WORKFLOW]]);
+/** Same as TICKET_LOOP_WORKFLOW, but runs provably disjoint ready tickets concurrently. */
+export const DISJOINT_TICKET_LOOP_WORKFLOW = deepFreeze<WorkflowSpec>({
+	version: 1, id: "ticket-loop-parallel", label: "Run imported tickets (disjoint parallel)", isolation: "branch_build",
+	inputs: {}, outputs: {}, edges: [],
+	nodes: [
+		{ id: "tickets", kind: "loop", over: "tickets", mode: "disjoint_parallel", subgraph: "ticket-build" },
+		{ id: "state", kind: "memory", op: "write", tier: "state" },
+	],
+});
+const workflows = new Map([...BUILTIN_WORKFLOWS,
+	[TICKET_LOOP_WORKFLOW.id, TICKET_LOOP_WORKFLOW], [DISJOINT_TICKET_LOOP_WORKFLOW.id, DISJOINT_TICKET_LOOP_WORKFLOW]]);
 
 export interface RunTicketFlowOptions {
 	flowId?: string;
@@ -36,6 +47,8 @@ export interface RunTicketFlowOptions {
 	targetBranch?: string;
 	sprint?: string;
 	checkCommand?: string;
+	/** Overrides the loop node's `config.maxConcurrency`. */
+	maxConcurrency?: number;
 	executeTicket: TicketExecutor;
 	reviewCandidate?: CandidateReviewer;
 }
@@ -74,8 +87,25 @@ export class FlowManager {
 		const store = preset === this.store.preset ? this.store : openPresetStore(this.repoRoot, this.leases, preset);
 		store.init({ version: 1, preset, defaultTargetBranch: opts.defaultTargetBranch, createdAt: new Date().toISOString() });
 		this.projectStore = store;
+		if (existing && opts.defaultTargetBranch !== undefined && existing.defaultTargetBranch !== opts.defaultTargetBranch) {
+			this.writeConfig({ ...existing, defaultTargetBranch: opts.defaultTargetBranch });
+		}
 		this.syncMemory();
 		return this.store.loadSnapshot().config;
+	}
+
+	/** Atomic config rewrite under the store lease (the store has no config-update API). */
+	private writeConfig(config: ProjectConfig): void {
+		const lease = this.leases.acquire("store");
+		try {
+			const file = join(this.repoRoot, ".factory", "config.json");
+			if (!lstatSync(file, { throwIfNoEntry: false })?.isFile()) throw new Error(`Unsafe project config: ${file}`);
+			const tmp = `${file}.${randomUUID()}.tmp`;
+			try {
+				writeFileSync(tmp, `${JSON.stringify(config, null, 2)}\n`, { flag: "wx" });
+				renameSync(tmp, file);
+			} finally { rmSync(tmp, { force: true }); }
+		} finally { lease.release(); }
 	}
 
 	importTicketsJsonl(jsonlText: string): { imported: number; keys: string[] } {
@@ -125,6 +155,7 @@ export class FlowManager {
 			checkpoint.targetRef = target.targetRef;
 			checkpoint.targetBranch = target.targetRef.slice("refs/heads/".length);
 			checkpoint.sprint = sprint;
+			if (saved) this.reopenTicketLoops(checkpoint, workflow, sprint);
 			const subgraphs = new Map(BUILTIN_SUBGRAPHS);
 			for (const spec of this.store.listSubGraphSpecs()) subgraphs.set(spec.id, spec);
 			const executor = new GraphExecutor({ workflow, handlers: this.handlers(opts, sprint), builtinWorkflows: workflows });
@@ -135,6 +166,23 @@ export class FlowManager {
 			this.syncMemory();
 			return result;
 		} finally { lease.release(); }
+	}
+
+	/**
+	 * A settled flow's ticket loop is `done` (or parked) in the checkpoint, so the executor would skip it.
+	 * Re-open it when new ready work exists or when resuming a paused flow.
+	 */
+	private reopenTicketLoops(checkpoint: FlowCheckpoint, workflow: WorkflowSpec, sprint?: string): void {
+		if (checkpoint.status !== "completed" && checkpoint.status !== "needs_you" && checkpoint.status !== "paused") return;
+		const snapshot = this.store.loadSnapshot();
+		for (const node of workflow.nodes) {
+			if (node.kind !== "loop" || node.over !== "tickets") continue;
+			const state = checkpoint.nodes[node.id];
+			if (!state || state.status === "pending" || state.status === "running") continue;
+			const resuming = checkpoint.status !== "completed" || state.status === "needs_you";
+			if (!resuming && !eligibleReadyTickets(snapshot, { sprint: sprint ?? node.sprint }).length) continue;
+			checkpoint.nodes[node.id] = { nodeId: node.id, status: "pending", lastError: "reopened: re-running ticket loop" };
+		}
 	}
 
 	private handlers(opts: RunTicketFlowOptions, sprint?: string): NodeHandlers {
@@ -148,17 +196,20 @@ export class FlowManager {
 				return { status: "failed", error: "Standalone gate not available; pass checkCommand to the ticket flow" };
 			},
 			loop: async (node, _inputs, { checkpoint, subgraphs }) => {
-				if (node.kind !== "loop" || node.over !== "tickets" || (node.mode && node.mode !== "sequential") ||
+				if (node.kind !== "loop" || node.over !== "tickets" ||
 					Object.keys(node.inputs ?? {}).length || Object.keys(node.outputs ?? {}).length) {
-					return { status: "failed", error: "Headless bootstrap supports only the portless sequential ticket loop" };
+					return { status: "failed", error: "Headless ticket flows support only portless ticket loops" };
 				}
+				const loopOpts = { mode: node.mode ?? "sequential", maxConcurrency: opts.maxConcurrency, sprint, node };
+				try { resolveTicketLoopSchedule(loopOpts); }
+				catch (error) { return { status: "failed", error: error instanceof Error ? error.message : String(error) }; }
 				const subgraph = subgraphs.get(node.subgraph);
 				const builtin = BUILTIN_SUBGRAPHS.get("ticket-build")!;
 				if (!subgraph || specSha256(subgraph) !== specSha256(builtin)) {
 					return { status: "failed", error: "Headless bootstrap supports only the built-in ticket-build subgraph" };
 				}
-				const result = await runSequentialTicketLoop({ ...opts, store: this.store, integrator: this.integrator,
-					leases: this.leases, checkpoint, sprint: sprint ?? node.sprint });
+				const result = await runTicketLoop({ ...opts, ...loopOpts, store: this.store, integrator: this.integrator,
+					leases: this.leases, checkpoint });
 				return result.status === "completed" ? { status: "done", outputs: {} } : result;
 			},
 			memory: async (node) => {
@@ -202,6 +253,15 @@ export class FlowManager {
 	}
 
 	async landFlow(flowId: string, targetBranch?: string): Promise<LandFlowResult> {
+		if (!/^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$/.test(flowId)) return { ok: false, code: "invalid_flow", message: `Invalid flow ID: ${flowId}` };
+		// Hold the flow lease for the land so a run cannot start publishing to the flow ref mid-land.
+		const lease = this.leases.tryAcquire(`flow-${flowId}`);
+		if (!lease) return { ok: false, code: "flow_busy", message: `Flow ${flowId} is running; wait for it to settle before landing` };
+		try { return await this.landUnderFlowLease(flowId, targetBranch); }
+		finally { lease.release(); }
+	}
+
+	private async landUnderFlowLease(flowId: string, targetBranch?: string): Promise<LandFlowResult> {
 		const flowRef = this.store.loadCheckpoint(flowId)?.targetRef;
 		if (!flowRef) return { ok: false, code: "flow_ref_missing", message: `No integration ref recorded for flow ${flowId}` };
 		const current = targetBranch === undefined ? await git(this.repoRoot, ["symbolic-ref", "-q", "HEAD"]) : undefined;
@@ -209,6 +269,6 @@ export class FlowManager {
 		if (!targetRef) return { ok: false, code: "invalid_ref", message: "Specify a target branch or check out the destination branch" };
 		const [flowHead, expectedOld] = await Promise.all([refHead(this.repoRoot, flowRef), refHead(this.repoRoot, targetRef)]);
 		if (!flowHead || !expectedOld) return { ok: false, code: "ref_missing", message: "Flow and target refs must both exist to land" };
-		return this.integrator.landFlow({ flowId, flowRef, flowHead, targetRef, expectedOld });
+		return withPublishSerial(this.leases.locksDir, () => this.integrator.landFlow({ flowId, flowRef, flowHead, targetRef, expectedOld }));
 	}
 }
