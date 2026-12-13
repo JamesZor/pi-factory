@@ -16,8 +16,10 @@ import path from "node:path";
 import {
 	type WorkingTreeDigest,
 	captureWorkingTreeDigest,
+	git,
 	gitHead,
 	gitTopLevel,
+	ownsViolations,
 	runMechanicalGate,
 	scopeDiff,
 	snapshotTree,
@@ -34,7 +36,21 @@ import {
 	resolveCouncilSeats,
 	synthesizeCouncil,
 } from "./council.ts";
+import {
+	LaneConfigError,
+	type LaneDelta,
+	type LaneValidation,
+	applyEntriesToTree,
+	commitStagingTree,
+	findDeltaCollision,
+	laneTreeDelta,
+	materializeDeltas,
+	normalizeLanes,
+	unionOwns,
+	validateDisjointLanes,
+} from "./lanes.ts";
 import { runStructuralRecon } from "./recon.ts";
+import { syncRepoTracker } from "./tracker.ts";
 import { parseCliModel } from "./runners/external-cli.ts";
 import { DEFAULT_BUILDER_THINKING } from "./runners/pi-rpc.ts";
 import { RunStore, newRunId, writeFileAtomic } from "./store.ts";
@@ -48,6 +64,8 @@ import type {
 	Finding,
 	GateResult,
 	IsolationMode,
+	LaneSpec,
+	LaneState,
 	LensSpec,
 	NeedsYouReason,
 	ParsedVerdict,
@@ -63,11 +81,15 @@ import {
 	type ScratchWorktree,
 	WorktreeUnavailableError,
 	createScratchWorktree,
+	diffWorkingTreeDigests,
 	integrateScratchWorktree,
 	probeWorktreeSupport,
 	reattachScratchWorktree,
 	removeScratchWorktree,
 	rewriteCheckCommandForWorktree,
+	recordFactoryLiveWrites,
+	treesMatchModuloPrefixes,
+	worktreeHead,
 	worktreeUnchanged,
 } from "./worktree.ts";
 
@@ -430,6 +452,15 @@ export interface FactoryRunInput {
 	challenger?: boolean;
 	/** council: launch ephemeral loopback ShowMe HTML comparator on synthesis. */
 	showMe?: boolean;
+	/** parallel_lanes: 2..8 lanes with pairwise-disjoint Owns (validated at freeze time). */
+	lanes?: LaneSpec[];
+	/** Opt-in repo tracker directory (relative to the repo root): STATE.md + DECISIONS.md written after settlement. */
+	trackDir?: string;
+	/**
+	 * parallel_lanes resume: lanes whose preserved scratch worktree (and optional builder session) from an earlier
+	 * paused run are reattached. Other lanes start fresh; ALL lanes then pass the staging integration gate again.
+	 */
+	resumeLanes?: Record<string, { worktreePath: string; sessionFile?: string }>;
 }
 
 export const RECON_SEAT_ID = "recon";
@@ -461,6 +492,61 @@ class Halt extends Error {
 	}
 }
 
+/** Per-lane execution context (parallel_lanes). */
+interface LaneCtx {
+	spec: LaneSpec;
+	state: LaneState;
+	packet: RunPacket;
+	lenses: LensSpec[];
+	wt?: ScratchWorktree;
+	/** True when `wt` was reattached from a prior paused run (must never be auto-deleted on non-verified runs). */
+	reattached?: boolean;
+	checkCommand?: string;
+	builderSeat: string;
+	gateSeat: string;
+	/** parallel_lanes resume: continue this builder session in the reattached worktree. */
+	resumeSessionFile?: string;
+	reviewerSeats: string[];
+}
+
+export const STAGING_LANE_ID = "staging";
+export const STAGING_SEAT_ID = "staging-gate";
+
+/** The single live baseline of a parallel_lanes run: commit, symbolic branch ref, working-tree digest, and tree snapshot. */
+export interface LiveRef {
+	head: string;
+	symRef: string;
+	digest: WorkingTreeDigest;
+	tree: string;
+	ignorePrefixes: string[];
+}
+
+/**
+ * Every lane (fresh or reattached) and the staging worktree must derive from ONE live baseline: same commit,
+ * same symbolic branch ref, identical working-tree digest, AND identical working-tree snapshot (catching
+ * `assume-unchanged` / `skip-worktree` live edits that `git status` digests do not report).
+ */
+export async function matchesLiveRef(ref: LiveRef, wt: ScratchWorktree, tmpDir: string): Promise<boolean> {
+	if (wt.baseHead !== ref.head || (wt.baseSymbolicRef ?? "") !== ref.symRef) return false;
+	const prefixes = [...new Set([...ref.ignorePrefixes, ...wt.ignorePrefixes])];
+	if (diffWorkingTreeDigests(wt.liveBaselineDigest, ref.digest, prefixes).length !== 0) return false;
+	return treesMatchModuloPrefixes(wt.repoRoot, ref.tree, wt.liveBaseTree, prefixes, tmpDir);
+}
+
+/** Two scratch worktrees share one live baseline (commit, branch ref, live digest, and live tree). */
+export async function sameLiveBaseline(a: ScratchWorktree, b: ScratchWorktree, tmpDir: string): Promise<boolean> {
+	return matchesLiveRef(
+		{ head: a.baseHead, symRef: a.baseSymbolicRef ?? "", digest: a.liveBaselineDigest, tree: a.liveBaseTree, ignorePrefixes: a.ignorePrefixes },
+		b,
+		tmpDir,
+	);
+}
+
+/** Lane builder prompt frame: the verbatim run task plus the verbatim lane task (Pattern 6). */
+export function lanePrompt(topTask: string, lane: LaneSpec): string {
+	return `${topTask}\n\n### Your lane: ${lane.id} (verbatim lane task; other lanes run concurrently in disjoint Owns)\n${lane.task}`;
+}
+
 function shortModel(model: string): string {
 	const cli = parseCliModel(model);
 	if (cli) {
@@ -487,6 +573,10 @@ export class FactoryEngine {
 	private readonly resumeWorktreePath?: string;
 	private scratchWt?: ScratchWorktree;
 	private effectiveCheckCommand?: string;
+	private readonly laneValidation?: LaneValidation;
+	private readonly laneCtxs: LaneCtx[] = [];
+	private readonly trackDir?: string;
+	private readonly resumeLanes: Record<string, { worktreePath: string; sessionFile?: string }>;
 
 	constructor(opts: FactoryEngineOptions, input: FactoryRunInput) {
 		this.opts = opts;
@@ -500,8 +590,26 @@ export class FactoryEngine {
 		const cwd = path.resolve(input.cwd);
 		const builderModel = input.builderModel || DEFAULT_BUILDER_MODEL;
 		const isCouncil = input.mode === "council";
+		const isLanes = input.mode === "parallel_lanes";
 		const councilSeats = isCouncil ? resolveCouncilSeats(input.councilSeats ?? input.lenses, input.challenger) : undefined;
 		const lenses = isCouncil ? [] : resolveLenses(input.mode, builderModel, input.lenses);
+		let lanes: LaneSpec[] | undefined;
+		if (isLanes) {
+			const v = validateDisjointLanes(input.lanes);
+			if (!v.ok && v.kind === "invalid") throw new LaneConfigError(v.message);
+			this.laneValidation = v;
+			lanes = v.ok ? v.lanes : v.lanes;
+		}
+		const trackDir = typeof input.trackDir === "string" && input.trackDir.trim() ? input.trackDir.trim() : undefined;
+		this.trackDir = trackDir;
+		const rl = Object.create(null) as Record<string, { worktreePath: string; sessionFile?: string }>;
+		if (isLanes && input.resumeLanes) {
+			for (const k of Object.keys(input.resumeLanes)) {
+				const v = input.resumeLanes[k];
+				if (v) rl[k] = v;
+			}
+		}
+		this.resumeLanes = rl;
 		this.packet = {
 			runId,
 			mode: input.mode,
@@ -520,7 +628,10 @@ export class FactoryEngine {
 			unanchored: isCouncil ? Boolean(input.unanchored) : undefined,
 			challenger: isCouncil ? Boolean(input.challenger) : undefined,
 			showMe: isCouncil ? Boolean(input.showMe) : undefined,
+			lanes,
+			trackDir,
 		};
+		if (lanes) this.packet.owns = unionOwns(lanes);
 		this.effectiveCheckCommand = this.packet.checkCommand;
 		this.store = new RunStore(cwd, runId, opts.runsRoot);
 		const seats: SeatState[] = [];
@@ -541,7 +652,36 @@ export class FactoryEngine {
 			seats.push(seat({ id: "builder", role: "builder", label: "Builder", model: builderModel, epistemic: "Code · pending" }));
 			seats.push(seat({ id: "gate", role: "gate", label: "Check", model: "mechanical", epistemic: "Check · pending" }));
 		}
-		if (councilSeats) {
+		const laneStates: LaneState[] = [];
+		if (lanes) {
+			for (const spec of lanes) {
+				const lb = spec.builderModel || builderModel;
+				const ll = resolveLenses("build_review", lb, spec.lenses && spec.lenses.length ? spec.lenses : input.lenses);
+				const ls: LaneState = { id: spec.id, task: spec.task, owns: spec.owns, builderModel: lb, status: "pending", phase: "build", round: 0, openFindings: [], notes: [] };
+				laneStates.push(ls);
+				const prefix = `lane-${spec.id}`;
+				seats.push(seat({ id: `${prefix}-builder`, role: "builder", label: `${spec.id} Builder`, model: lb, epistemic: "Code · pending", lane: spec.id }));
+				seats.push(seat({ id: `${prefix}-gate`, role: "gate", label: `${spec.id} Check`, model: "mechanical", epistemic: "Check · pending", lane: spec.id }));
+				const reviewerSeats = ll.map((l, i) => {
+					const id = `${prefix}-reviewer-${i}`;
+					seats.push(seat({ id, role: "reviewer", label: `${spec.id} ${l.name}`, lens: l.name, model: l.model, epistemic: "Audit · pending", lane: spec.id }));
+					return id;
+				});
+				const lanePacket: RunPacket = {
+					...this.packet,
+					mode: "build_review",
+					verbatimPrompt: lanePrompt(input.task, spec),
+					owns: spec.owns,
+					checkCommand: spec.checkCommand || this.packet.checkCommand,
+					builderModel: lb,
+					lenses: ll,
+					lanes: undefined,
+					trackDir: undefined,
+				};
+				this.laneCtxs.push({ spec, state: ls, packet: lanePacket, lenses: ll, builderSeat: `${prefix}-builder`, gateSeat: `${prefix}-gate`, reviewerSeats });
+			}
+			seats.push(seat({ id: STAGING_SEAT_ID, role: "gate", label: "Staging Gate", model: "mechanical", epistemic: "Staging · pending", lane: STAGING_LANE_ID }));
+		} else if (councilSeats) {
 			councilSeats.forEach((c, i) => seats.push(seat({ id: `council-${i}`, role: "council", label: c.name, lens: c.name, model: c.model, epistemic: "Council · pending" })));
 		} else {
 			lenses.forEach((l, i) => seats.push(seat({ id: `reviewer-${i}`, role: "reviewer", label: l.name, lens: l.name, model: l.model, epistemic: "Audit · pending" })));
@@ -552,7 +692,7 @@ export class FactoryEngine {
 			mode: input.mode,
 			cwd,
 			status: "running",
-			phase: this.autoRecon ? "recon" : input.mode === "build_review" ? "build" : isCouncil ? "propose" : "review",
+			phase: this.autoRecon ? "recon" : input.mode === "build_review" || isLanes ? "build" : isCouncil ? "propose" : "review",
 			round: 1,
 			maxRepairs: this.packet.maxRepairs,
 			startedAt: this.now(),
@@ -560,6 +700,7 @@ export class FactoryEngine {
 			openFindings: [],
 			notes: [],
 			runDir: this.store.dir,
+			laneStates: lanes ? laneStates : undefined,
 		};
 	}
 
@@ -709,10 +850,17 @@ export class FactoryEngine {
 		}
 		this.emit("run_start", { mode: this.packet.mode, lenses: this.packet.lenses, builderModel: this.packet.builderModel, autoRecon: this.autoRecon, requestedIsolation: this.requestedIsolation });
 		try {
+			// parallel_lanes: fail closed on an Owns overlap BEFORE any recon, worktree, or builder.
+			if (this.laneValidation && !this.laneValidation.ok) {
+				const v = this.laneValidation;
+				this.emit("lane_owns_overlap", v.kind === "overlap" ? { ...v.overlap } : { message: v.message });
+				throw new Halt("needs_you", "lane_owns_overlap", v.message);
+			}
 			await this.prepareBuildIsolation();
 			if (this.autoRecon) await this.runRecon();
 			if (this.packet.mode === "review_only") await this.runReviewOnly();
 			else if (this.packet.mode === "council") await this.runCouncil();
+			else if (this.packet.mode === "parallel_lanes") await this.runParallelLanes();
 			else await this.runBuildReview();
 		} catch (err) {
 			if (err instanceof Halt) {
@@ -749,6 +897,21 @@ export class FactoryEngine {
 				s.endedAt ??= this.now();
 			}
 		}
+		// Opt-in tracker sync: strictly after terminal settlement (all digest guards / integration finished).
+		if (this.trackDir) {
+			try {
+				const r = syncRepoTracker(this.packet.cwd, this.trackDir, this.packet, this.state);
+				this.state.trackedFiles = r.written;
+				// The factory's own tracker writes must not read as user drift when a preserved worktree is resumed.
+				const preserved = [this.scratchWt?.wtRoot, this.state.worktreePath, ...(this.state.laneStates ?? []).map((l) => l.worktreePath)].filter(
+					(x): x is string => typeof x === "string",
+				);
+				for (const wtRoot of new Set(preserved)) await recordFactoryLiveWrites(wtRoot, r.outputs ?? [], this.store.path("tmp"));
+				this.emit("tracker_synced", { files: r.written, skipped: r.skipped });
+			} catch (err) {
+				this.emit("tracker_error", { error: (err as Error)?.message ?? String(err) });
+			}
+		}
 		const result = this.result();
 		this.emit("run_end", { status: result.status, verdict: result.verdict, reason: result.needsYouReason, rounds: result.rounds, isolation: result.isolation, worktreePath: result.worktreePath });
 		return result;
@@ -773,6 +936,8 @@ export class FactoryEngine {
 			worktreeBranch: s.worktreeBranch,
 			council: s.council,
 			showMeUrl: s.showMeUrl,
+			laneStates: s.laneStates,
+			trackedFiles: s.trackedFiles,
 		};
 	}
 
@@ -801,7 +966,7 @@ export class FactoryEngine {
 		}
 		s.status = "done";
 		s.endedAt = this.now();
-		this.state.phase = this.packet.mode === "build_review" ? "build" : this.packet.mode === "council" ? "propose" : "review";
+		this.state.phase = this.packet.mode === "build_review" || this.packet.mode === "parallel_lanes" ? "build" : this.packet.mode === "council" ? "propose" : "review";
 		try {
 			this.store.writePacket(this.packet);
 		} catch {
@@ -1169,6 +1334,572 @@ export class FactoryEngine {
 		}
 	}
 
+	// --- parallel_lanes ----------------------------------------------------------------------
+
+	private emitLane(ls: LaneState, event: string, data: Record<string, unknown> = {}): void {
+		this.emit(event, { lane: ls.id, ...data });
+	}
+
+	private async runParallelLanes(): Promise<void> {
+		const cwd = this.packet.cwd;
+		const probe = await probeWorktreeSupport(cwd);
+		if (!probe.ok) throw new Halt("needs_you", "worktree_unavailable", `parallel_lanes requires a git repository with a commit: ${probe.detail}`);
+		this.packet.isolation = "worktree";
+		this.state.isolation = "worktree";
+		this.state.phase = "build";
+		const laneAbort = new AbortController();
+		const onTopAbort = () => laneAbort.abort();
+		if (this.controller.signal.aborted) laneAbort.abort();
+		this.controller.signal.addEventListener("abort", onTopAbort, { once: true });
+		let staging: ScratchWorktree | undefined;
+		let verified = false;
+		const tmpDir = this.store.path("tmp");
+		const runDirReal = (() => {
+			try {
+				return fs.realpathSync(this.store.dir);
+			} catch {
+				return path.resolve(this.store.dir);
+			}
+		})();
+		const relRun = path.relative(probe.repoRoot, runDirReal);
+		const runInside = relRun !== "" && relRun !== ".." && !relRun.startsWith(`..${path.sep}`) && !path.isAbsolute(relRun);
+		const ignorePrefixes = runInside ? [relRun.split(path.sep).join("/")] : [];
+		const [sym, liveDigest, liveTree] = await Promise.all([
+			git(probe.repoRoot, ["symbolic-ref", "-q", "HEAD"]),
+			captureWorkingTreeDigest(probe.repoRoot),
+			snapshotTree(probe.repoRoot, tmpDir),
+		]);
+		const liveRef: LiveRef = {
+			head: probe.baseHead,
+			symRef: sym.code === 0 ? sym.stdout.trim() : "",
+			digest: liveDigest,
+			tree: liveTree,
+			ignorePrefixes,
+		};
+		this.liveRef = liveRef;
+		try {
+			// 1. Sequential scratch setup from ONE shared live baseline (git worktree add is not lock-friendly in parallel).
+			for (const lc of this.laneCtxs) {
+				this.checkAbort();
+				let wt: ScratchWorktree;
+				const resume = Object.hasOwn(this.resumeLanes, lc.spec.id) ? this.resumeLanes[lc.spec.id] : undefined;
+				try {
+					if (resume) {
+						wt = await reattachScratchWorktree(resume.worktreePath, cwd);
+						if (wt.laneId !== `lane-${lc.spec.id}`) throw new WorktreeUnavailableError("setup", `preserved worktree ${wt.wtRoot} belongs to ${wt.laneId}, not lane-${lc.spec.id}`);
+						lc.resumeSessionFile = resume.sessionFile;
+						lc.reattached = true;
+					} else {
+						wt = await createScratchWorktree({ cwd, runDir: this.store.dir, runId: this.packet.runId, laneId: `lane-${lc.spec.id}`, tmpDir });
+					}
+				} catch (err) {
+					if (err instanceof WorktreeUnavailableError) throw new Halt("needs_you", "worktree_unavailable", `lane ${lc.spec.id}: ${err.message}`);
+					throw err;
+				}
+				lc.wt = wt;
+				lc.checkCommand = rewriteCheckCommandForWorktree(lc.packet.checkCommand, wt.repoRoot, wt.wtRoot);
+				lc.state.worktreePath = wt.wtRoot;
+				lc.state.worktreeBranch = wt.branch;
+				if (!(await matchesLiveRef(liveRef, wt, tmpDir))) {
+					throw new Halt("needs_you", "worktree_conflict", `live checkout changed while lane worktrees were being created (lane ${lc.spec.id})`);
+				}
+				this.emitLane(lc.state, resume ? "lane_worktree_reattached" : "lane_worktree_created", { wtRoot: wt.wtRoot, branch: wt.branch, baseHead: wt.baseHead });
+			}
+			try {
+				this.store.writePacket(this.packet);
+			} catch {
+				// ignore
+			}
+
+			// 2. Concurrent lanes; the first non-aborted halt cancels every sibling.
+			await Promise.all(
+				this.laneCtxs.map(async (lc) => {
+					try {
+						await this.runLane(lc, laneAbort.signal);
+					} catch (err) {
+						const ls = lc.state;
+						const cancelledByUs = laneAbort.signal.aborted || this.controller.signal.aborted;
+						if (err instanceof Halt && err.status === "aborted" && !cancelledByUs) {
+							// The lane's runner aborted on its own (not via our cancellation): a lane failure, fail fast.
+							ls.status = "needs_you";
+							ls.needsYouReason = "runner_error";
+							ls.message = `lane ${ls.id} runner aborted unexpectedly`;
+						} else if (err instanceof Halt) {
+							ls.status = err.status;
+							ls.needsYouReason = err.reason;
+							ls.message = err.message;
+						} else {
+							ls.status = "failed";
+							ls.needsYouReason = "runner_error";
+							ls.message = (err as Error)?.message ?? String(err);
+						}
+						ls.phase = "done";
+						for (const s of this.state.seats) {
+							if (s.lane === ls.id && (s.status === "working" || s.status === "pending")) {
+								s.status = ls.status === "aborted" ? "failed" : "needs_you";
+								s.endedAt ??= this.now();
+							}
+						}
+						this.emitLane(ls, "lane_halted", { status: ls.status, reason: ls.needsYouReason, message: ls.message });
+						// ANY lane halt (needs_you, failed, or an independent abort) cancels every sibling (fail-fast).
+						if (!laneAbort.signal.aborted) {
+							this.emitLane(ls, "lane_siblings_aborted");
+							laneAbort.abort();
+						}
+					}
+				}),
+			);
+			this.state.round = Math.max(1, ...this.laneCtxs.map((l) => l.state.round));
+			this.checkAbort();
+			const bad = this.laneCtxs.find((l) => l.state.status === "needs_you" || l.state.status === "failed");
+			if (bad) {
+				this.state.openFindings = this.laneCtxs.flatMap((l) => l.state.openFindings.map((f) => ({ ...f, lens: `${l.spec.id}/${f.lens ?? "?"}` })));
+				throw new Halt(bad.state.status === "failed" ? "failed" : "needs_you", bad.state.needsYouReason, `lane ${bad.spec.id}: ${bad.state.message ?? bad.state.status}`);
+			}
+			if (this.laneCtxs.some((l) => l.state.status !== "verified")) throw new Halt("aborted", undefined, "run aborted");
+
+			// 3. Staging integration worktree.
+			staging = await this.runStaging();
+			verified = true;
+		} finally {
+			this.controller.signal.removeEventListener("abort", onTopAbort);
+			await this.finalizeLaneWorktrees(verified, staging);
+		}
+	}
+
+	/** Remove lane/staging worktrees on success/abort/no-op; preserve paused or conflicted ones for inspection. */
+	private async finalizeLaneWorktrees(verified: boolean, staging: ScratchWorktree | undefined): Promise<void> {
+		const tmp = this.store.path("tmp");
+		const topAborted = this.controller.signal.aborted;
+		const preserved: string[] = [];
+		for (const lc of this.laneCtxs) {
+			const wt = lc.wt;
+			if (!wt) continue;
+			// A reattached worktree from a prior paused run holds pre-existing user/builder work and MUST NEVER be
+			// auto-deleted on non-verified runs (live drift conflict, sibling setup failure, or sibling fast-fail abort).
+			const resumable = (lc.state.status === "needs_you" || lc.state.status === "failed") && Boolean(lc.state.builderSessionFile || lc.state.needsYouReason === "quota_paused");
+			const remove = lc.reattached
+				? verified
+				: verified || topAborted || lc.state.status === "aborted" || lc.state.status === "pending" || (!resumable && (await worktreeUnchanged(wt, tmp)));
+			if (remove) {
+				await removeScratchWorktree(wt);
+				lc.wt = undefined;
+				lc.state.worktreePath = undefined;
+				lc.state.worktreeBranch = undefined;
+				this.emitLane(lc.state, "lane_worktree_removed");
+			} else {
+				preserved.push(wt.wtRoot);
+				this.emitLane(lc.state, "lane_worktree_preserved", { wtRoot: wt.wtRoot, branch: wt.branch });
+			}
+		}
+		const st = this.stagingWt ?? staging;
+		if (st) {
+			const remove = verified || topAborted || (await worktreeUnchanged(st, tmp));
+			if (remove) {
+				await removeScratchWorktree(st);
+				this.emit("staging_worktree_removed");
+			} else {
+				preserved.unshift(st.wtRoot);
+				this.state.worktreeBranch = st.branch;
+				this.emit("staging_worktree_preserved", { wtRoot: st.wtRoot, branch: st.branch });
+			}
+			this.stagingWt = undefined;
+		}
+		this.state.worktreePath = preserved[0];
+		if (!preserved.length) this.state.worktreeBranch = undefined;
+		this.emit();
+	}
+
+	private stagingWt?: ScratchWorktree;
+	private liveRef?: LiveRef;
+
+	private async runLane(lc: LaneCtx, signal: AbortSignal): Promise<void> {
+		const ls = lc.state;
+		const wt = lc.wt!;
+		const cwd = wt.wtCwd;
+		const tmpDir = this.store.path("tmp");
+		const halt = () => {
+			if (signal.aborted) throw new Halt("aborted", undefined, "lane aborted");
+		};
+		const baseline = wt.scratchBaselineDigest;
+		const baseTree = wt.scratchBaseTree;
+		ls.status = "running";
+		ls.phase = "build";
+		ls.round = 1;
+		const builder = this.seat(lc.builderSeat);
+		builder.status = "working";
+		builder.round = 1;
+		builder.startedAt = this.now();
+		builder.epistemic = "Code · running";
+		this.emitLane(ls, "lane_build_start", { cwd });
+		const br = await this.opts.runner.run({
+			cwd,
+			prompt: builderPrompt(lc.packet),
+			model: lc.packet.builderModel,
+			thinking: this.builderThinking,
+			sessionFile: lc.resumeSessionFile,
+			stderrLogPath: this.store.path(`lane-${ls.id}-builder.stderr.log`),
+			timeoutMs: this.opts.timeouts?.builderMs,
+			idleTimeoutMs: this.opts.timeouts?.idleMs,
+			signal,
+			onTelemetry: this.telemetryInto(builder),
+		});
+		if (br.sessionFile) {
+			builder.sessionFile = br.sessionFile;
+			ls.builderSessionFile = br.sessionFile;
+		}
+		this.classifyRunner(builder, br);
+		builder.status = "done";
+		builder.endedAt = this.now();
+		builder.activity = "reported";
+		builder.epistemic = "Code · reported";
+		this.emitLane(ls, "lane_build_end", { sessionFile: br.sessionFile });
+		halt();
+
+		let gate = await this.laneGate(lc, baseline, 1, signal);
+		let ledger: Finding[] = [];
+		let prevTree: string | undefined;
+		let withNotes = false;
+		for (let round = 1; ; round++) {
+			ls.round = round;
+			halt();
+			if (gate.ok) {
+				const currTree = await snapshotTree(cwd, tmpDir);
+				const { diff, paths } = await treeDiff(cwd, prevTree ?? baseTree, currTree);
+				const scope =
+					prevTree === undefined
+						? `Lane ${ls.id} — changed paths since baseline: ${paths.join(", ") || "(none)"}\n\n${diff}`
+						: `Lane ${ls.id} — paths changed since the round ${round - 1} reviewed snapshot: ${paths.join(", ") || "(none)"}\n\n${diff}`;
+				const outcome = await this.laneReviewWave(lc, round, scope, ledger, signal);
+				prevTree = currTree;
+				ledger = outcome.blocking;
+				ls.openFindings = outcome.blocking;
+				ls.notes = [...ls.notes.filter((n) => !outcome.notes.some((m) => m.title === n.title && m.lens === n.lens)), ...outcome.notes];
+				if (outcome.verdicts.some((v) => v.ok && v.verdict === "APPROVED_WITH_NOTES")) withNotes = true;
+				if (ledger.length === 0) {
+					halt();
+					ls.verifiedTree = currTree;
+					ls.changedPaths = (await laneTreeDelta(wt.repoRoot, baseTree, currTree)).map((e) => e.path);
+					ls.verdict = ls.notes.length > 0 || withNotes ? "APPROVED_WITH_NOTES" : "APPROVED";
+					ls.status = "verified";
+					ls.phase = "done";
+					this.emitLane(ls, "lane_verified", { verdict: ls.verdict, tree: currTree, changedPaths: ls.changedPaths });
+					return;
+				}
+				ls.verdict = "REQUEST_CHANGES";
+			}
+			const repairsDone = round - 1;
+			if (repairsDone >= lc.packet.maxRepairs) {
+				const reason: NeedsYouReason = gate.ok ? (lc.packet.maxRepairs === 0 ? "blocking_findings" : "max_repairs") : "check_failed";
+				throw new Halt(
+					"needs_you",
+					reason,
+					gate.ok
+						? `${ledger.length} P0/P1 finding(s) remain after ${repairsDone} repair round(s)`
+						: `mechanical check failed (exit ${gate.exitCode ?? "?"}) after ${repairsDone} repair round(s)\n${gate.tail ?? ""}`,
+				);
+			}
+			// Repair (same lane builder session).
+			const sessionFile = ls.builderSessionFile;
+			if (!sessionFile) throw new Halt("needs_you", "runner_error", "lane builder session file unknown; cannot resume the same builder for repair");
+			ls.round = round + 1;
+			ls.phase = "repair";
+			builder.status = "working";
+			builder.round = round + 1;
+			builder.startedAt = this.now();
+			builder.endedAt = undefined;
+			builder.epistemic = "Code · repairing";
+			this.emitLane(ls, "lane_repair_start", { round: round + 1, findings: ledger });
+			const r = await this.opts.runner.run({
+				cwd,
+				prompt: repairPrompt(lc.packet, round + 1, ledger, gate),
+				model: lc.packet.builderModel,
+				thinking: this.builderThinking,
+				sessionFile,
+				stderrLogPath: this.store.path(`lane-${ls.id}-builder.stderr.log`),
+				timeoutMs: this.opts.timeouts?.builderMs,
+				idleTimeoutMs: this.opts.timeouts?.idleMs,
+				signal,
+				onTelemetry: this.telemetryInto(builder),
+			});
+			this.classifyRunner(builder, r);
+			builder.status = "done";
+			builder.endedAt = this.now();
+			builder.activity = "repair reported";
+			builder.epistemic = "Code · reported";
+			this.emitLane(ls, "lane_repair_end", { round: round + 1 });
+			gate = await this.laneGate(lc, baseline, round + 1, signal);
+		}
+	}
+
+	private async laneGate(lc: LaneCtx, baseline: WorkingTreeDigest, round: number, signal: AbortSignal): Promise<GateResult> {
+		const ls = lc.state;
+		const g = this.seat(lc.gateSeat);
+		g.status = "working";
+		g.round = round;
+		g.startedAt = this.now();
+		g.activity = lc.checkCommand ? `$ ${lc.packet.checkCommand ?? lc.checkCommand}` : "owns check";
+		g.epistemic = "Check · running";
+		ls.phase = "gate";
+		this.emitLane(ls, "lane_gate_start", { round });
+		const res = await runMechanicalGate({
+			cwd: lc.wt!.wtCwd,
+			checkCommand: lc.checkCommand,
+			owns: lc.spec.owns,
+			baselineDigest: baseline,
+			logPath: this.store.path(`lane-${ls.id}-check-r${round}.log`),
+			timeoutMs: this.opts.timeouts?.checkMs,
+			signal,
+		});
+		g.endedAt = this.now();
+		this.emitLane(ls, "lane_gate_end", { round, ok: res.ok, reason: res.reason, exitCode: res.exitCode, changedPaths: res.changedPaths, violatingPaths: res.violatingPaths });
+		if (signal.aborted) throw new Halt("aborted", undefined, "lane aborted");
+		if (res.ok) {
+			g.status = "done";
+			g.activity = `${res.changedPaths.length} path(s) changed · ${res.durationMs}ms`;
+			g.epistemic = "Check · verified";
+			return res;
+		}
+		if (res.reason === "owns_violation") {
+			g.status = "needs_you";
+			g.activity = "owns violation";
+			g.epistemic = "Check · owns ✗";
+			throw new Halt("needs_you", "owns_violation", `Owns violation: ${(res.violatingPaths ?? []).join(", ")}`);
+		}
+		g.status = "failed";
+		g.activity = `exit ${res.exitCode ?? "?"}`;
+		g.epistemic = "Check · failed";
+		return res;
+	}
+
+	private async laneReviewWave(lc: LaneCtx, round: number, scope: string, ledger: Finding[], signal: AbortSignal): Promise<{ verdicts: ParsedVerdict[]; blocking: Finding[]; notes: Finding[] }> {
+		const ls = lc.state;
+		ls.phase = "review";
+		const cwd = lc.wt!.wtCwd;
+		const before = await captureWorkingTreeDigest(cwd);
+		const reviewers = lc.reviewerSeats.map((id) => this.seat(id));
+		for (const s of reviewers) {
+			s.status = "working";
+			s.round = round;
+			s.startedAt = this.now();
+			s.endedAt = undefined;
+			s.activity = "starting";
+			s.epistemic = "Audit · running";
+			s.verdict = undefined;
+		}
+		this.emitLane(ls, "lane_review_start", { round });
+		const results = await Promise.all(
+			reviewers.map((s, i) =>
+				this.opts.runner.run({
+					cwd,
+					prompt: reviewerPrompt(lc.packet, lc.lenses[i]!, round, scope, ledger),
+					model: s.model,
+					readOnly: true,
+					stderrLogPath: this.store.path(`${s.id}.stderr.log`),
+					timeoutMs: this.opts.timeouts?.reviewerMs,
+					idleTimeoutMs: this.opts.timeouts?.idleMs,
+					signal,
+					onTelemetry: this.telemetryInto(s),
+				}),
+			),
+		);
+		const guard = await verifyWorkingTreeUnchanged(cwd, before);
+		if (!guard.ok) {
+			for (const s of reviewers) {
+				s.status = "needs_you";
+				s.epistemic = "Audit · DIRTY_MUTATION";
+				s.endedAt = this.now();
+			}
+			this.emitLane(ls, "dirty_mutation", { round, changedPaths: guard.changedPaths });
+			throw new Halt("needs_you", "DIRTY_MUTATION", `DIRTY_MUTATION: read-only review wave modified lane ${ls.id}: ${guard.changedPaths.join(", ")}`);
+		}
+		if (signal.aborted) throw new Halt("aborted", undefined, "lane aborted");
+		const verdicts: ParsedVerdict[] = [];
+		const blocking: Finding[] = [];
+		const notes: Finding[] = [];
+		results.forEach((r, i) => {
+			const s = reviewers[i]!;
+			this.classifyRunner(s, r);
+			try {
+				this.store.appendEvent("reviewer_output", { lane: ls.id, round, seat: s.id, lens: s.lens, model: s.model, text: r.text });
+			} catch {
+				// ignore
+			}
+			const v = parseReviewerVerdict(r.text);
+			verdicts.push(v);
+			s.endedAt = this.now();
+			if (!v.ok) {
+				s.status = "needs_you";
+				s.activity = "unparseable verdict";
+				s.epistemic = "Audit · parse error";
+				return;
+			}
+			s.verdict = v.verdict;
+			s.status = "done";
+			const lens = lc.lenses[i]!.name;
+			const b = v.findings.filter(isBlocking).map((f) => ({ ...f, lens }));
+			const n = v.findings.filter((f) => !isBlocking(f)).map((f) => ({ ...f, lens }));
+			blocking.push(...b);
+			notes.push(...n);
+			s.activity = v.overridden ? `${v.rawVerdict} → ${v.verdict}` : v.verdict;
+			s.epistemic = b.length ? `Audit · ${b.length} P0/P1` : n.length ? `Audit · ${n.length} notes` : "Audit · clean";
+		});
+		this.emitLane(ls, "lane_review_end", { round, verdicts: verdicts.map((v) => (v.ok ? v.verdict : "parse_error")) });
+		const bad = verdicts.findIndex((v) => !v.ok);
+		if (bad >= 0) throw new Halt("needs_you", "parse_error", `reviewer ${reviewers[bad]!.label} (${reviewers[bad]!.model}) produced no parseable verdict — failing closed`);
+		return { verdicts, blocking, notes };
+	}
+
+	/**
+	 * Post-join staging: apply every verified lane delta onto a fresh staging worktree, re-check runtime
+	 * disjointness, run the top-level check + union Owns gate, commit when any lane advanced HEAD, then integrate
+	 * ONCE into the live checkout.
+	 */
+	private async runStaging(): Promise<ScratchWorktree> {
+		const tmpDir = this.store.path("tmp");
+		const seat = this.seat(STAGING_SEAT_ID);
+		seat.status = "working";
+		seat.startedAt = this.now();
+		seat.activity = "creating staging worktree";
+		seat.epistemic = "Staging · running";
+		this.state.phase = "gate";
+		this.emit("staging_start");
+		const fail = (reason: NeedsYouReason, msg: string): never => {
+			seat.status = "needs_you";
+			seat.endedAt = this.now();
+			seat.epistemic = `Staging · ${reason}`;
+			throw new Halt("needs_you", reason, msg);
+		};
+		let st: ScratchWorktree;
+		try {
+			st = await createScratchWorktree({ cwd: this.packet.cwd, runDir: this.store.dir, runId: this.packet.runId, laneId: STAGING_LANE_ID, tmpDir });
+		} catch (err) {
+			if (err instanceof WorktreeUnavailableError) return fail("worktree_unavailable", `staging: ${err.message}`);
+			throw err;
+		}
+		this.stagingWt = st;
+		this.emit("staging_worktree_created", { wtRoot: st.wtRoot, branch: st.branch });
+		const lanes = this.laneCtxs;
+		if (!this.liveRef || !(await matchesLiveRef(this.liveRef, st, tmpDir))) {
+			return fail("worktree_conflict", "live checkout changed (commit, branch, or files) while lanes were running; verified lane work preserved in lane worktrees");
+		}
+		// Lane deltas + runtime collision / Owns re-check.
+		const deltas: LaneDelta[] = [];
+		for (const lc of lanes) {
+			const wt = lc.wt!;
+			const entries = await laneTreeDelta(st.repoRoot, wt.scratchBaseTree, lc.state.verifiedTree!);
+			const viol = ownsViolations(entries.map((e) => e.path), lc.spec.owns);
+			if (viol.length) return fail("owns_violation", `lane ${lc.spec.id} delta escapes its Owns: ${viol.join(", ")}`);
+			deltas.push({ laneId: lc.spec.id, entries });
+		}
+		const collision = findDeltaCollision(deltas);
+		if (collision) {
+			this.emit("staging_delta_collision", { ...collision });
+			return fail(
+				"lane_owns_overlap",
+				collision.kind === "same_path"
+					? `runtime delta collision: lanes ${collision.laneA} and ${collision.laneB} both changed ${collision.pathA}`
+					: `runtime blob-vs-tree collision: lane ${collision.laneA} changed ${collision.pathA}, a directory ancestor of ${collision.pathB} changed by lane ${collision.laneB}`,
+			);
+		}
+		const allEntries = deltas.flatMap((d) => d.entries);
+		seat.activity = `applying ${allEntries.length} path(s) from ${lanes.length} lanes`;
+		this.emit();
+		const expectedTree = await applyEntriesToTree(st.repoRoot, st.scratchBaseTree, allEntries, tmpDir);
+		await materializeDeltas(
+			st.wtRoot,
+			lanes.map((lc, i) => ({ filterCwd: lc.wt!.wtRoot, entries: deltas[i]!.entries })),
+		);
+		const materialized = await snapshotTree(st.wtRoot, tmpDir);
+		if (materialized !== expectedTree) {
+			return fail("worktree_conflict", `staging tree ${materialized.slice(0, 12)} differs from the combined verified lane trees ${expectedTree.slice(0, 12)}`);
+		}
+		this.checkAbort();
+		// Integration gate: top-level check + union Owns inside the staging worktree.
+		const cmd = rewriteCheckCommandForWorktree(this.packet.checkCommand, st.repoRoot, st.wtRoot);
+		seat.activity = cmd ? `$ ${this.packet.checkCommand}` : "union owns check";
+		this.emit("staging_gate_start");
+		const gate = await runMechanicalGate({
+			cwd: st.wtCwd,
+			checkCommand: cmd,
+			owns: this.packet.owns,
+			baselineDigest: st.scratchBaselineDigest,
+			logPath: this.store.path("staging-check.log"),
+			timeoutMs: this.opts.timeouts?.checkMs,
+			signal: this.controller.signal,
+		});
+		this.emit("staging_gate_end", { ok: gate.ok, reason: gate.reason, exitCode: gate.exitCode, changedPaths: gate.changedPaths, violatingPaths: gate.violatingPaths });
+		this.checkAbort();
+		if (!gate.ok) {
+			if (gate.reason === "owns_violation") return fail("owns_violation", `staging union Owns violation: ${(gate.violatingPaths ?? []).join(", ")}`);
+			return fail("check_failed", `staging integration check failed (exit ${gate.exitCode ?? "?"})\n${gate.tail ?? ""}`);
+		}
+		// Staging HEAD is owned by the factory: nothing (lanes, the check command) may move it before our combined commit.
+		const headAfterCheck = await worktreeHead(st.wtRoot);
+		if (headAfterCheck !== st.baseHead) {
+			return fail("worktree_conflict", `staging integration check moved staging HEAD (${st.baseHead.slice(0, 12)} → ${headAfterCheck.slice(0, 12) || "?"}); unreviewed commits are never integrated`);
+		}
+		let stagingTree = await snapshotTree(st.wtRoot, tmpDir);
+		// The integration check must not introduce unreviewed content: the staging tree after the check must be
+		// exactly the combined verified lane trees (ignored build artefacts are outside the snapshot).
+		if (stagingTree !== expectedTree) {
+			const { paths: mutated } = await treeDiff(st.wtRoot, expectedTree, stagingTree);
+			return fail("worktree_conflict", `staging integration check modified the verified tree (unreviewed change to: ${mutated.join(", ") || "?"}); nothing integrated`);
+		}
+		let factoryCommit: string | undefined;
+		// Combined commit when any lane advanced its HEAD (only union-changed paths are staged).
+		const advanced: string[] = [];
+		for (const lc of lanes) if ((await worktreeHead(lc.wt!.wtRoot)) !== lc.wt!.baseHead) advanced.push(lc.spec.id);
+		if (advanced.length > 0) {
+			// Union-changed paths = every lane delta path (scratch baseline → verified staging tree).
+			const paths = [...new Set([...(await laneTreeDelta(st.repoRoot, st.scratchBaseTree, stagingTree)).map((e) => e.path)])].sort();
+			const msg = `pi-factory parallel_lanes ${this.packet.runId}: ${lanes.map((l) => l.spec.id).join(" + ")}\n\n${lanes.map((l) => `- ${l.spec.id}: ${l.spec.task.split("\n")[0]!.slice(0, 120)}`).join("\n")}\n`;
+			let commit: string;
+			try {
+				commit = await commitStagingTree(st.wtRoot, st.branch, st.baseHead, stagingTree, paths, msg, tmpDir);
+			} catch (err) {
+				return fail("worktree_conflict", (err as Error)?.message ?? String(err));
+			}
+			this.emit("staging_committed", { commit, advancedLanes: advanced, paths });
+			const after = await snapshotTree(st.wtRoot, tmpDir);
+			if (after !== stagingTree) return fail("worktree_conflict", "staging tree changed while creating the combined commit");
+			stagingTree = after;
+			factoryCommit = commit;
+		}
+		const pinnedCommit = factoryCommit ?? st.baseHead;
+		// Integration fast-forwards to staging HEAD: it must be exactly the baseline or the factory's own commit.
+		const finalHead = await worktreeHead(st.wtRoot);
+		if (finalHead !== pinnedCommit) {
+			return fail("worktree_conflict", `staging HEAD ${finalHead.slice(0, 12) || "?"} is not the factory's combined commit; refusing to integrate`);
+		}
+		this.checkAbort();
+		seat.activity = "integrating into live checkout";
+		this.emit();
+		const integ = await integrateScratchWorktree(st, stagingTree, {
+			runId: this.packet.runId,
+			tmpDir,
+			signal: this.controller.signal,
+			expectedWtHead: pinnedCommit,
+		});
+		if (this.controller.signal.aborted) throw new Halt("aborted", undefined, "run aborted");
+		if (!integ.ok) {
+			this.emit("worktree_conflict", { reason: integ.reason, detail: integ.detail, paths: integ.paths });
+			return fail("worktree_conflict", `${integ.detail} (staging worktree preserved at ${st.wtRoot})`);
+		}
+		this.state.changedPaths = integ.paths;
+		this.state.headSha = await gitHead(this.packet.cwd);
+		this.emit("worktree_integrated", { paths: integ.paths, headAdvanced: integ.headAdvanced, wtHead: integ.wtHead, lanes: lanes.map((l) => l.spec.id) });
+		seat.status = "done";
+		seat.endedAt = this.now();
+		seat.activity = `${integ.paths.length} path(s) integrated${integ.headAdvanced ? " + commit" : ""}`;
+		seat.epistemic = "Staging · verified";
+		this.state.openFindings = [];
+		this.state.notes = lanes.flatMap((l) => l.state.notes.map((f) => ({ ...f, lens: `${l.spec.id}/${f.lens ?? "?"}` })));
+		this.state.verdict = lanes.some((l) => l.state.verdict === "APPROVED_WITH_NOTES") || this.state.notes.length > 0 ? "APPROVED_WITH_NOTES" : "APPROVED";
+		this.state.status = "verified";
+		return st;
+	}
+
 	private async gate(baseline: WorkingTreeDigest, round: number): Promise<GateResult> {
 		const g = this.seat("gate");
 		g.status = "working";
@@ -1364,6 +2095,16 @@ export function summarizeState(s: FactoryState): string {
 			for (const t of s.council.traps.slice(0, 8)) lines.push(`  [TRAP] ${t.text} (${t.reportedBy.join(", ")})`);
 		}
 	}
+	if (s.laneStates?.length) {
+		lines.push("Lanes:");
+		for (const l of s.laneStates) {
+			lines.push(
+				`  [${l.id}] ${l.status}${l.verdict ? ` · ${l.verdict}` : ""} · R${l.round} · owns ${l.owns.join(",")}${l.needsYouReason ? ` · ${l.needsYouReason}` : ""}${l.worktreePath ? ` · preserved ${l.worktreePath}` : ""}`,
+			);
+		}
+	}
+	if (s.changedPaths?.length) lines.push(`Integrated paths: ${s.changedPaths.slice(0, 20).join(", ")}${s.changedPaths.length > 20 ? " …" : ""}`);
+	if (s.trackedFiles?.length) lines.push(`Tracker synced: ${s.trackedFiles.join(", ")}`);
 	if (s.showMeUrl) lines.push(`ShowMe comparator: ${s.showMeUrl}`);
 	if (s.builderSessionFile) lines.push(`Builder session: ${s.builderSessionFile}`);
 	if (s.worktreePath) lines.push(`Preserved worktree: ${s.worktreePath}${s.worktreeBranch ? ` (branch ${s.worktreeBranch})` : ""}`);

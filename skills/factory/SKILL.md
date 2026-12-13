@@ -29,14 +29,15 @@ Walk the questions top to bottom and stop at the first "yes".
 4. Is it an open design question with real trade-offs where independent model families should weigh in?
       └─ yes → council       (Pattern 4: 3 cross-family proposals → blind Proposal A..D critique + Borda rank → clash-preserving synthesis)
 5. Can the work be split into DISJOINT lanes with non-overlapping Owns: paths?
-      └─ yes → parallel_lanes (Pattern 2 — upcoming; for now: sequential build_review per lane)
+      └─ yes → parallel_lanes (Pattern 2: concurrent per-lane scratch worktrees → staging integration gate → one atomic apply)
 6. Several candidate solutions scored by a deterministic eval?  → best_of_n (Pattern 3 — reserved, V1.1)
 7. Otherwise → STAY SOLO.
 ```
 
 Rule of thumb for the estimate you report: `review_only` ≈ 1.5–2.5x tokens (one read-only pass per lens);
 `build_review` ≈ 3–6x (isolated scratch-worktree builder + gate + lenses, up to 2 repair rounds);
-`council` ≈ 3–5x (3–4 parallel proposals + blind peer critique/ranking wave).
+`council` ≈ 3–5x (3–4 parallel proposals + blind peer critique/ranking wave);
+`parallel_lanes` ≈ N × build_review (wall-clock ≈ slowest lane + staging check).
 
 ## Pattern 6 — pass instructions verbatim (hard rule)
 
@@ -58,8 +59,16 @@ receives both verbatim; a middle-manager rewrite is exactly the telephone game t
 - **`factory_run`**: when the user has *already* told you exactly what to run (mode, lenses, owns, check),
   or in non-interactive modes. Background by default — a summary message arrives on completion; **do not
   poll**. Omit `contextCard` to let the `<1s` JIT recon seat build one (`autoRecon: false` disables it).
-- **`factory_status`**: inspect, abort or clear the current run.
-- Users can launch directly with `/factory`, `/factory review [notes]`, `/factory build [notes]`, `/factory council [question]`.
+- **`parallel_lanes`** (via `factory_run`): pass 2..8 `lanes: [{ id, task, owns, checkCommand?, builderModel?, lenses? }]`.
+  Owns must be provably disjoint — no shared path AND no file-vs-directory prefix (`src` vs `src/a.ts`). Overlaps
+  stop the run before any worktree is created (`needs_you · lane_owns_overlap` with a witness path). A failing
+  lane cancels its siblings; verified lanes are merged in a `staging` worktree, re-checked with the top-level
+  `checkCommand` + union Owns, then applied to the live checkout exactly once. `/factory-lanes` prompt helps split.
+- **`trackDir`** (`factory_run`) / **`--track <dir>`** (`/factory`): opt-in only. After the run settles, writes
+  `<dir>/STATE.md` + `<dir>/DECISIONS.md` inside the repo (path-confined; never during guarded phases).
+- **`factory_status`**: inspect, abort or clear the current run. Users can open the live D4:split overlay
+  inspector with **Alt+Shift+W** or `/factory inspect` (tabs: telemetry/journal, findings/clashes, actions).
+- Users can launch directly with `/factory`, `/factory review [notes]`, `/factory build [notes]`, `/factory council [question]`, `/factory lanes`, `/factory inspect`.
 - External CLI fallback (`ExternalCliRunner`): any seat (`builderModel`, `lenses`, `councilSeats`) accepts `cli:claude[/<model>]` or `cli:agy[/<model>]` when a Pi provider hits 5-hour quota or OAuth expiry.
 
 ## After a run

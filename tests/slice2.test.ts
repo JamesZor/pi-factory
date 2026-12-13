@@ -49,6 +49,9 @@ import {
 	validateDeltaPath,
 } from "../extensions/pi-factory/worktree.ts";
 
+// Hermetic: never inherit PI_FACTORY_CHILD from a pi-factory builder running this suite.
+delete process.env.PI_FACTORY_CHILD;
+
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FAKE_PI = path.join(HERE, "fixtures", "fake-pi.mjs");
 const FAKE_CLI = path.join(HERE, "fixtures", "fake-cli.mjs");
@@ -250,9 +253,10 @@ describe("Pillar 1 — Scratch git worktree isolation", () => {
 			fs.writeFileSync(path.join(wt2.wtRoot, "sub/pwn.ts"), "pwned\n");
 			const { snapshotTree } = await import("../extensions/pi-factory/context.ts");
 			const tree = await snapshotTree(wt2.wtRoot, path.join(TMP, "idx-sym"));
-			// Plant a symlink `sub -> outside` in live repoRoot (and fake matching baseline digest to exercise planDelta parent-symlink check directly!)
+			// Plant a symlink `sub -> outside` in live repoRoot (and fake matching baseline digest + tree to exercise planDelta parent-symlink check directly!)
 			fs.symlinkSync(outside, path.join(dir, "sub"));
 			wt2.liveBaselineDigest = await captureWorkingTreeDigest(dir);
+			wt2.liveBaseTree = await snapshotTree(dir, path.join(TMP, "idx-sym"));
 			const out = await integrateScratchWorktree(wt2, tree, { tmpDir: path.join(TMP, "idx-sym") });
 			assert.equal(out.ok, false);
 			if (!out.ok) assert.equal(out.reason, "unsafe_delta");

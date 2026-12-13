@@ -2,7 +2,7 @@
  * pi-factory — shared Stage-0 types (pure; no runtime imports).
  */
 
-export type FactoryMode = "review_only" | "build_review" | "council";
+export type FactoryMode = "review_only" | "build_review" | "council" | "parallel_lanes";
 export type Family = "anthropic" | "openai" | "google" | "unknown";
 export type Severity = "P0" | "P1" | "P2" | "NIT";
 export type Verdict = "APPROVED" | "APPROVED_WITH_NOTES" | "REQUEST_CHANGES";
@@ -25,7 +25,60 @@ export type NeedsYouReason =
 	/** `isolation: "worktree"` could not be honoured (non-git, unborn HEAD, sparse checkout, or setup failure). */
 	| "worktree_unavailable"
 	/** `council` uncovered irreducible architectural clashes (or a tied top Borda vote) requiring human ruling. */
-	| "council_clashes";
+	| "council_clashes"
+	/** `parallel_lanes`: two lanes' `Owns:` languages intersect or collide blob-vs-tree (concrete witness in message). */
+	| "lane_owns_overlap";
+
+// --- Slice 3: parallel_lanes -----------------------------------------------------------
+
+/** One disjoint lane of a `parallel_lanes` run. */
+export interface LaneSpec {
+	id: string;
+	task: string;
+	owns: string[];
+	builderModel?: string;
+	checkCommand?: string;
+	lenses?: string[];
+}
+
+export type LaneStatus = "pending" | "running" | "verified" | "needs_you" | "failed" | "aborted";
+
+/** Live per-lane progress (FactoryState.laneStates). */
+export interface LaneState {
+	id: string;
+	task: string;
+	owns: string[];
+	builderModel: string;
+	status: LaneStatus;
+	phase: Phase;
+	round: number;
+	verdict?: Verdict;
+	needsYouReason?: NeedsYouReason;
+	message?: string;
+	worktreePath?: string;
+	worktreeBranch?: string;
+	builderSessionFile?: string;
+	/** Snapshot tree approved by this lane's reviewers (staging input). */
+	verifiedTree?: string;
+	/** Paths in the lane's verified delta (scratchBaseTree → verifiedTree). */
+	changedPaths?: string[];
+	openFindings: Finding[];
+	notes: Finding[];
+}
+
+/**
+ * V1.1 schema reservation for a `best_of_n` tournament (Pattern 3). Never set or executed by V1: the mode is
+ * NOT part of `FactoryMode`; the shape is frozen here so packets written later remain readable.
+ */
+export interface BestOfNReservation {
+	/** Number of independent candidate builds (2..8). */
+	n: number;
+	/** Deterministic eval command scoring each candidate (exit 0 + parsed score). */
+	evalCommand: string;
+	/** Optional per-candidate builder models (cross-family diversity). */
+	builderModels?: string[];
+	selection?: "eval_score" | "first_pass";
+}
 
 /** build_review execution isolation: scratch `git worktree` (default in a git repo with a commit) or in place. */
 export type IsolationMode = "worktree" | "inplace";
@@ -96,6 +149,12 @@ export interface RunPacket {
 	challenger?: boolean;
 	/** council: serve ephemeral loopback ShowMe HTML comparator on completion. */
 	showMe?: boolean;
+	/** parallel_lanes: frozen, validated disjoint lanes (normalized Owns). */
+	lanes?: LaneSpec[];
+	/** Opt-in repo work-tracker directory (relative to the repo root); omitted = zero files written. */
+	trackDir?: string;
+	/** V1.1 reservation (never set in V1). */
+	bestOfN?: BestOfNReservation;
 }
 
 export interface CouncilClash {
@@ -208,6 +267,8 @@ export interface SeatState {
 	endedAt?: number;
 	sessionFile?: string;
 	verdict?: Verdict;
+	/** parallel_lanes: lane this seat belongs to. */
+	lane?: string;
 }
 
 export interface FactoryState {
@@ -241,6 +302,12 @@ export interface FactoryState {
 	council?: CouncilSynthesis;
 	/** council: URL of ephemeral ShowMe HTML comparator when `showMe` was enabled. */
 	showMeUrl?: string;
+	/** parallel_lanes: per-lane live state. */
+	laneStates?: LaneState[];
+	/** Paths integrated into the live checkout (build_review / parallel_lanes). */
+	changedPaths?: string[];
+	/** Files written by opt-in tracker sync (after settlement). */
+	trackedFiles?: string[];
 }
 
 export interface GateResult {
@@ -347,4 +414,6 @@ export interface FactoryResult {
 	worktreeBranch?: string;
 	council?: CouncilSynthesis;
 	showMeUrl?: string;
+	laneStates?: LaneState[];
+	trackedFiles?: string[];
 }

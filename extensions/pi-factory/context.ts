@@ -313,9 +313,14 @@ export function matchesOwns(rel: string, pattern: string): boolean {
 	return rel === p || rel.startsWith(`${p}/`);
 }
 
+/**
+ * Paths outside every Owns pattern. `paths` are REAL repository paths (git status / tree deltas): a file
+ * literally named `HEAD` is a path like any other and is never exempt. HEAD movement is tracked separately
+ * (`changedPathsSince().headMoved`), never as a pseudo-path in this list.
+ */
 export function ownsViolations(paths: string[], owns: string[]): string[] {
 	if (owns.length === 0) return [];
-	return paths.filter((p) => p !== "HEAD" && !owns.some((o) => matchesOwns(p, o)));
+	return paths.filter((p) => !owns.some((o) => matchesOwns(p, o)));
 }
 
 // --- Mechanical gate ----------------------------------------------------------------

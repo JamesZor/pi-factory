@@ -13,6 +13,8 @@
  */
 
 import type { ChildProcess } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
 
 import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -27,7 +29,29 @@ import { RunStore } from "./store.ts";
 import { sanitizeLine, sanitizeText } from "./sanitize.ts";
 import type { ShowMeServer } from "./ui/html-server.ts";
 import { type AlignResult, type LauncherContext, alignAndBuildRunInput } from "./ui/launcher.ts";
+import { type InspectorAction, type InspectorUiContext, INSPECT_SHORTCUT, openInspector } from "./ui/overlay.ts";
 import { type WidgetTheme, renderFactoryWidget } from "./ui/widget.ts";
+
+/**
+ * Extract a `--track <dir>` / `--track=<dir>` OPTION from /factory args. It is honoured only in option position:
+ * before the subcommand (`/factory --track d build …`) or immediately after it, before the payload
+ * (`/factory build --track d …`). Anywhere else (inside free-form notes) it is part of the verbatim payload and
+ * is left untouched. Returns the remaining args (payload preserved byte-for-byte) and the directory.
+ */
+export function extractTrackFlag(args: string): { args: string; trackDir?: string } {
+	const OPT = /^(\s*)--track(?:=(\S+)|\s+(\S+))(?=\s|$)/;
+	const lead = OPT.exec(args);
+	if (lead) {
+		const rest = args.slice(lead[0].length);
+		return { args: rest.replace(/^\s+/, ""), trackDir: lead[2] ?? lead[3] };
+	}
+	const sub = /^\s*\S+/.exec(args);
+	if (!sub || sub[0].trim().startsWith("--")) return { args };
+	const after = args.slice(sub[0].length);
+	const m = /^\s+--track(?:=(\S+)|\s+(\S+))(?=\s|$)/.exec(after);
+	if (!m) return { args };
+	return { args: `${sub[0].trimStart()}${after.slice(m[0].length)}`, trackDir: m[1] ?? m[2] };
+}
 
 export const WIDGET_KEY = "pi-factory";
 const REFRESH_MS = 1000;
@@ -45,6 +69,17 @@ export function parseFactoryArgs(args: string): { sub: string; payload: string }
 	return { sub: m[1], payload };
 }
 
+/** Agent hand-off for `/factory lanes <task>`: verbatim task + explicit trackDir (when opted in). */
+export function lanesLaunchMessage(task: string, trackDir?: string): string {
+	return [
+		'Run pi-factory parallel_lanes for this task: split it into 2..8 lanes [{ id, task, owns }] whose Owns are pairwise disjoint (no shared path, no file-vs-directory prefix), then call factory_run with mode "parallel_lanes", task copied VERBATIM, lanes, and the integration checkCommand.',
+		trackDir ? `Pass trackDir: ${JSON.stringify(trackDir)} (the user opted in with --track).` : "Do not pass trackDir (the user did not opt in).",
+		"",
+		"Task (verbatim):",
+		task,
+	].join("\n");
+}
+
 export interface PiFactoryOptions {
 	/** Override the agent runner (tests). */
 	runner?: AgentRunner;
@@ -52,9 +87,24 @@ export interface PiFactoryOptions {
 }
 
 const RunParams = Type.Object({
-	mode: StringEnum(["review_only", "build_review", "council"] as const, {
-		description: "review_only: read-only cross-family review. build_review: isolated build → gate → review ⇄ repair. council: 3-stage blind-ranked cross-family design council.",
+	mode: StringEnum(["review_only", "build_review", "council", "parallel_lanes"] as const, {
+		description:
+			"review_only: read-only cross-family review. build_review: isolated build → gate → review ⇄ repair. council: 3-stage blind-ranked cross-family design council. parallel_lanes: 2..8 disjoint-Owns lanes built concurrently, then a staging integration gate.",
 	}),
+	lanes: Type.Optional(
+		Type.Array(
+			Type.Object({
+				id: Type.String({ description: "Lane id ([A-Za-z0-9._-], not build/staging)." }),
+				task: Type.String({ description: "Lane task (verbatim slice of the user's request)." }),
+				owns: Type.Array(Type.String(), { description: "Lane Owns: patterns; must be disjoint from every other lane (no overlap, no file-vs-directory prefix)." }),
+				builderModel: Type.Optional(Type.String()),
+				checkCommand: Type.Optional(Type.String()),
+				lenses: Type.Optional(Type.Array(Type.String())),
+			}),
+			{ description: "parallel_lanes: 2..8 lanes." },
+		),
+	),
+	trackDir: Type.Optional(Type.String({ description: "Opt-in repo tracker dir (inside the repo): STATE.md + DECISIONS.md written after the run settles." })),
 	task: Type.String({ description: "The user's instruction or council design question, VERBATIM (never paraphrased)." }),
 	contextCard: Type.Optional(Type.String({ description: "≤40-line decisions/context card passed verbatim to every seat." })),
 	cwd: Type.Optional(Type.String({ description: "Repository directory (defaults to the session cwd)." })),
@@ -228,6 +278,13 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 		}
 		if (s.status === "running") startRefresh();
 		requestRender();
+		for (const fn of stateListeners) {
+			try {
+				fn();
+			} catch {
+				// ignore
+			}
+		}
 	}
 
 	function clearWidget(): string {
@@ -245,6 +302,154 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 		if (!engine || !state || state.status !== "running") return "No active pi-factory run.";
 		engine.abort();
 		return `Aborting pi-factory run ${state.runId}…`;
+	}
+
+	const stateListeners = new Set<() => void>();
+
+	function inspectorAction(ctx: ExtensionContext, a: InspectorAction): string {
+		switch (a) {
+			case "abort":
+				return abortRun();
+			case "clear":
+				return clearWidget();
+			case "showme":
+				return state?.showMeUrl ? `ShowMe: ${state.showMeUrl}` : "No ShowMe URL for this run.";
+			case "resume":
+				return resumeRun(ctx, "");
+			case "fallback_claude":
+			case "fallback_agy":
+				return resumeRun(ctx, "", a === "fallback_claude" ? "cli:claude" : "cli:agy");
+		}
+	}
+
+	let eventsCache: { file: string; size: number; mtimeMs: number; items: Array<Record<string, unknown>> } | undefined;
+
+	function readRecentEvents(): Array<Record<string, unknown>> {
+		if (!state?.runDir) return [];
+		const file = path.join(state.runDir, "events.jsonl");
+		try {
+			const st = fs.statSync(file);
+			if (eventsCache && eventsCache.file === file && eventsCache.size === st.size && eventsCache.mtimeMs === st.mtimeMs) {
+				return eventsCache.items;
+			}
+			const raw = fs.readFileSync(file, "utf8");
+			const items = raw
+				.split("\n")
+				.slice(-80)
+				.filter(Boolean)
+				.map((line) => {
+					try {
+						return JSON.parse(line) as Record<string, unknown>;
+					} catch {
+						return undefined;
+					}
+				})
+				.filter((x): x is Record<string, unknown> => x !== undefined);
+			eventsCache = { file, size: st.size, mtimeMs: st.mtimeMs, items };
+			return items;
+		} catch {
+			return [];
+		}
+	}
+
+	async function inspect(ctx: ExtensionContext): Promise<void> {
+		if (!ctx.hasUI) {
+			ctx.ui.notify(statusText(), "info");
+			return;
+		}
+		const r = await openInspector(ctx as unknown as InspectorUiContext, {
+			getState: () => state,
+			getEvents: readRecentEvents,
+			onAction: (a) => inspectorAction(ctx, a),
+			subscribe: (fn) => {
+				stateListeners.add(fn);
+				return () => stateListeners.delete(fn);
+			},
+			signal: sessionAbort.signal,
+		});
+		if (r === "busy") ctx.ui.notify("pi-factory inspector is already open.", "info");
+	}
+
+	/**
+	 * Resume eligibility (single source of truth for `/factory resume` and the inspector's r / f / F):
+	 *  - only a settled `needs_you` / `failed` run is resumable (never verified, aborted, or running);
+	 *  - `build_review`: resumes the same builder session (or, for a CLI fallback, a NEW session in the preserved
+	 *    worktree — so a quota pause without a session file is still eligible for fallback);
+	 *  - `parallel_lanes`: resumes the first paused lane (its preserved worktree, session, Owns and check) as a
+	 *    build_review run; siblings were cancelled and must be re-run separately.
+	 */
+	function resumeTarget(builderOverride?: string): { error: string } | { input: Omit<FactoryRunInput, "task">; baseTask: string } {
+		if (!state) return { error: "pi-factory: no run in this session to resume." };
+		if (builderOverride && (state.status !== "needs_you" || state.needsYouReason !== "quota_paused")) return { error: "CLI fallback is only offered on quota_paused runs." };
+		if (state.status !== "needs_you" && state.status !== "failed") return { error: `pi-factory: run ${state.runId} is ${state.status}; only a paused (needs_you/failed) run can be resumed.` };
+		const prev = state.runDir ? new RunStore(state.cwd, state.runId, options.runsRoot).readPacket() : undefined;
+		if (state.mode === "build_review") {
+			if (!builderOverride && !state.builderSessionFile) return { error: "pi-factory: no paused build_review builder session to resume (use f for a CLI fallback on quota pauses)." };
+			return {
+				baseTask: prev?.verbatimPrompt ?? "",
+				input: {
+					mode: "build_review",
+					contextCard: prev?.contextCard,
+					cwd: state.cwd,
+					owns: prev?.owns,
+					checkCommand: prev?.checkCommand,
+					builderModel: builderOverride ?? prev?.builderModel,
+					lenses: prev?.lenses,
+					maxRepairs: prev?.maxRepairs,
+					autoRecon: false,
+					isolation: state.worktreePath ? "worktree" : prev?.isolation,
+					// A different backend cannot continue a Pi session file; it starts fresh in the preserved worktree.
+					resumeSessionFile: builderOverride ? undefined : state.builderSessionFile,
+					resumeWorktreePath: state.worktreePath,
+					trackDir: prev?.trackDir,
+				},
+			};
+		}
+		if (state.mode === "parallel_lanes") {
+			// Never integrate a lane on its own: the resume is a full parallel_lanes run (same lanes, same top-level
+			// check) that reattaches every paused lane's preserved worktree and re-runs the rest, so the staging
+			// integration gate decides what lands.
+			if (!prev?.lanes?.length) return { error: "pi-factory: the paused parallel_lanes packet is missing; cannot resume." };
+			const paused = (state.laneStates ?? []).filter((l) => (l.status === "needs_you" || l.status === "failed") && l.worktreePath && (builderOverride || l.builderSessionFile || l.needsYouReason === "quota_paused"));
+			if (!paused.length) return { error: "pi-factory: no paused lane with a preserved worktree to resume." };
+			const resumeLanes = Object.create(null) as NonNullable<FactoryRunInput["resumeLanes"]>;
+			for (const l of paused) resumeLanes[l.id] = { worktreePath: l.worktreePath!, sessionFile: builderOverride ? undefined : l.builderSessionFile };
+			const pausedIds = new Set(paused.map((l) => l.id));
+			return {
+				baseTask: prev.verbatimPrompt,
+				input: {
+					mode: "parallel_lanes",
+					contextCard: prev.contextCard,
+					cwd: state.cwd,
+					lanes: prev.lanes.map((l) => (builderOverride && pausedIds.has(l.id) ? { ...l, builderModel: builderOverride } : l)),
+					checkCommand: prev.checkCommand,
+					builderModel: prev.builderModel,
+					lenses: prev.lenses,
+					maxRepairs: prev.maxRepairs,
+					autoRecon: false,
+					resumeLanes,
+					trackDir: prev.trackDir,
+				},
+			};
+		}
+		return { error: `pi-factory: ${state.mode} runs have no builder to resume.` };
+	}
+
+	function resumeRun(ctx: ExtensionContext, rest: string, builderOverride?: string, trackDirOverride?: string): string {
+		void ctx;
+		if (engine) return busyText();
+		const target = resumeTarget(builderOverride);
+		if ("error" in target) return target.error;
+		const resumeTask = rest.trim()
+			? `${target.baseTask ? `${target.baseTask}\n\n` : ""}Resume instruction (verbatim): ${rest}`
+			: target.baseTask || "Continue from your current progress, finish any remaining edits, run the check command, and wrap up cleanly.";
+		try {
+			const started = startRun({ ...target.input, task: resumeTask, trackDir: trackDirOverride ?? target.input.trackDir });
+			steerOnCompletion(started);
+			return sanitizeText(startedText(started.engine));
+		} catch (err) {
+			return `pi-factory failed to resume: ${sanitizeLine((err as Error)?.message ?? String(err))}`;
+		}
 	}
 
 	function statusText(): string {
@@ -385,7 +590,7 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 	 * Session-lifetime invariant: alignment is cancelled by session_shutdown (combined AbortSignal), and a
 	 * run is started only if the SAME session that began the alignment is still live afterwards.
 	 */
-	async function alignAndLaunch(ctx: ExtensionContext, seed: LaunchSeed, signal?: AbortSignal): Promise<LaunchOutcome> {
+	async function alignAndLaunch(ctx: ExtensionContext, seed: LaunchSeed, signal?: AbortSignal, trackDir?: string): Promise<LaunchOutcome> {
 		if (disposed) return { kind: "solo", reason: "session ended" };
 		if (engine) return { kind: "busy" };
 		const myEpoch = epoch;
@@ -405,7 +610,7 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 		if (engine) return { kind: "busy" };
 		let started: ReturnType<typeof startRun>;
 		try {
-			started = startRun(aligned.input);
+			started = startRun(trackDir ? { ...aligned.input, trackDir } : aligned.input);
 		} catch (err) {
 			return { kind: "error", error: (err as Error)?.message ?? String(err) };
 		}
@@ -480,30 +685,61 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 		},
 	});
 
-	const COMMAND_COMPLETIONS = ["launch", "review", "build", "council", "resume", "status", "clear", "abort", ...SURFACE_MODES.map((m) => `surface ${m}`)];
+	pi.registerShortcut(INSPECT_SHORTCUT, {
+		description: "pi-factory: open the D4:split overlay inspector",
+		handler: async (ctx) => {
+			ctxRef = ctx;
+			await inspect(ctx);
+		},
+	});
+
+	const COMMAND_COMPLETIONS = ["launch", "review", "build", "council", "lanes", "inspect", "resume", "status", "clear", "abort", ...SURFACE_MODES.map((m) => `surface ${m}`)];
 
 	pi.registerCommand("factory", {
-		description: "pi-factory: launch | review [notes] | build [notes] | council [question] | resume [notes] | status | surface <mode> | clear | abort",
+		description: "pi-factory: launch | review [notes] | build [notes] | council [question] | lanes | inspect | resume [notes] | status | surface <mode> | clear | abort  (--track <dir> opts into repo tracker sync)",
 		getArgumentCompletions: (prefix) => {
 			const hits = COMMAND_COMPLETIONS.filter((o) => o.startsWith(prefix.trim()));
 			return hits.length ? hits.map((v) => ({ value: v, label: v })) : null;
 		},
 		handler: async (args, ctx) => {
 			ctxRef = ctx;
-			const { sub, payload: rest } = parseFactoryArgs(args);
+			const tf = extractTrackFlag(args);
+			const trackDir = tf.trackDir;
+			const { sub, payload: rest } = parseFactoryArgs(tf.args);
 			const arg = rest.split(/\s+/).filter(Boolean)[0];
 			switch (sub) {
+				case "inspect":
+					await inspect(ctx);
+					return;
+				case "lanes": {
+					if (engine) {
+						ctx.ui.notify(busyText(), "warning");
+						return;
+					}
+					if (!rest.trim()) {
+						ctx.ui.notify(
+							'Usage: /factory lanes [--track <dir>] <task> — the agent splits the task into 2..8 lanes with disjoint Owns and calls factory_run with mode "parallel_lanes".',
+							"info",
+						);
+						return;
+					}
+					// Lane splitting needs the agent: hand it the VERBATIM task plus the explicit tracker opt-in.
+					const content = lanesLaunchMessage(rest, trackDir);
+					pi.sendMessage({ customType: "pi-factory-lanes", content, display: true, details: { task: rest, trackDir } }, { triggerTurn: true, deliverAs: "steer" });
+					ctx.ui.notify(`pi-factory: asked the agent to plan parallel_lanes${trackDir ? ` (trackDir ${sanitizeLine(trackDir)})` : ""}.`, "info");
+					return;
+				}
 				case "": {
 					// Bare /factory: never interrupt an active run; otherwise open the quick launcher.
 					if (engine && state?.status === "running") {
 						ctx.ui.notify(statusText(), "info");
 						return;
 					}
-					notifyOutcome(ctx, await alignAndLaunch(ctx, {}));
+					notifyOutcome(ctx, await alignAndLaunch(ctx, {}, undefined, trackDir));
 					return;
 				}
 				case "launch":
-					notifyOutcome(ctx, await alignAndLaunch(ctx, rest.trim() ? { task: rest } : {}));
+					notifyOutcome(ctx, await alignAndLaunch(ctx, rest.trim() ? { task: rest } : {}, undefined, trackDir));
 					return;
 				case "review":
 				case "build":
@@ -514,43 +750,12 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 						return;
 					}
 					// Notes are passed VERBATIM; an empty build/council task is prompted for inside the launcher.
-					notifyOutcome(ctx, await alignAndLaunch(ctx, { mode, task: rest.trim() ? rest : undefined }));
+					notifyOutcome(ctx, await alignAndLaunch(ctx, { mode, task: rest.trim() ? rest : undefined }, undefined, trackDir));
 					return;
 				}
 				case "resume": {
-					if (engine) {
-						ctx.ui.notify(busyText(), "warning");
-						return;
-					}
-					if (!state || state.mode !== "build_review" || !state.builderSessionFile) {
-						ctx.ui.notify("pi-factory: no paused build_review session to resume in this session.", "warning");
-						return;
-					}
-					const prevPacket = state.runDir ? new RunStore(state.cwd, state.runId, options.runsRoot).readPacket() : undefined;
-					const resumeTask = rest.trim()
-						? `${prevPacket?.verbatimPrompt ? `${prevPacket.verbatimPrompt}\n\n` : ""}Resume instruction (verbatim): ${rest}`
-						: (prevPacket?.verbatimPrompt ?? "Continue from your current progress, finish any remaining edits, run the check command, and wrap up cleanly.");
-					try {
-						const started = startRun({
-							mode: "build_review",
-							task: resumeTask,
-							contextCard: prevPacket?.contextCard,
-							cwd: state.cwd,
-							owns: prevPacket?.owns,
-							checkCommand: prevPacket?.checkCommand,
-							builderModel: prevPacket?.builderModel,
-							lenses: prevPacket?.lenses,
-							maxRepairs: prevPacket?.maxRepairs,
-							autoRecon: false,
-							isolation: state.worktreePath ? "worktree" : prevPacket?.isolation,
-							resumeSessionFile: state.builderSessionFile,
-							resumeWorktreePath: state.worktreePath,
-						});
-						steerOnCompletion(started);
-						ctx.ui.notify(sanitizeText(startedText(started.engine)), "info");
-					} catch (err) {
-						ctx.ui.notify(`pi-factory failed to resume: ${sanitizeLine((err as Error)?.message ?? String(err))}`, "error");
-					}
+					const msg = resumeRun(ctx, rest, undefined, trackDir);
+					ctx.ui.notify(msg, /^pi-factory run/.test(msg) ? "info" : "warning");
 					return;
 				}
 				case "status":
@@ -574,7 +779,7 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 					ctx.ui.notify(abortRun(), "info");
 					return;
 				default:
-					ctx.ui.notify("Usage: /factory [launch|review [notes]|build [notes]|council [question]|resume [notes]|status|surface <mode>|clear|abort]", "warning");
+					ctx.ui.notify("Usage: /factory [launch|review [notes]|build [notes]|council [question]|lanes|inspect|resume [notes]|status|surface <mode>|clear|abort] [--track <dir>]", "warning");
 			}
 		},
 	});
@@ -595,8 +800,10 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 				};
 			}
 			const input: FactoryRunInput = {
-				mode: params.mode === "build_review" ? "build_review" : params.mode === "council" ? "council" : "review_only",
+				mode: params.mode === "build_review" ? "build_review" : params.mode === "council" ? "council" : params.mode === "parallel_lanes" ? "parallel_lanes" : "review_only",
 				task: params.task,
+				lanes: params.lanes,
+				trackDir: params.trackDir,
 				contextCard: params.contextCard,
 				cwd: params.cwd || ctx.cwd,
 				owns: params.owns,

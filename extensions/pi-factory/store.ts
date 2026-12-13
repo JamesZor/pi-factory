@@ -36,10 +36,11 @@ export function isValidRunId(runId: string): boolean {
 	return /^[A-Za-z0-9._-]+$/.test(runId) && runId !== "." && runId !== ".." && runId.length <= 128;
 }
 
-export function writeFileAtomic(file: string, data: string): void {
+export function writeFileAtomic(file: string, data: string, mode = 0o600): void {
 	const tmp = `${file}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
-	fs.writeFileSync(tmp, data, { mode: 0o600, flag: "wx" });
+	fs.writeFileSync(tmp, data, { mode, flag: "wx" });
 	try {
+		fs.chmodSync(tmp, mode);
 		fs.renameSync(tmp, file);
 	} catch (err) {
 		try {

@@ -197,6 +197,14 @@ export interface CreateScratchWorktreeOptions {
 
 const LANE_RE = /^[A-Za-z0-9._-]+$/;
 
+/** Compare two tree objects after stripping any in-repo `ignorePrefixes` (such as an in-repo `runsRoot`). */
+export async function treesMatchModuloPrefixes(repoRoot: string, treeA: string, treeB: string, prefixes: string[], tmpDir: string): Promise<boolean> {
+	if (!treeA || !treeB) return treeA === treeB;
+	if (treeA === treeB) return true;
+	if (prefixes.length === 0) return false;
+	const [fa, fb] = await Promise.all([filterTree(repoRoot, treeA, prefixes, tmpDir), filterTree(repoRoot, treeB, prefixes, tmpDir)]);
+	return fa === fb;
+}
 /** Remove `prefixes` from a tree object via a throwaway index (the real index is never touched). */
 async function filterTree(repoRoot: string, tree: string, prefixes: string[], tmpDir: string): Promise<string> {
 	fs.mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
@@ -385,6 +393,174 @@ export async function reattachScratchWorktree(wtRootInput: string, expectedLiveC
 		throw new WorktreeUnavailableError("setup", `worktree relSubdir escapes scratch root: ${JSON.stringify(meta.relSubdir)}`);
 	}
 	return { ...meta, wtRoot, wtCwd };
+}
+
+export interface FactoryWriteRecord {
+	path: string;
+	sha256: string;
+	size: number;
+	mode?: number;
+	bytes?: Buffer;
+	pre?: { existed: boolean; sha256?: string; size?: number; mode?: number };
+}
+
+/**
+ * Record files the FACTORY itself wrote into the live checkout after a run settled (opt-in tracker sync) into a
+ * preserved worktree's live baseline, so a later resume does not mistake them for user drift.
+ *
+ * Pre-write AND post-write fingerprints (including file mode) are checked:
+ *  - Pre-write must match the preserved worktree's saved live baseline (`liveBaselineDigest` / `liveBaseTree`),
+ *    so a user edit made to `DECISIONS.md` or `STATE.md` *before* tracker sync ran is NEVER absorbed.
+ *  - Post-write must match both disk (`lstat` mode/size + sha256) and the newly captured digest entry `v`,
+ *    so a user `chmod` or byte edit *after* tracker sync ran stays visible as drift.
+ *  - `meta.liveBaseTree` is updated ONLY for accepted non-ignored paths via a throwaway index.
+ */
+export async function recordFactoryLiveWrites(wtRoot: string, outputs: ReadonlyArray<FactoryWriteRecord>, tmpDir?: string): Promise<string[]> {
+	try {
+		const [gd, wtCommonOut] = await Promise.all([runGit(wtRoot, ["rev-parse", "--git-dir"]), runGit(wtRoot, ["rev-parse", "--git-common-dir"])]);
+		if (gd.code !== 0 || wtCommonOut.code !== 0) return [];
+		const wtGitDir = realOrResolved(path.resolve(wtRoot, gd.stdout.trim()));
+		const wtCommonDir = realOrResolved(path.resolve(wtRoot, wtCommonOut.stdout.trim()));
+		if (wtGitDir === wtCommonDir) return []; // refuse main checkout
+		const metaFile = path.join(wtGitDir, META_FILENAME);
+		const metaSt = lstatOrNull(metaFile);
+		if (!metaSt || metaSt.isSymbolicLink() || !metaSt.isFile()) return [];
+		const meta = JSON.parse(fs.readFileSync(metaFile, "utf8")) as ScratchWorktree;
+		if (!isDigestObject(meta.liveBaselineDigest) || typeof meta.repoRoot !== "string" || typeof meta.liveBaseTree !== "string") return [];
+		const root = meta.repoRoot;
+		const liveCommonOut = await runGit(root, ["rev-parse", "--git-common-dir"]);
+		if (liveCommonOut.code !== 0 || realOrResolved(path.resolve(root, liveCommonOut.stdout.trim())) !== wtCommonDir) return [];
+
+		const preMatchesBaseline = async (rel: string, pre: FactoryWriteRecord["pre"]): Promise<boolean> => {
+			if (!pre) return true;
+			const baseEntry = meta.liveBaselineDigest.entries[rel];
+			if (baseEntry) {
+				if (baseEntry.kind === "missing") return !pre.existed;
+				if (baseEntry.kind === "file") {
+					return Boolean(pre.existed && pre.sha256 === baseEntry.sha256 && pre.size === baseEntry.size && (pre.mode === undefined || pre.mode === baseEntry.mode));
+				}
+				return false;
+			}
+			// Check whether `rel` existed in `meta.liveBaseTree` (covers clean tracked files & collapsed untracked dirs).
+			const ls = await runGit(root, ["ls-tree", "-z", "--full-tree", meta.liveBaseTree, "--", rel]);
+			const rec = ls.code === 0 ? ls.stdout.split("\0").find(Boolean) : undefined;
+			if (!rec) {
+				// Absent from `liveBaseTree`: either genuinely did not exist, or was `.gitignore`d at baseline.
+				if (!pre.existed) return true;
+				const ign = await runGit(root, ["check-ignore", "-q", "--", rel]);
+				// An unignored file that wasn't in `liveBaseTree` was created by the user after baseline capture!
+				return ign.code === 0;
+			}
+			if (!pre.existed) return false;
+			const m = /^(\d{6}) blob ([0-9a-f]+)\t/s.exec(rec);
+			if (!m) return false;
+			const gitExecBit = m[1] === "100755";
+			if (pre.mode !== undefined && Boolean(pre.mode & 0o111) !== gitExecBit) return false;
+			const blob = await runGit(root, ["cat-file", "blob", m[2]!]);
+			if (blob.code !== 0) return false;
+			return blob.raw.length === pre.size && createHash("sha256").update(blob.raw).digest("hex") === pre.sha256;
+		};
+
+		const ours = new Map<string, FactoryWriteRecord>();
+		for (const o of outputs) {
+			const abs = realOrResolved(o.path);
+			if (!isInsideDir(root, abs) || abs === root) continue;
+			const rel = toPosix(path.relative(root, abs));
+			if (await preMatchesBaseline(rel, o.pre)) {
+				ours.set(rel, o);
+			}
+		}
+		if (ours.size === 0) return [];
+
+		const matchesPost = (rel: string, digestEntry?: { kind: string; sha256?: string; size?: number; mode?: number }): boolean => {
+			const want = ours.get(rel);
+			if (!want) return false;
+			try {
+				const st = fs.lstatSync(path.join(root, rel));
+				if (!st.isFile() || st.size !== want.size) return false;
+				if (want.mode !== undefined && (st.mode & 0o7777) !== (want.mode & 0o7777)) return false;
+				const diskSha = createHash("sha256").update(fs.readFileSync(path.join(root, rel))).digest("hex");
+				if (diskSha !== want.sha256) return false;
+				if (digestEntry && digestEntry.kind === "file") {
+					if (digestEntry.size !== want.size || digestEntry.sha256 !== want.sha256) return false;
+					if (want.mode !== undefined && digestEntry.mode !== undefined && (digestEntry.mode & 0o7777) !== (want.mode & 0o7777)) return false;
+				}
+				return true;
+			} catch {
+				return false;
+			}
+		};
+		const now = await captureWorkingTreeDigest(root);
+		const entries = { ...meta.liveBaselineDigest.entries };
+		const accepted: string[] = [];
+		for (const [k, v] of Object.entries(now.entries)) {
+			if (ours.has(k)) {
+				if (v.kind === "file" && matchesPost(k, v)) {
+					entries[k] = v;
+					accepted.push(k);
+				}
+				continue;
+			}
+			if (v.kind === "dir" && !meta.liveBaselineDigest.entries[k]) {
+				let files: string[];
+				try {
+					files = (fs.readdirSync(path.join(root, k), { recursive: true, withFileTypes: true }) as fs.Dirent[])
+						.filter((d) => !d.isDirectory())
+						.map((d) => toPosix(path.relative(root, path.join(d.parentPath, d.name))));
+				} catch {
+					continue;
+				}
+				if (files.length > 0 && files.every((f) => matchesPost(f))) {
+					entries[k] = v;
+					accepted.push(...files);
+				}
+			}
+		}
+		// Tracked tracker files restored to their committed bytes leave `git status`: drop a stale baseline entry only when ours.
+		for (const rel of ours.keys()) if (!now.entries[rel] && entries[rel] && matchesPost(rel)) {
+			delete entries[rel];
+			accepted.push(rel);
+		}
+		if (accepted.length === 0) return [];
+		const uniqueAccepted = [...new Set(accepted)];
+
+		// Advance `meta.liveBaseTree` for ONLY the accepted non-ignored tracker outputs via a throwaway index.
+		const scratchIdxDir = tmpDir ?? os.tmpdir();
+		fs.mkdirSync(scratchIdxDir, { recursive: true, mode: 0o700 });
+		const idx = path.join(scratchIdxDir, `rebase-${process.pid}-${randomBytes(4).toString("hex")}.index`);
+		const env = { GIT_INDEX_FILE: idx };
+		try {
+			await mustGit(root, ["read-tree", meta.liveBaseTree], "rebase read-tree", { env });
+			for (const rel of uniqueAccepted) {
+				const rec = ours.get(rel);
+				if (!rec) continue;
+				// Check whether `rel` is already in `liveBaseTree` or unignored.
+				const inTree = (await runGit(root, ["ls-tree", "-z", "--full-tree", meta.liveBaseTree, "--", rel])).stdout.trim().length > 0;
+				const ignored = !inTree && (await runGit(root, ["check-ignore", "-q", "--", rel])).code === 0;
+				if (ignored) continue;
+				const bytes = rec.bytes ?? fs.readFileSync(path.join(root, rel));
+				const tmpBlob = path.join(scratchIdxDir, `blob-${process.pid}-${randomBytes(4).toString("hex")}`);
+				let blobSha: string;
+				try {
+					fs.writeFileSync(tmpBlob, bytes, { mode: 0o600, flag: "wx" });
+					blobSha = (await mustGit(root, ["hash-object", "-w", "--path", rel, "--", tmpBlob], "rebase hash-object")).stdout.trim();
+				} finally {
+					fs.rmSync(tmpBlob, { force: true });
+				}
+				const gitMode = rec.mode !== undefined && (rec.mode & 0o111) ? "100755" : "100644";
+				await mustGit(root, ["update-index", "--add", "--cacheinfo", `${gitMode},${blobSha},${rel}`], "rebase update-index", { env });
+			}
+			meta.liveBaseTree = (await mustGit(root, ["write-tree"], "rebase write-tree", { env })).stdout.trim();
+		} finally {
+			fs.rmSync(idx, { force: true });
+		}
+
+		meta.liveBaselineDigest = { ...meta.liveBaselineDigest, entries };
+		fs.writeFileSync(metaFile, `${JSON.stringify(meta, null, 2)}\n`, { mode: 0o600 });
+		return uniqueAccepted;
+	} catch {
+		return [];
+	}
 }
 
 /** Best-effort removal of the scratch worktree directory, metadata, and branch. Never touches the live working tree. */
@@ -778,29 +954,43 @@ export type IntegrateOutcome =
 export async function integrateScratchWorktree(
 	wt: ScratchWorktree,
 	verifiedTree: string,
-	opts: { runId?: string; tmpDir: string; signal?: AbortSignal },
+	opts: { runId?: string; tmpDir: string; signal?: AbortSignal; expectedWtHead?: string },
 ): Promise<IntegrateOutcome> {
 	if (opts.signal?.aborted) return { ok: false, reason: "drift", detail: "run aborted before integration", paths: [] };
-	// 1. Live drift check (including symbolic HEAD ref so switching to another branch at the same commit SHA is caught).
-	const [liveNow, curSym] = await Promise.all([captureWorkingTreeDigest(wt.repoRoot), runGit(wt.repoRoot, ["symbolic-ref", "-q", "HEAD"])]);
+	// 1. Live drift check (digest, symbolic HEAD ref, AND full working-tree snapshot to catch assume-unchanged edits).
+	const [liveNow, curSym, liveTreeNow] = await Promise.all([
+		captureWorkingTreeDigest(wt.repoRoot),
+		runGit(wt.repoRoot, ["symbolic-ref", "-q", "HEAD"]),
+		wt.liveBaseTree ? snapshotTree(wt.repoRoot, opts.tmpDir) : Promise.resolve(""),
+	]);
 	const curSymRef = curSym.code === 0 ? curSym.stdout.trim() : "";
 	const drift = diffWorkingTreeDigests(wt.liveBaselineDigest, liveNow, wt.ignorePrefixes);
-	if (liveNow.head !== wt.baseHead || curSymRef !== (wt.baseSymbolicRef ?? "") || drift.length > 0) {
+	const treeMatches = !wt.liveBaseTree || (await treesMatchModuloPrefixes(wt.repoRoot, wt.liveBaseTree, liveTreeNow, wt.ignorePrefixes, opts.tmpDir));
+	if (liveNow.head !== wt.baseHead || curSymRef !== (wt.baseSymbolicRef ?? "") || drift.length > 0 || !treeMatches) {
 		return {
 			ok: false,
 			reason: "drift",
-			detail: `live checkout changed while the run was in flight: ${drift.join(", ") || (curSymRef !== (wt.baseSymbolicRef ?? "") ? "branch HEAD" : "HEAD")}`,
+			detail: `live checkout changed while the run was in flight: ${drift.join(", ") || (curSymRef !== (wt.baseSymbolicRef ?? "") ? "branch HEAD" : !treeMatches ? "working-tree snapshot" : "HEAD")}`,
 			paths: drift.length ? drift : ["HEAD"],
 		};
 	}
 	// 2. The scratch tree must still be exactly what the reviewers approved.
-	const wtNow = await snapshotTree(wt.wtRoot, opts.tmpDir);
+	const [wtNow, wtSym] = await Promise.all([snapshotTree(wt.wtRoot, opts.tmpDir), runGit(wt.wtRoot, ["symbolic-ref", "-q", "HEAD"])]);
 	if (wtNow !== verifiedTree) {
 		return { ok: false, reason: "post_review_change", detail: `scratch worktree changed after review (${verifiedTree.slice(0, 12)} → ${wtNow.slice(0, 12)})`, paths: [] };
 	}
 	// 3. Builder commits: fast-forward check + staged-index preservation + committed-vs-reviewed tree consistency.
 	const wtHead = await worktreeHead(wt.wtRoot);
 	if (!wtHead) return { ok: false, reason: "head_diverged", detail: "scratch worktree HEAD does not resolve", paths: [] };
+	if (opts.expectedWtHead !== undefined) {
+		const wtSymRef = wtSym.code === 0 ? wtSym.stdout.trim() : "";
+		if (wtSymRef !== `refs/heads/${wt.branch}`) {
+			return { ok: false, reason: "head_diverged", detail: `scratch symbolic ref redirected to ${wtSymRef || "detached HEAD"} (expected refs/heads/${wt.branch})`, paths: ["HEAD"] };
+		}
+		if (wtHead !== opts.expectedWtHead) {
+			return { ok: false, reason: "head_diverged", detail: `scratch HEAD ${wtHead.slice(0, 12)} differs from pinned commit ${opts.expectedWtHead.slice(0, 12)}`, paths: ["HEAD"] };
+		}
+	}
 	let liveIdxPath: string | undefined;
 	let savedIndexBytes: Buffer | null = null;
 	if (wtHead !== wt.baseHead) {

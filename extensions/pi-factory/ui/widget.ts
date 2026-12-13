@@ -15,7 +15,10 @@
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
 import { sanitizeLine } from "../sanitize.ts";
-import type { FactoryState, SeatState, SurfaceMode } from "../types.ts";
+import type { FactoryState, LaneState, SeatState, SeatStatus, SurfaceMode } from "../types.ts";
+
+/** Hint advertised in the drawer header for the D4:split Overlay Inspector. */
+export const INSPECT_HINT = "alt+shift+w inspect";
 
 /** Minimal slice of pi's Theme (keeps the renderer testable with a fake theme). */
 export interface WidgetTheme {
@@ -70,6 +73,7 @@ function sanitize(s: string | undefined): string {
 
 function shortModel(model: string): string {
 	if (model === "mechanical") return "check";
+	if (model.startsWith("lane:")) return sanitizeLine(model.slice(5));
 	if (model.startsWith("cli:")) {
 		const rest = model.slice(4);
 		const slash = rest.indexOf("/");
@@ -192,10 +196,54 @@ function composeRow(row: Row, width: number): Seg[] {
 
 // --- model → rows ----------------------------------------------------------------------
 
+function laneSeatStatus(l: LaneState): SeatStatus {
+	switch (l.status) {
+		case "running":
+			return "working";
+		case "verified":
+			return "done";
+		case "needs_you":
+			return "needs_you";
+		case "pending":
+			return "pending";
+		default:
+			return "failed";
+	}
+}
+
+/** parallel_lanes: one synthetic fork row per lane (model `lane:<id>` renders as the lane id). */
+export function laneForkSeats(state: FactoryState): SeatState[] {
+	return (state.laneStates ?? []).map((l) => {
+		const b = state.seats.find((s) => s.lane === l.id && s.role === "builder");
+		return {
+			id: `lane-${l.id}`,
+			role: "builder",
+			label: l.id,
+			model: `lane:${l.id}`,
+			family: "unknown",
+			status: laneSeatStatus(l),
+			round: l.round,
+			turn: b?.turn ?? 0,
+			activity: l.phase,
+			totalTokens: 0,
+			cost: 0,
+			epistemic: "",
+			verdict: l.verdict,
+			lane: l.id,
+		};
+	});
+}
+
 function upstreamLabel(state: FactoryState): { label: string; color: string } {
 	const r = state.seats.find((s) => s.role === "recon");
 	if (r && (r.status === "working" || r.status === "pending")) return { label: "● JIT Recon", color: "accent" };
 	if (r && (r.status === "needs_you" || r.status === "failed")) return { label: "! JIT Recon", color: "warning" };
+	if (state.mode === "parallel_lanes") {
+		const lanes = state.laneStates ?? [];
+		if (state.needsYouReason === "lane_owns_overlap" && lanes.every((l) => l.status === "pending")) return { label: "! Owns", color: "warning" };
+		const done = lanes.filter((l) => l.status === "verified").length;
+		return done === lanes.length && lanes.length > 0 ? { label: "✓ Disjoint", color: "success" } : { label: `● Disjoint ${done}/${lanes.length}`, color: "accent" };
+	}
 	if (state.mode === "council") {
 		if (state.phase === "propose") return { label: "● Propose", color: "accent" };
 		if (state.phase === "critique") return { label: "● Blind Rank", color: "accent" };
@@ -215,6 +263,13 @@ function upstreamLabel(state: FactoryState): { label: string; color: string } {
 
 function downstreamLabel(state: FactoryState): { label: string; color: string } {
 	if (state.mode === "council" && state.needsYouReason === "council_clashes") return { label: "! Clashes", color: "warning" };
+	if (state.mode === "parallel_lanes") {
+		const st = state.seats.find((s) => s.lane === "staging");
+		if (state.status === "verified") return { label: "✓ Integrated", color: "success" };
+		if (state.status === "aborted") return { label: "✗ Aborted", color: "error" };
+		if (state.status === "needs_you" || state.status === "failed") return { label: st?.status === "needs_you" ? "! Staging" : "! NEEDS YOU", color: "warning" };
+		return st?.status === "working" ? { label: "● Staging", color: "accent" } : { label: "○ Staging", color: "dim" };
+	}
 	if (state.status === "needs_you" || state.status === "failed") return { label: "! NEEDS YOU", color: "warning" };
 	if (state.status === "aborted") return { label: "✗ Aborted", color: "error" };
 	if (state.status === "verified") {
@@ -234,6 +289,7 @@ function seatShortStat(s: SeatState): string {
 }
 
 function reviewerSeats(state: FactoryState): SeatState[] {
+	if (state.mode === "parallel_lanes" && state.laneStates?.length) return laneForkSeats(state);
 	const r = state.seats.filter((s) => s.role === "reviewer" || s.role === "council");
 	return r.length ? r : state.seats;
 }
@@ -241,6 +297,7 @@ function reviewerSeats(state: FactoryState): SeatState[] {
 function widgetModeLabel(state: FactoryState): string {
 	if (state.mode === "council") return "council";
 	if (state.mode === "review_only") return "review";
+	if (state.mode === "parallel_lanes") return `lanes×${state.laneStates?.length ?? 0}[wt]`;
 	return state.isolation === "worktree" ? "build⇄review[wt]" : "build⇄review";
 }
 
@@ -250,6 +307,7 @@ function headerRow(state: FactoryState, now: number, view: "drawer" | "compact",
 		{ t: `R${state.round}/${state.maxRepairs + 1}`, c: urgent ? "warning" : "muted", b: urgent },
 		{ t: ` · ${formatElapsed((state.endedAt ?? now) - state.startedAt)} · Alt+W${view === "drawer" ? "▴" : "▾"}`, c: "dim" },
 	];
+	if (view === "drawer") right.push({ t: ` · ${INSPECT_HINT}`, c: "dim" });
 	const left: Seg[] = [{ t: "Π ", c: urgent ? "warning" : state.status === "verified" ? "success" : "accent", b: true }];
 	if (withTitle) {
 		left.push({ t: widgetModeLabel(state), c: "text", b: true }, { t: ` ${state.runId}`, c: "dim" });
