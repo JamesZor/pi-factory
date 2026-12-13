@@ -31,6 +31,7 @@ import type { ShowMeServer } from "./ui/html-server.ts";
 import { type AlignResult, type LauncherContext, alignAndBuildRunInput } from "./ui/launcher.ts";
 import { type InspectorAction, type InspectorUiContext, INSPECT_SHORTCUT, openInspector } from "./ui/overlay.ts";
 import { type WidgetTheme, renderFactoryWidget } from "./ui/widget.ts";
+import { createV2Controller, V2_SUBCOMMANDS } from "./v2/index.ts";
 
 /**
  * Extract a `--track <dir>` / `--track=<dir>` OPTION from /factory args. It is honoured only in option position:
@@ -168,6 +169,7 @@ const StatusParams = Type.Object({
 export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = {}): void {
 	// Headless children spawned by pi-factory must never register pi-factory again (no recursion).
 	if (process.env.PI_FACTORY_CHILD === "1") return;
+	const v2 = createV2Controller();
 	let disposed = false;
 	/** Bumped on every session_start/session_shutdown: async work started in one session never acts in another. */
 	let epoch = 0;
@@ -645,9 +647,11 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 		ctxRef = ctx;
 		installed = false;
 		installWidget();
+		v2.onSessionStart(ctx);
 	});
 
 	pi.on("session_shutdown", () => {
+		v2.onSessionShutdown();
 		epoch++;
 		sessionAbort.abort();
 		engine?.abort();
@@ -693,7 +697,7 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 		},
 	});
 
-	const COMMAND_COMPLETIONS = ["launch", "review", "build", "council", "lanes", "inspect", "resume", "status", "clear", "abort", ...SURFACE_MODES.map((m) => `surface ${m}`)];
+	const COMMAND_COMPLETIONS = ["launch", "review", "build", "council", "lanes", "inspect", "resume", "status", "clear", "abort", ...SURFACE_MODES.map((m) => `surface ${m}`), ...V2_SUBCOMMANDS];
 
 	pi.registerCommand("factory", {
 		description: "pi-factory: launch | review [notes] | build [notes] | council [question] | lanes | inspect | resume [notes] | status | surface <mode> | clear | abort  (--track <dir> opts into repo tracker sync)",
@@ -779,7 +783,11 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 					ctx.ui.notify(abortRun(), "info");
 					return;
 				default:
-					ctx.ui.notify("Usage: /factory [launch|review [notes]|build [notes]|council [question]|lanes|inspect|resume [notes]|status|surface <mode>|clear|abort] [--track <dir>]", "warning");
+					if (v2.isV2Subcommand(sub)) {
+						await v2.handleCommand(sub, rest, ctx);
+						return;
+					}
+					ctx.ui.notify(`Usage: /factory [launch|review [notes]|build [notes]|council [question]|lanes|inspect|resume [notes]|status|surface <mode>|clear|abort|${V2_SUBCOMMANDS.join("|")}] [--track <dir>]`, "warning");
 			}
 		},
 	});
