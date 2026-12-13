@@ -22,6 +22,50 @@ export type InspectorAction = "abort" | "resume" | "fallback_claude" | "fallback
 export interface InspectorTheme {
 	fg(color: string, text: string): string;
 	bold(text: string): string;
+	bg?(color: string, text: string): string;
+}
+
+/**
+ * Wrap modal overlay content in an opaque `borderAccent` rounded frame (`╭──╮`, `│  │`, `╰──╯`)
+ * with full-width right padding and `customMessageBg` surface tint so overlays never blend into
+ * the underlying Pi chat pane. Falls back to raw inner lines on ultra-tiny (<12c or <6-row) viewports.
+ */
+export function frameModalOverlay(
+	renderInner: (innerWidth: number) => readonly string[],
+	width: number,
+	theme: InspectorTheme,
+	maxOuterRows?: number,
+): string[] {
+	if (width < 12 || (maxOuterRows !== undefined && maxOuterRows < 6)) {
+		return [...renderInner(Math.max(1, width))];
+	}
+	const innerW = width - 4;
+	const innerLines = renderInner(innerW);
+	const border = (s: string) => theme.fg("borderAccent", s);
+	let bgOpen = "";
+	let bgClose = "";
+	if (typeof theme.bg === "function") {
+		const probe = theme.bg("customMessageBg", "X");
+		const idx = probe.indexOf("X");
+		if (idx >= 0) {
+			bgOpen = probe.slice(0, idx);
+			bgClose = probe.slice(idx + 1);
+		}
+	}
+	const fillSurface = (s: string): string => {
+		if (!bgOpen) return s;
+		return `${bgOpen}${s.replace(/\x1b\[0m/g, `\x1b[0m${bgOpen}`)}${bgClose}`;
+	};
+
+	const horiz = "─".repeat(innerW + 2);
+	const out: string[] = [border(`╭${horiz}╮`)];
+	for (const raw of innerLines) {
+		const padded = truncateToWidth(raw, innerW, "…", true);
+		const padExtra = " ".repeat(Math.max(0, innerW - visibleWidth(padded)));
+		out.push(`${border("│")}${fillSurface(` ${padded}${padExtra} `)}${border("│")}`);
+	}
+	out.push(border(`╰${horiz}╯`));
+	return out;
 }
 
 export interface InspectorDeps {
@@ -115,21 +159,22 @@ export class InspectorView {
 		const seats = this.seats();
 		if (this.selected >= seats.length) this.selected = Math.max(0, seats.length - 1);
 		const detail = this.detailLines();
-		const lines: string[] = [header, tabs];
-		const body = 20;
+		const rule = t.fg("borderMuted", "─".repeat(Math.max(1, width)));
+		const lines: string[] = [header, tabs, rule];
+		const body = 18;
 		const view = detail.slice(this.scroll, this.scroll + body);
 		if (width >= SPLIT_MIN_WIDTH) {
 			const railW = Math.min(30, Math.floor(width * 0.3));
 			const railStart = seats.length <= body ? 0 : Math.max(0, Math.min(this.selected - Math.floor(body / 2), seats.length - body));
 			const railSlice = seats.slice(railStart, railStart + body);
-			const rows = Math.max(railSlice.length, view.length);
+			const rows = Math.max(railSlice.length, view.length, 6);
 			for (let i = 0; i < Math.min(rows, body); i++) {
 				const idx = railStart + i;
 				const s = railSlice[i];
 				let left = s ? `${idx === this.selected ? "▸" : " "}${seatLine(s)}` : "";
 				left = truncateToWidth(left, railW - 1, "");
 				const pad = " ".repeat(Math.max(0, railW - 1 - visibleWidth(left)));
-				lines.push(`${left}${pad}│ ${view[i] ?? ""}`);
+				lines.push(`${left}${pad}${t.fg("borderMuted", "│")} ${view[i] ?? ""}`);
 			}
 		} else {
 			const s = seats[this.selected];
@@ -137,7 +182,7 @@ export class InspectorView {
 			lines.push(...view);
 		}
 		if (this.message) lines.push(t.fg("warning", S(this.message, 300)));
-		lines.push(footer);
+		lines.push(rule, footer);
 		const out = lines.map((l) => truncateToWidth(l, width));
 		this.cache = { width, version: this.version, lines: out };
 		return out;
@@ -302,7 +347,7 @@ export async function openInspector(ctx: InspectorUiContext, deps: InspectorDeps
 							tui.requestRender();
 						});
 						return {
-							render: (w: number) => view.render(w),
+							render: (w: number) => frameModalOverlay((iw) => view.render(iw), w, theme),
 							invalidate: () => view.invalidate(),
 							handleInput: (d: string) => {
 								view.handleInput(d);

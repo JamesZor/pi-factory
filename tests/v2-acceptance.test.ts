@@ -448,5 +448,24 @@ test("Scenario 4: Alt+I (inspect) and Alt+M (board) SSH/tmux-safe shortcuts regi
 	await shortcuts.get("alt+m")!.handler({ ...ctx, hasUI: false });
 	assert.deepEqual(errors(notices), []);
 	assert.match(notices.at(-1)?.text ?? "", /no tickets/i);
+
+	// Verify frameModalOverlay draws opaque rounded borders across every column (zero bleed-through)
+	const { frameModalOverlay } = await import("../extensions/pi-factory/ui/overlay.ts");
+	const { visibleWidth } = await import("@earendil-works/pi-tui");
+	const framed = frameModalOverlay(
+		(iw) => [`Header (${iw})`, "Short\x1b[0m line", "Footer"],
+		60,
+		{
+			fg: (_c, s) => s,
+			bold: (s) => s,
+			bg: (_c, s) => `\x1b[48;2;24;26;32m${s}\x1b[49m`,
+		},
+	);
+	assert.ok(framed[0]?.startsWith("╭") && framed[0]?.endsWith("╮"));
+	assert.ok(framed.at(-1)?.startsWith("╰") && framed.at(-1)?.endsWith("╯"));
+	for (const row of framed) {
+		assert.equal(visibleWidth(row), 60, "every modal row spans exact full width so underlying pane text never bleeds through");
+	}
+	assert.ok(framed[2]?.includes("\x1b[0m\x1b[48;2;24;26;32m"), "background surface fill re-asserts across mid-line SGR resets");
 });
 

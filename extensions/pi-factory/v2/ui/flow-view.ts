@@ -13,7 +13,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isKeyRelease, isKeyRepeat, matchesKey, parseKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { sanitizeLine, sanitizeText } from "../../sanitize.ts";
 import { withUiLock } from "../../ui/launcher.ts";
-import { OVERLAY_OPTIONS, SPLIT_MIN_WIDTH, type InspectorTheme } from "../../ui/overlay.ts";
+import { frameModalOverlay, OVERLAY_OPTIONS, SPLIT_MIN_WIDTH, type InspectorTheme } from "../../ui/overlay.ts";
 import { DISJOINT_TICKET_LOOP_WORKFLOW, TICKET_LOOP_WORKFLOW } from "../flow/manager.ts";
 import type { FlowManager } from "../flow/index.ts";
 import { BUILTIN_SUBGRAPHS, BUILTIN_WORKFLOWS } from "../graph/presets.ts";
@@ -689,15 +689,19 @@ export async function openFlowView(manager: FlowManager, args: string, ctx: Exte
 				closed = true;
 				done(undefined);
 			};
+			const outerMaxRows = () => {
+				const rows = (tui as { terminal?: { rows?: number } }).terminal?.rows;
+				return typeof rows === "number" && rows > 0 ? Math.max(1, Math.min(Math.floor(rows * 0.85), rows - 2)) : undefined;
+			};
 			const view = new FlowManagerView({
 				load: () => loadData(manager),
 				getMaxLines: () => {
-					const rows = (tui as { terminal?: { rows?: number } }).terminal?.rows;
-					return typeof rows === "number" && rows > 0 ? Math.max(1, Math.min(Math.floor(rows * 0.85), rows - 2)) : undefined;
+					const max = outerMaxRows();
+					return max !== undefined && max >= 6 ? max - 2 : max;
 				},
 			}, theme, finish, { flowId });
 			return {
-				render: (w: number) => view.render(w),
+				render: (w: number) => frameModalOverlay((iw) => view.render(iw), w, theme, outerMaxRows()),
 				invalidate: () => view.invalidate(),
 				handleInput: (data: string) => {
 					view.handleInput(data);

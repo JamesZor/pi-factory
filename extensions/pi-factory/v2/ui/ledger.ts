@@ -18,7 +18,7 @@ import { join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isKeyRelease, isKeyRepeat, matchesKey, parseKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { sanitizeLine, sanitizeText } from "../../sanitize.ts";
-import { OVERLAY_OPTIONS, SPLIT_MIN_WIDTH, type InspectorTheme } from "../../ui/overlay.ts";
+import { frameModalOverlay, OVERLAY_OPTIONS, SPLIT_MIN_WIDTH, type InspectorTheme } from "../../ui/overlay.ts";
 import { withUiLock } from "../../ui/launcher.ts";
 import type { FlowManager } from "../flow/index.ts";
 import { renderDecisionsMarkdown, renderFindingsMarkdown, renderStateMarkdown } from "../memory/render.ts";
@@ -789,7 +789,12 @@ export async function openLedger(manager: FlowManager, args: string, ctx: Extens
 					closed = true;
 					done(undefined);
 				};
-				const view = new TriLedgerView({
+				const outerMaxRows = () => {
+				// Pi clips the overlay to OVERLAY_OPTIONS.maxHeight (85% of the terminal, inside the margin).
+				const rows = (tui as { terminal?: { rows?: number } }).terminal?.rows;
+				return typeof rows === "number" && rows > 0 ? Math.max(1, Math.min(Math.floor(rows * 0.85), rows - 2)) : undefined;
+			};
+			const view = new TriLedgerView({
 					getSnapshot: () => manager.store.loadSnapshot(),
 					onSettle: (id, outcome) => {
 						const { decision, projectionErrors } = settleDecisionAsHuman(manager, id, { outcome });
@@ -797,9 +802,8 @@ export async function openLedger(manager: FlowManager, args: string, ctx: Extens
 						return `${outcome === "settled" ? "Settled" : "Rejected"} ${S(decision.title, 60)} (human).${warn}`;
 					},
 					getMaxLines: () => {
-						// Pi clips the overlay to OVERLAY_OPTIONS.maxHeight (85% of the terminal, inside the margin).
-						const rows = (tui as { terminal?: { rows?: number } }).terminal?.rows;
-						return typeof rows === "number" && rows > 0 ? Math.max(1, Math.min(Math.floor(rows * 0.85), rows - 2)) : undefined;
+						const max = outerMaxRows();
+						return max !== undefined && max >= 6 ? max - 2 : max;
 					},
 					onEditDecision: decision => {
 						edit = decision;
@@ -808,7 +812,7 @@ export async function openLedger(manager: FlowManager, args: string, ctx: Extens
 					},
 				}, theme, finish, tab);
 				return {
-					render: (w: number) => view.render(w),
+					render: (w: number) => frameModalOverlay((iw) => view.render(iw), w, theme, outerMaxRows()),
 					invalidate: () => view.invalidate(),
 					handleInput: (data: string) => {
 						view.handleInput(data);
