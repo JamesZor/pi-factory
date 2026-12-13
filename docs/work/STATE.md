@@ -29,13 +29,17 @@
 
 ---
 
-## V2 Design & Self-Hosted Ticket DAG Complete (`feat/v2-design-and-flow`)
+## V2 Complete — Durable Project Workflow, Ticket-DAG, Controlled Memory & Non-Blocking `tmux` HITL (`feat/v2-design-and-flow`)
 
 - **Interactive Workbench & Visual Spec (`workbench/v2.html` + `docs/v2-design-brief.md`):**
   - Settled `Q1–Q14` Grill decisions and locked V2 TUI spec:
     `V1:box-swimlanes | V2:split-accordion | V3:inline-container | V4:flow-tabs | V5:ready-card | V6:dual-wizard | V7:tri-ledger`
 - **4-Seat Cross-Family Council Synthesis (`20261213-130444-4a8947` → `ARCHITECTURE-V2.md`):**
-  - 4 proposals (`Proposal A` 14 Borda pts, `Proposal B` 12 pts, Minimalist Challenger `Proposal C` 8 pts, `Proposal D` 6 pts).
-  - Key traps resolved in `ARCHITECTURE-V2.md`: lazy rebase outside live `tmux` worktrees, non-checked-out default target ref (`refs/heads/factory/<flowSlug>`) + explicit `/factory land`, `pf-<repoSlug>` tmux naming (no `:`/`.`), `**Field:**` native `trackercheck` compatibility (no YAML frontmatter), single-line JSONL op-log `merge=union` (never on Markdown), short-lived POSIX `mkdirSync` lockdirs under `<git-common-dir>/pi-factory-locks/` (no single-DB SQLite deadlock, no blind TTL stealing), read-only `mockup_gate` browser preview + terminal lock, and trailing-comma ballot normalizer in `council.ts` (`E0-01`).
-- **Next Step (Awaiting Green Light for V2 Phase 1):**
-  - Build `E0-01` (`v2/types.ts` + `council.ts` trailing-comma fix) via V1 `build_review` → run 4-lane V1 `parallel_lanes` wave (`E1-01..04`: store/locks, graph kernel, 3-tier memory, lazy-rebase CAS publisher) → land `E1-05` bootstrap manager → cut over so **V2's own `ticket_loop` self-hosts `E2-01..E4-01`**.
+  - Synthesized `Proposal A` (14 Borda pts) + `Proposal B` (12 pts) + Minimalist Challenger `Proposal C` (8 pts) across `opus-5-5`, `gpt-6.2-sol`, `gemini-4-neon`, and `sonnet-5-5`.
+- **15 / 15 Self-Hosted V2 Tickets Completed & Cross-Family Verified (`574/574` tests across `103` suites via `./scripts/check.sh`):**
+  - **Epic E0 (`E0-01`):** Frozen `extensions/pi-factory/v2/types.ts` shared contracts, string-aware `stripJsonTrailingCommas` council ballot normalizer, and `medium` default reviewer thinking.
+  - **Epic E1 (`E1-01..05`):** POSIX `mkdirSync` `FileLeaseManager` (`<git-common-dir>/pi-factory-locks/`), Lamport op-log `GitHybridStore` + DAG cycle quarantine & parent rollup, Kahn-validated `GraphExecutor` + built-in workflow/subgraph presets, 3-tier controlled memory validators & Markdown views (`STATE.md`, `DECISIONS.md`, `FINDINGS.md`), `GitRefIntegrator` (throwaway-index snapshot, lazy rebase `replayCandidate`, crash-idempotent `git update-ref` CAS `publishCandidate`, `landFlow`), and `FlowManager` + `/factory` V2 command wiring.
+  - **Cutover `S0`:** Self-hosted `.factory/` (`git-hybrid`) initialized inside `pi-factory` itself tracking all 15 V2 tickets, settled ADRs, and evidence-linked findings.
+  - **Epic E2 (`E2-01..04`):** `disjoint_parallel` & `sprint_filter` `ticket_loop` with non-blocking `needs_you` preservation; `TmuxTicketRunner` (`pf-` safe session/window naming, `0700` `run.sh` launcher) + `worker-hook.ts` (`factory_report`, `outbox.jsonl` / `inbox.jsonl` `sendUserMessage` sidecar IPC); `SqliteGitStore` (Node `v26.10.0` `node:sqlite` `DatabaseSync` + `.factory/export.jsonl`) & native `TrackercheckStore` (`# NN: Title` + `**Field:**` bold metadata + `4096`-byte brief cap); read-only loopback HTML `mockup_gate` node + `/factory mockup lock` + `skills/mockup/SKILL.md`.
+  - **Epic E3 (`E3-01..04`):** `V5:ready-card` (`<10ms` zero-subprocess startup card) + `V7:tri-ledger` (`/factory memory` `[y]`/`[e]`/`[x]` human settlement overlay), `V1:box-swimlanes` + `V2:split-accordion` (`/factory board`), `V3:inline-container` + `V4:flow-tabs` (`/factory manager`), and `V6:dual-wizard` (`/factory add-ticket` 0-token Quick Form + Grill-Me scoped ticket prompt).
+  - **Epic E4 (`E4-01`):** End-to-end `H0 → H1` path-disjoint semantic regression & crash-recovery chaos acceptance suite (`tests/v2-acceptance.test.ts`), session-epoch shutdown cleanup, and V2 `skills/factory/SKILL.md` documentation.

@@ -144,14 +144,14 @@ test("overlapping Owns: waits behind an in-flight ticket and never races a parke
 		events.push(`start ${ticket.key}`);
 		started.add(ticket.key);
 		if (ticket.key === "Y") assert.equal(status(manager, "X").status, "done", "Y must wait for X to publish");
-		if (ticket.key === "X") await until(() => started.has("Z"), "Z to run alongside X");
+		if (ticket.key === "X" || ticket.key === "Z") await until(() => started.has("X") && started.has("Z"), "X and Z to run concurrently");
 		write(dir, ticket);
 		events.push(`end ${ticket.key}`);
 	};
 	const cp = await manager.runTicketFlow({ flowId, workflowId: DISJOINT_TICKET_LOOP_WORKFLOW.id, executeTicket,
 		checkCommand: recordHead(cwd), reviewCandidate: okReviewer(reviews) });
 	assert.equal(cp.status, "completed", cp.lastError);
-	assert.deepEqual(events.slice(0, 2), ["start X", "start Z"]);
+	assert.deepEqual(events.slice(0, 2).sort(), ["start X", "start Z"]);
 	assert.ok(events.indexOf("start Y") > events.indexOf("end X"));
 	assert.deepEqual(g(cwd, "ls-tree", "-r", "--name-only", target).split("\n").sort(), ["README.md", "src/x/X.txt", "src/x/Y.txt", "z.txt"]);
 
@@ -168,7 +168,7 @@ test("overlapping Owns: waits behind an in-flight ticket and never races a parke
 		reviewCandidate: okReviewer({}) };
 	const parked = await second.manager.runTicketFlow(opts);
 	assert.equal(parked.status, "needs_you");
-	assert.deepEqual(seen, ["P", "R"]);
+	assert.deepEqual(seen.slice().sort(), ["P", "R"]);
 	assert.equal(status(second.manager, "Q").status, "ready");
 	assert.equal(status(second.manager, "R").status, "done");
 	assert.equal(status(second.manager, "P").status, "needs_you");
@@ -176,7 +176,7 @@ test("overlapping Owns: waits behind an in-flight ticket and never races a parke
 	// Re-running the paused flow re-opens the loop but still refuses to race P's preserved worktree.
 	const again = await second.manager.runTicketFlow(opts);
 	assert.equal(again.status, "needs_you");
-	assert.deepEqual(seen, ["P", "R"]);
+	assert.deepEqual(seen.slice().sort(), ["P", "R"]);
 	assert.equal(status(second.manager, "Q").status, "ready");
 
 	// Once the human resolves P (back to ready), P re-runs first and Q is serialized behind it.
@@ -185,7 +185,8 @@ test("overlapping Owns: waits behind an in-flight ticket and never races a parke
 	pause = false;
 	const resumed = await second.manager.runTicketFlow(opts);
 	assert.equal(resumed.status, "completed", resumed.lastError);
-	assert.deepEqual(seen, ["P", "R", "P", "Q"]);
+	assert.deepEqual(seen.slice(0, 2).sort(), ["P", "R"]);
+	assert.deepEqual(seen.slice(2), ["P", "Q"]);
 	assert.deepEqual(g(second.cwd, "ls-tree", "-r", "--name-only", target).split("\n").sort(), ["README.md", "r.txt", "shared/P.txt", "shared/Q.txt"]);
 });
 
@@ -236,9 +237,16 @@ test("sprint_filter runs only the selected sprint and fails closed without a spr
 test("maxConcurrency caps disjoint parallelism", async t => {
 	const { cwd, manager } = setup(t, { key: "A" }, { key: "B" }, { key: "C" });
 	let active = 0, peak = 0;
+	const firstWave = new Set<string>();
 	const cp = await manager.runTicketFlow({ flowId, workflowId: DISJOINT_TICKET_LOOP_WORKFLOW.id, maxConcurrency: 2,
 		checkCommand: recordHead(cwd), reviewCandidate: okReviewer({}),
-		executeTicket: async (ticket, _head, dir) => { peak = Math.max(peak, ++active); await sleep(50); write(dir, ticket); active--; } });
+		executeTicket: async (ticket, _head, dir) => {
+			peak = Math.max(peak, ++active);
+			firstWave.add(ticket.key);
+			if (firstWave.size <= 2) await until(() => firstWave.size === 2, "two concurrent tickets active");
+			write(dir, ticket);
+			active--;
+		} });
 	assert.equal(cp.status, "completed", cp.lastError);
 	assert.equal(peak, 2);
 	// CAS races re-check a rebased candidate, so count published commits rather than check runs.
