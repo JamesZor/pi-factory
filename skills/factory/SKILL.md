@@ -76,3 +76,53 @@ receives both verbatim; a middle-manager rewrite is exactly the telephone game t
 - `VERIFIED · APPROVED[_WITH_NOTES]`: report the outcome and any P2/NIT notes; do not re-review.
 - `NEEDS YOU`: surface the reason (blocking P0/P1 findings, check failure, owns violation, quota pause)
   and ask the user how to proceed. Only P0/P1 block; never inflate severities.
+
+## V2 Durable Project Workflow & Ticket DAG
+
+V2 is an **opt-in** layer on top of the V1 modes above. The flowchart and V1 modes
+(`solo | review_only | build_review | council | parallel_lanes`) are unchanged.
+
+### When to initialize
+
+- **Stay V1 zero-ceremony** for ad-hoc work: one-off tasks, reviews, councils, a single lane run. An
+  uninitialized repo gets no `.factory/` files, no subprocesses and no startup widget.
+- **Run `/factory init [--preset git-hybrid|sqlite-git|trackercheck]`** when work spans sessions: a ticket DAG
+  with `blockedBy`/`owns`, sprints, human-in-the-loop pauses, durable memory, or flows landing onto a branch.
+  `git-hybrid` is the default; `sqlite-git` adds a disposable `.factory/local.db` index rebuilt from the
+  canonical export; `trackercheck` keeps native `# 01: Title` / `**Status:**` markdown prose intact.
+  The preset is fixed after init.
+
+### Slash commands (locked V1–V7 surfaces)
+
+| Command | Surface | What it does |
+|---|---|---|
+| `/factory board` | `V1:box-swimlanes` \| `V2:split-accordion` | Ticket board by sprint/status; open one ticket with its brief. |
+| `/factory add-ticket` | `V6:dual-wizard` | `--quick` Quick Form (0 tokens, direct write) or `--grill` Grill-Me (scoped ticket via a grilling prompt). |
+| `/factory manager` | `V3:inline-container` \| `V4:flow-tabs` | Flow/checkpoint view: per-flow ticket status, `needs_you` reasons. |
+| `/factory memory` | `V7:tri-ledger` | `STATE` (auto), `FINDINGS` (evidence required), `DECISIONS` (provisional → human-settled). |
+| `/factory mockup` | `mockup_gate` | Read-only loopback HTML comparator; `/factory mockup lock <SPEC>` records the human decision. |
+| `/factory land` | — | Lands the non-checked-out `refs/heads/factory/<flow>` onto the target branch (fast-forward). |
+
+Also: `/factory import <path.jsonl>` bulk-loads tickets.
+
+- **Add ticket:** `/factory add-ticket --quick --title "…" [--key K --owns src/a/ --blocked-by K1,K2 --sprint S]`.
+- **Memory:** agents may only *propose* decisions (provisional) and record findings with evidence. Settlement is a
+  human act: `/factory memory settle <id> [--supersedes <id>]` or `reject <id>`. Never self-settle.
+- **Mockup:** `/factory mockup <path.html>` serves the repo-confined file on loopback (use an SSH local port-forward
+  to view it); `/factory mockup lock V1:box-swimlanes | V2:split-accordion` settles the spec and closes the server.
+  The server is also closed when the Pi session ends.
+- **Ready card (V5):** the 3-line above-editor widget shows ready/active/need-you/done counts; it refreshes after every
+  mutating command.
+
+### Ticket DAG execution and safety
+
+- Tickets run in isolated detached worktrees off the flow's base; the checked-out branch is never touched.
+  Results publish to `refs/heads/factory/<flow>` by compare-and-swap; `/factory land` then fast-forwards the target.
+  A checked-out target is refused (`target_checked_out`).
+- `disjoint_parallel` only admits tickets with provably disjoint `owns`. A ticket parked in `needs_you` keeps its
+  worktree on its old base and does not block disjoint siblings.
+- If the base moved while a ticket was parked, its candidate is replayed onto the new base and **re-verified**
+  (check command and, outside `.factory/`, integration re-review). A path-disjoint semantic regression is refused,
+  not published.
+- Crashes are recoverable: a saved publish intent reconciles idempotently (`alreadyPublished`) without re-running
+  the builder; dead-PID leases are reclaimed and live ones are never stolen.
