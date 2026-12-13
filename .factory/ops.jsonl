@@ -37,3 +37,4 @@
 {"v":1,"opId":"e5e70fba-89b8-4975-beb1-524d4757489b","lc":37,"ts":"2026-12-13T17:19:18.305Z","actor":"local","kind":"ticket_transition","payload":{"key":"E3-01","status":"done","expectedRev":1,"publishedCommit":"aedce10"}}
 {"v":1,"opId":"3398c128-a1ab-4234-b203-962dfa668a0c","lc":38,"ts":"2026-12-13T17:40:36.165Z","actor":"local","kind":"ticket_transition","payload":{"key":"E3-04","status":"done","expectedRev":1,"publishedCommit":"f26139e"}}
 {"v":1,"opId":"3231871e-4d19-4ff4-8ab0-507ac9dd5fea","lc":39,"ts":"2026-12-13T17:58:13.566Z","actor":"local","kind":"ticket_transition","payload":{"key":"E3-02","status":"done","expectedRev":1,"publishedCommit":"3fbf750"}}
+{"v":1,"opId":"fd662663-54ea-4338-a44b-ac6f075bb2a5","lc":40,"ts":"2026-12-13T18:09:13.507Z","actor":"local","kind":"ticket_transition","payload":{"key":"E3-03","status":"done","expectedRev":1,"publishedCommit":"696337e"}}
