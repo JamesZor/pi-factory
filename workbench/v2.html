@@ -1,0 +1,1368 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>pi-factory V2 — Flow, Ticket DAG &amp; Memory Design Workbench</title>
+<style>
+  :root {
+    /* Exact OKHSL -> sRGB palette from Pi 1.10.0 dark.json */
+    --pi-text: #dee0e1;
+    --pi-muted: #9da5a9;
+    --pi-dim: #7e888e;
+    --pi-accent: #c384d9;
+    --pi-border: #768be5;
+    --pi-borderAccent: #be7bd6;
+    --pi-borderMuted: #768186;
+    --pi-blue: #7d91e2;
+    --pi-success: #5cc396;
+    --pi-warning: #c8ad35;
+    --pi-error: #e87c68;
+    --pi-cyan: #5db3ba;
+    --pi-gold: #d4b259;
+    --pi-selectedBg: #242b54;
+    --pi-customBg: #47224d;
+    --pi-pendingBg: #34363c;
+    --pi-successBg: #1e4736;
+    --pi-errorBg: #572820;
+    --pi-pageBg: #191721;
+    --pi-cardBg: #211e2b;
+    --pi-termBg: #13151a;
+    --pi-panelBorder: #323546;
+    --mono: "JetBrainsMono Nerd Font", "JetBrains Mono", "FiraCode Nerd Font", "Cascadia Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--pi-pageBg);
+    color: var(--pi-text);
+    font-family: var(--sans);
+    font-size: 13.5px;
+    line-height: 1.45;
+  }
+
+  .app {
+    max-width: 1620px;
+    margin: 0 auto;
+    padding: 14px 18px 48px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--pi-panelBorder);
+  }
+  .brand { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+  .brand h1 { margin: 0; font-size: 17px; font-weight: 700; color: #fff; letter-spacing: -0.01em; }
+  .brand .sub { color: var(--pi-muted); font-size: 12.5px; }
+  .pill-v1 {
+    font-family: var(--mono);
+    font-size: 11px;
+    background: rgba(92, 195, 150, 0.14);
+    color: var(--pi-success);
+    border: 1px solid rgba(92, 195, 150, 0.35);
+    border-radius: 999px;
+    padding: 2px 8px;
+  }
+
+  .spec-bar {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    background: var(--pi-cardBg);
+    border: 1px solid var(--pi-panelBorder);
+    padding: 6px 10px;
+    border-radius: 8px;
+    flex-wrap: wrap;
+  }
+  .spec-input {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--pi-accent);
+    background: #14121b;
+    border: 1px solid #38334c;
+    border-radius: 5px;
+    padding: 4px 8px;
+    width: 560px;
+    max-width: 100%;
+  }
+
+  button, .btn {
+    background: #2b2738;
+    color: var(--pi-text);
+    border: 1px solid #413c54;
+    border-radius: 6px;
+    padding: 5px 10px;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: all 0.12s ease;
+    font-family: var(--sans);
+  }
+  button:hover { background: #363146; border-color: var(--pi-border); }
+  button.primary {
+    background: #4e3163;
+    border-color: var(--pi-accent);
+    color: #fff;
+  }
+  button.primary:hover { background: #603b7a; }
+  button.active {
+    background: var(--pi-selectedBg);
+    border-color: var(--pi-blue);
+    color: #fff;
+  }
+
+  .sticky-top {
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    background: rgba(25, 23, 33, 0.96);
+    backdrop-filter: blur(8px);
+    padding: 8px 0 10px;
+    border-bottom: 1px solid var(--pi-panelBorder);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    background: var(--pi-cardBg);
+    border: 1px solid var(--pi-panelBorder);
+    border-radius: 9px;
+    padding: 8px 12px;
+  }
+  .toolbar-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .row-label {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--pi-dim);
+    margin-right: 3px;
+  }
+  .chip {
+    background: #171520;
+    color: var(--pi-muted);
+    border: 1px solid var(--pi-panelBorder);
+    border-radius: 6px;
+    padding: 4px 9px;
+    font-size: 12px;
+    cursor: pointer;
+    transition: all 0.12s;
+    user-select: none;
+  }
+  .chip:hover { color: var(--pi-text); border-color: #565273; }
+  .chip.active {
+    background: rgba(125, 145, 226, 0.2);
+    border-color: var(--pi-blue);
+    color: #eef1fd;
+    font-weight: 500;
+  }
+  .chip.view-chip.active {
+    background: rgba(195, 132, 217, 0.24);
+    border-color: var(--pi-accent);
+    color: #fbf4fe;
+    font-weight: 600;
+  }
+
+  .width-ctrl {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-family: var(--mono);
+    font-size: 12px;
+  }
+  input[type="range"] { accent-color: var(--pi-accent); width: 120px; cursor: pointer; }
+  .toggle-check {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 12px;
+    color: var(--pi-muted);
+    cursor: pointer;
+    user-select: none;
+  }
+  .toggle-check input { accent-color: var(--pi-accent); cursor: pointer; }
+
+  .change-toast {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--pi-success);
+    background: rgba(92, 195, 150, 0.12);
+    border: 1px solid rgba(92, 195, 150, 0.35);
+    padding: 2px 9px;
+    border-radius: 6px;
+    opacity: 0;
+    transition: opacity 0.18s ease;
+  }
+  .change-toast.visible { opacity: 1; }
+
+  .stage-grid {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 12px;
+    align-items: start;
+  }
+  .stage-grid.compare-mode {
+    grid-template-columns: repeat(auto-fit, minmax(560px, 1fr));
+  }
+  .stage-col {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+  }
+  .stage-badge {
+    width: 100%;
+    max-width: 1220px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--pi-muted);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .terminal-shell {
+    background: var(--pi-termBg);
+    border: 1px solid #2b2f3d;
+    border-radius: 10px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.48);
+    overflow-x: auto;
+    max-width: 100%;
+    transition: border-color 0.18s ease;
+  }
+  .terminal-shell.flash { border-color: var(--pi-accent); }
+  .term-chrome {
+    background: #1a1d25;
+    border-bottom: 1px solid #262a36;
+    padding: 5px 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--pi-dim);
+  }
+  .term-dots { display: flex; gap: 5px; align-items: center; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+  .dot.r { background: #e87c68; }
+  .dot.y { background: #c8ad35; }
+  .dot.g { background: #5cc396; }
+
+  .term-screen {
+    font-family: var(--mono);
+    font-size: 12.2px;
+    line-height: 1.38;
+    padding: 8px 12px 10px;
+    white-space: pre;
+    color: var(--pi-text);
+    overflow-x: auto;
+  }
+
+  /* Terminal span classes */
+  .c-acc { color: var(--pi-accent); }
+  .c-bdr { color: var(--pi-border); }
+  .c-bdra { color: var(--pi-borderAccent); }
+  .c-bdrm { color: var(--pi-borderMuted); }
+  .c-blu { color: var(--pi-blue); }
+  .c-ok { color: var(--pi-success); }
+  .c-warn { color: var(--pi-warning); }
+  .c-err { color: var(--pi-error); }
+  .c-mut { color: var(--pi-muted); }
+  .c-dim { color: var(--pi-dim); }
+  .c-cyn { color: var(--pi-cyan); }
+  .c-gld { color: var(--pi-gold); }
+  .c-wht { color: #fff; font-weight: 600; }
+  .bg-sel { background: var(--pi-selectedBg); color: #fff; }
+  .bg-warn { background: rgba(200, 173, 53, 0.18); color: #fdf6d8; }
+  .bg-err { background: var(--pi-errorBg); color: #ffd9d2; }
+  .bg-ok { background: var(--pi-successBg); color: #d8faea; }
+  .bg-bar { background: #1c2030; }
+  .click-row { cursor: pointer; border-radius: 3px; }
+  .click-row:hover { background: rgba(125, 145, 226, 0.16); }
+
+  /* Interactive hints strip under terminal */
+  .sim-controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    justify-content: center;
+    font-size: 12px;
+    color: var(--pi-muted);
+    background: rgba(33, 30, 43, 0.75);
+    border: 1px solid var(--pi-panelBorder);
+    border-radius: 8px;
+    padding: 6px 12px;
+  }
+  .kbd {
+    font-family: var(--mono);
+    font-size: 11px;
+    background: #14121b;
+    border: 1px solid #3c3752;
+    border-radius: 4px;
+    padding: 1px 6px;
+    color: #e8e4f2;
+  }
+
+  /* Decision Cards Grid */
+  .section-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+    margin-top: 6px;
+  }
+  .section-head h2 { margin: 0; font-size: 15px; color: #fff; }
+  .section-head span { font-size: 12px; color: var(--pi-muted); }
+
+  .decisions-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+    gap: 11px;
+  }
+  .d-card {
+    background: var(--pi-cardBg);
+    border: 1px solid var(--pi-panelBorder);
+    border-radius: 9px;
+    padding: 11px 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .d-card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .d-id {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--pi-accent);
+    background: rgba(195, 132, 217, 0.14);
+    border: 1px solid rgba(195, 132, 217, 0.35);
+    padding: 1px 7px;
+    border-radius: 5px;
+  }
+  .d-title { font-weight: 600; color: #fff; font-size: 13.5px; flex: 1; }
+  .d-surface-link {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--pi-blue);
+    cursor: pointer;
+    text-decoration: underline;
+  }
+  .d-desc { font-size: 12px; color: var(--pi-muted); margin: 0; }
+  .d-opts { display: flex; flex-direction: column; gap: 6px; }
+  .d-opt {
+    background: #171520;
+    border: 1px solid #2e2b3f;
+    border-radius: 7px;
+    padding: 7px 10px;
+    cursor: pointer;
+    transition: all 0.12s ease;
+  }
+  .d-opt:hover { border-color: #544e73; background: #1d1a28; }
+  .d-opt.selected {
+    background: rgba(36, 43, 84, 0.62);
+    border-color: var(--pi-blue);
+  }
+  .d-opt-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-weight: 600;
+    font-size: 12.5px;
+    color: #eef1fd;
+  }
+  .rec-badge {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    color: var(--pi-success);
+    background: rgba(92, 195, 150, 0.14);
+    border: 1px solid rgba(92, 195, 150, 0.35);
+    padding: 0 6px;
+    border-radius: 4px;
+  }
+  .d-opt-sub {
+    font-size: 11.7px;
+    color: var(--pi-muted);
+    margin-top: 3px;
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="brand">
+      <h1>Π pi-factory V2 — Flow, Ticket DAG &amp; Memory Workbench</h1>
+      <span class="pill-v1">Extends V1: D1:box-dag | D2:topbar | Alt+W / Alt+Shift+W</span>
+      <span class="sub">Click options below or click directly on tickets &amp; [⊞ Sub-Graph] nodes inside the terminal!</span>
+    </div>
+    <div class="spec-bar">
+      <input id="specInput" class="spec-input" readonly value="" title="Click to select locked V2 spec string" />
+      <button id="copyBtn" class="primary">Copy V2 Spec</button>
+      <button id="pinCompareBtn" title="Pin current choices as (A) for side-by-side comparison">Pin (A) Compare</button>
+      <button id="clearPinBtn" style="display:none;">Close (A)</button>
+      <button id="resetRecBtn">Reset Recommended</button>
+    </div>
+  </header>
+
+  <div class="sticky-top">
+    <div class="toolbar">
+      <div class="toolbar-row" id="surfaceBar">
+        <span class="row-label">TUI Surface:</span>
+        <span class="chip view-chip active" data-view="board">1 · /factory board (Tickets &amp; Sprints)</span>
+        <span class="chip view-chip" data-view="flow">2 · /factory manager (Flow &amp; Sub-Graphs)</span>
+        <span class="chip view-chip" data-view="memory">3 · Memory &amp; Decisions</span>
+        <span class="chip view-chip" data-view="intake">4 · /factory add-ticket (Quick vs Grill)</span>
+        <span class="chip view-chip" data-view="idle">5 · Idle Session Start (0-Token)</span>
+      </div>
+      <div class="toolbar-row">
+        <div class="width-ctrl">
+          <span class="row-label">Cols:</span>
+          <input id="colsSlider" type="range" min="64" max="136" step="2" value="116" />
+          <span id="colsLabel">116c</span>
+        </div>
+        <label class="toggle-check"><input type="checkbox" id="unstickToggle" /> Unpin preview</label>
+        <span id="changeToast" class="change-toast">Updated</span>
+      </div>
+    </div>
+
+    <div class="toolbar">
+      <div class="toolbar-row" id="scenarioBar">
+        <span class="row-label">Scenario:</span>
+        <span class="chip active" data-scn="sprint">S1 · Active Sprint + Research Flow (2 Concurrent Graphs)</span>
+        <span class="chip" data-scn="hitl">S2 · Ticket Paused in tmux (%14 NEEDS YOU — Siblings Running)</span>
+        <span class="chip" data-scn="zoomed">S3 · Drilled Into [⊞ sg:build-review] Sub-Graph</span>
+        <span class="chip" data-scn="zero">S4 · Fresh Session Open (0 Running Models · Browse &amp; Plan)</span>
+      </div>
+      <div class="toolbar-row">
+        <span class="row-label">Store Preset:</span>
+        <span class="chip active" data-store="git-hybrid">git-hybrid (.factory/)</span>
+        <span class="chip" data-store="sqlite-git">sqlite-git (node:sqlite)</span>
+        <span class="chip" data-store="trackercheck">trackercheck (planning/)</span>
+      </div>
+    </div>
+
+    <div class="stage-grid" id="stageGrid">
+      <div class="stage-col" id="pinnedCol" style="display:none;">
+        <div class="stage-badge">
+          <span><strong>PINNED (A):</strong> <span id="pinnedSpecText"></span></span>
+        </div>
+        <div class="terminal-shell">
+          <div class="term-chrome">
+            <div class="term-dots"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span> <span>pi — Pinned Config (A)</span></div>
+            <span id="pinnedChromeRight">116×32</span>
+          </div>
+          <div class="term-screen" id="pinnedScreen"></div>
+        </div>
+      </div>
+
+      <div class="stage-col">
+        <div class="stage-badge">
+          <span><strong>LIVE PREVIEW (B):</strong> <span id="liveSpecText" class="c-acc"></span></span>
+          <span id="zoomStatus" class="c-cyn"></span>
+        </div>
+        <div class="terminal-shell" id="liveShell">
+          <div class="term-chrome">
+            <div class="term-dots"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span> <span>pi v1.10.0 — ~/Projects/my-app (tmux: factory:my-app)</span></div>
+            <span id="liveChromeRight">116 cols</span>
+          </div>
+          <div class="term-screen" id="liveScreen"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="sim-controls">
+      <span>Interactive Simulator:</span>
+      <span>Click any <strong>Ticket Row</strong> to select / toggle expand</span>
+      <span>·</span>
+      <span>Click any <strong>[⊞ Sub-Graph]</strong> box in Flow view to zoom in/out</span>
+      <span>·</span>
+      <span>Keys: <span class="kbd">1-5</span> surface · <span class="kbd">↑/↓</span> ticket · <span class="kbd">Enter</span> expand/zoom · <span class="kbd">Backspace</span> zoom out · <span class="kbd">s</span> toggle sprint</span>
+    </div>
+  </div>
+
+  <div class="section-head">
+    <h2>V2 Design Dimensions (V1 – V7) — Click any option to preview live above</h2>
+    <span>When happy, click "Copy V2 Spec" at top-right and paste back into Pi</span>
+  </div>
+  <div class="decisions-grid" id="decisionsGrid"></div>
+</div>
+
+<script>
+(() => {
+  const DECISIONS = [
+    {
+      id: "V1",
+      title: "Ticket Hierarchy & Dependency Layout (/factory board)",
+      desc: "How parent/child Epics (E1 -> E1-01) and topological blockedBy edges render together.",
+      targetViews: ["board"],
+      options: [
+        {
+          val: "tree-dag",
+          label: "Indented Parent/Child Tree + Wave Bar & Edge Pills",
+          rec: true,
+          sub: "Wave strip on top (Wave 1 ✓ -> Wave 2 ● -> Wave 3 ○) + clean Epic tree indentation with inline `⟵ E1-01✓` / `──▶ E1-05` dependency badges & tmux pane IDs."
+        },
+        {
+          val: "box-swimlanes",
+          label: "2D Box-DAG Epic Swimlanes",
+          rec: false,
+          sub: "Draws horizontal ASCII wires (`[E1-01 ✓] ──┬──▶ [E1-02 ●]`) grouped inside Epic lane boxes. High topological clarity; denser on narrow terminals."
+        },
+        {
+          val: "kanban-waves",
+          label: "3-Column Status & Sprint Board",
+          rec: false,
+          sub: "Columns for `SPRINT READY` | `RUNNING / NEEDS YOU` | `VERIFIED / DONE`, tagging parent Epic & blockers inside each card."
+        }
+      ]
+    },
+    {
+      id: "V2",
+      title: "Ticket Detail Expansion (/factory board)",
+      desc: "How you inspect a ticket's brief, Owns:, blockers, inner sub-graph status, and rulings.",
+      targetViews: ["board"],
+      options: [
+        {
+          val: "split-accordion",
+          label: "Responsive Split (Tree Left │ Live Ticket & Sub-Graph Right, <86c Accordion)",
+          rec: true,
+          sub: "Matches V1's D4:split inspector: full tree stays visible on left while right pane shows ticket brief, Owns, blockers, rulings & [Enter -> tmux %14]. Auto-stacks <86c."
+        },
+        {
+          val: "inline-accordion",
+          label: "Full-Width Inline Accordion Expand",
+          rec: false,
+          sub: "Pressing Space/Enter unfolds a bordered detail drawer directly below the selected ticket row inside one unified vertical list."
+        },
+        {
+          val: "bottom-drawer",
+          label: "Full-Width Tree Top + Pinned 7-Line Detail Bottom",
+          rec: false,
+          sub: "Horizontal split giving full terminal width to dependency wires on top and a fixed detail pane underneath."
+        }
+      ]
+    },
+    {
+      id: "V3",
+      title: "Sub-Graph Compression & Drill-Down (/factory manager)",
+      desc: "How reusable sub-graphs (e.g. sg:build-review, sg:council, sg:mockup-gate) compress into nodes and expand.",
+      targetViews: ["flow"],
+      options: [
+        {
+          val: "breadcrumb-zoom",
+          label: "Compressed Macro Node + Breadcrumb Zoom-In (Enter / Backspace)",
+          rec: true,
+          sub: "Parent flow stays crisp (`[Spec] ──▶ [Ticketizer] ──▶ [⊞ Loop: Sprint-1] ──▶ [Memory]`). Clicking `[⊞]` zooms into the inner Builder⇄Gate⇄Review DAG with a clickable breadcrumb trail."
+        },
+        {
+          val: "inline-container",
+          label: "Inline Double-Bordered Sub-Graph Expansion",
+          rec: false,
+          sub: "Expands the inner sub-graph boxes inside a nested `╔══ ⊟ sg:build-review ══╗` container right inside the parent canvas."
+        },
+        {
+          val: "exec-tree",
+          label: "Collapsible Hierarchical Execution Tree",
+          rec: false,
+          sub: "Vertical collapsible outline (`▾ Flow: sprint-1` -> `▾ Node: ticket_loop` -> `▾ E1-02 sg:build-review` -> `● builder`). Zero horizontal overflow at any width."
+        }
+      ]
+    },
+    {
+      id: "V4",
+      title: "Multi-Graph Concurrency Switcher (Build + Research)",
+      desc: "How simultaneously running independent workflows (e.g. Sprint Build + Kalman Research) appear without colliding.",
+      targetViews: ["flow", "board"],
+      options: [
+        {
+          val: "flow-tabs",
+          label: "Top Flow Tab Bar with Isolation Badges & Cross-Flow Alert",
+          rec: true,
+          sub: "`[● sprint-1 · branch:main · 2 tmux] [◉ research-kalman · read-only] [+ flow]` — instant switching plus an automatic amber alert badge if a background flow enters NEEDS YOU."
+        },
+        {
+          val: "dual-band",
+          label: "Stacked Multi-Flow Mini-DAGs",
+          rec: false,
+          sub: "Renders compact 2-line status/DAG bands for every running flow simultaneously in the manager header."
+        },
+        {
+          val: "cycle-pill",
+          label: "Single Focused Flow + Alt+N Switcher Pill",
+          rec: false,
+          sub: "Minimal vertical height; shows only the focused flow and `(Flow 1/2 · Alt+N switch)` in the top right."
+        }
+      ]
+    },
+    {
+      id: "V5",
+      title: "Zero-Token Session-Start Footprint (Idle Project)",
+      desc: "What appears above the Pi editor when you open an initialized project before running any models.",
+      targetViews: ["idle"],
+      targetScenario: "zero",
+      options: [
+        {
+          val: "quiet-pill",
+          label: "1-Line Quiet Project Pill Above Editor (0 Lines in Untracked Repos)",
+          rec: true,
+          sub: "1 terminal row, 0 tokens: `Π Sprint-1: 2/6 done · 2 ready (E1-02, E1-03 disjoint) · 1 provisional decision · /factory board (alt+shift+w)`."
+        },
+        {
+          val: "ready-card",
+          label: "3-Line Ready Queue + Next Action Card",
+          rec: false,
+          sub: "Shows the 1-line summary plus the next 2 unblocked tickets ready to launch."
+        },
+        {
+          val: "silent-until-cmd",
+          label: "0 Lines Above Editor Until /factory Invoked",
+          rec: false,
+          sub: "Completely invisible when idle; project state is shown only when you press Alt+Shift+W or run `/factory board`."
+        }
+      ]
+    },
+    {
+      id: "V6",
+      title: "/factory add-ticket Intake & Grill Flow",
+      desc: "How new bugs/features are checked (pre-flight) and logged into Backlog or a Sprint.",
+      targetViews: ["intake"],
+      options: [
+        {
+          val: "dual-wizard",
+          label: "Pre-Flight Guarded Modal: [1 Quick 0-Token Form] │ [2 Grill-Me Scoped]",
+          rec: true,
+          sub: "Verifies store & scans for duplicate tickets/files first. Tab 1 logs a structured ticket in 5s (0 tokens); Tab 2 runs a 2–3 question Grill frontier -> previews parent/child tickets + Owns."
+        },
+        {
+          val: "grill-chat",
+          label: "Pre-Flight Check -> Chat-Native Grill Skill",
+          rec: false,
+          sub: "`/factory add-ticket` runs the repo pre-flight check, then conducts the Grill session directly in main chat and calls `factory_ticket_create`."
+        },
+        {
+          val: "editor-md",
+          label: "$EDITOR Structured Ticket Template",
+          rec: false,
+          sub: "Opens pre-filled Markdown frontmatter (`Key`, `Parent`, `Blocked by`, `Owns`, `Sprint`) in Pi's multi-line editor and validates on save."
+        }
+      ]
+    },
+    {
+      id: "V7",
+      title: "Controlled Memory & Provisional Decision Browser",
+      desc: "How 3-tier Memory Nodes (Provisional Decisions, Verified Findings, STATE.md) are reviewed & settled.",
+      targetViews: ["memory"],
+      options: [
+        {
+          val: "tri-ledger",
+          label: "3-Tier Ledger: Provisional Inbox [y/x/s] + Settled ADRs + Verified Findings",
+          rec: true,
+          sub: "Highlights agent-proposed PROVISIONAL decisions at top with 1-key `[y] Settle [x] Decline [s] Supersede`, and shows `✓ verifiedBy` proof badges on dated Findings."
+        },
+        {
+          val: "chronological",
+          label: "Unified Chronological Memory Feed",
+          rec: false,
+          sub: "Single time-ordered stream of STATE snapshots, findings, and decisions with filter chips."
+        }
+      ]
+    }
+  ];
+
+  const TICKETS = [
+    {
+      key: "E1", name: "durable-flow-v2", title: "Durable Node/Edge Flow Engine & Ticket Store",
+      kind: "epic", parent: null, blockedBy: [], sprint: "sprint-1", status: "in_progress",
+      owns: ["extensions/pi-factory/flow/", "extensions/pi-factory/ui/"],
+      subgraph: "rollup (2/5 done)", pane: null,
+      brief: "Parent epic container rolling up E1-01..E1-05. Settles Q1-Q14.",
+      decisions: ["Q1: Unified Node/Edge in pi-factory", "Q6: 3 Store Presets"]
+    },
+    {
+      key: "E1-01", name: "project-store-presets", title: "ProjectStore interface + git-hybrid, sqlite-git & trackercheck",
+      kind: "feature", parent: "E1", blockedBy: [], sprint: "sprint-1", status: "done",
+      owns: ["extensions/pi-factory/flow/store.ts"],
+      subgraph: "sg:build-review", pane: null,
+      brief: "Typed store port with atomic lock, node:sqlite sync, and trackercheck adapter.",
+      decisions: ["Q2/Q6: Hybrid JSONL+MD + node:sqlite", "Q12: parentKey vs blockedBy"]
+    },
+    {
+      key: "E1-02", name: "mockup-showme-node", title: "First-class mockup_gate node + /factory mockup skill",
+      kind: "feature", parent: "E1", blockedBy: ["E1-01"], sprint: "sprint-1", status: "done",
+      owns: ["extensions/pi-factory/ui/html-server.ts", "skills/mockup/"],
+      subgraph: "sg:build-review", pane: null,
+      brief: "Interactive loopback HTML comparator node capturing locked D-tokens into DECISIONS.md.",
+      decisions: ["Q14: ShowMe Mockup Node & Skill"]
+    },
+    {
+      key: "E1-03", name: "tmux-ticket-runner", title: "Dedicated tmux ticket panes + non-blocking NEEDS_YOU handoff",
+      kind: "feature", parent: "E1", blockedBy: ["E1-01"], sprint: "sprint-1", status: "needs_you",
+      owns: ["extensions/pi-factory/runners/tmux.ts"],
+      subgraph: "sg:build-review (R2/3)", pane: "%14",
+      brief: "Spawns per-ticket interactive pi worker in factory:<repo> tmux window; JSONL sidecar telemetry.",
+      note: "Agent question in pane %14: Should single-ticket runs split current window (-h) or always use factory:<repo> window?",
+      decisions: ["Q4/Q9: Hybrid tmux + non-blocking HITL"]
+    },
+    {
+      key: "E1-04", name: "flow-scheduler-dag", title: "FlowRegistry, ticket_loop waves (seq/disjoint) & checkpoints",
+      kind: "feature", parent: "E1", blockedBy: ["E1-01"], sprint: "sprint-1", status: "working",
+      owns: ["extensions/pi-factory/flow/engine.ts"],
+      subgraph: "sg:build-review (R1/3 · Gate ✓)", pane: "%15",
+      brief: "Runs concurrently while E1-03 waits for human input in %14! Disjoint Owns verified.",
+      decisions: ["Q8/Q13: FlowRegistry + branch_build vs read_research"]
+    },
+    {
+      key: "E1-05", name: "board-and-zoom-tui", title: "/factory board, zoomable sub-graph DAG & 3-tier memory browser",
+      kind: "feature", parent: "E1", blockedBy: ["E1-03", "E1-04"], sprint: "sprint-1", status: "ready",
+      owns: ["extensions/pi-factory/ui/board.ts"],
+      subgraph: "sg:build-review", pane: null,
+      brief: "Blocked by E1-03 and E1-04; automatically enters Wave 3 once both merge.",
+      decisions: ["Q5/Q11: Zero-token board + zoomable sub-graphs"]
+    },
+    {
+      key: "R-01", name: "kalman-decay-study", title: "Benchmark adaptive process-noise decay across 2024-26 fixtures",
+      kind: "research", parent: null, blockedBy: [], sprint: "research", status: "working",
+      owns: ["docs/research/kalman-decay.md"],
+      subgraph: "sg:research (read_research)", pane: "%18",
+      brief: "Independent read_research flow running concurrently without locking main branch.",
+      decisions: ["Q13: read_research flows never block branch_build"]
+    },
+    {
+      key: "B-09", name: "windows-crlf-filter", title: "Preserve CRLF attributes when materializing symlinks on WSL",
+      kind: "bug", parent: null, blockedBy: [], sprint: "backlog", status: "draft",
+      owns: ["extensions/pi-factory/worktree.ts"],
+      subgraph: "sg:tdd-bugfix", pane: null,
+      brief: "Logged via /factory add-ticket --quick for a future bugfix sprint.",
+      decisions: []
+    }
+  ];
+
+  const state = {
+    view: "board",
+    scenario: "sprint",
+    storePreset: "git-hybrid",
+    cols: 116,
+    selectedTicketIdx: 3, // E1-03
+    expandedTickets: new Set(["E1-03"]),
+    activeFlow: "sprint-1",
+    zoomedSubgraph: false,
+    intakeTab: 2, // 1=quick, 2=grill
+    choices: {},
+    pinned: null
+  };
+
+  DECISIONS.forEach(d => {
+    const rec = d.options.find(o => o.rec) || d.options[0];
+    state.choices[d.id] = rec.val;
+  });
+
+  function formatSpec(ch) {
+    return DECISIONS.map(d => `${d.id}:${ch[d.id]}`).join(" | ");
+  }
+
+  function esc(s) {
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+
+  function pad(str, len) {
+    const plain = str.replace(/<[^>]*>/g, "");
+    if (plain.length >= len) return str;
+    return str + " ".repeat(len - plain.length);
+  }
+
+  function clipPlain(str, max) {
+    if (str.length <= max) return str;
+    return max <= 1 ? str.slice(0, max) : str.slice(0, max - 1) + "…";
+  }
+
+  function hr(cols, ch = "─", cls = "c-bdrm") {
+    return `<span class="${cls}">${ch.repeat(Math.max(10, cols))}</span>`;
+  }
+
+  function statusIcon(st, scn) {
+    if (scn === "zero" && (st === "working" || st === "needs_you")) return `<span class="c-blu">○</span>`;
+    switch (st) {
+      case "done": return `<span class="c-ok">✓</span>`;
+      case "working": return `<span class="c-cyn">●</span>`;
+      case "needs_you": return `<span class="c-warn">!</span>`;
+      case "ready": return `<span class="c-blu">○</span>`;
+      default: return `<span class="c-dim">·</span>`;
+    }
+  }
+
+  function effectiveStatus(t, scn) {
+    if (scn === "zero") {
+      if (t.status === "done") return "done";
+      if (t.sprint === "backlog") return "draft";
+      return t.blockedBy.some(b => TICKETS.find(x => x.key === b)?.status !== "done") ? "blocked" : "ready";
+    }
+    if (scn === "sprint" && t.key === "E1-03") return "working";
+    return t.status;
+  }
+
+  function renderFlowHeader(ch, cols, scn) {
+    if (scn === "zero") {
+      return `<span class="c-acc">Π pi-factory</span> <span class="c-dim">·</span> <span class="c-wht">0 active flows</span> <span class="c-mut">(zero-token board · store: ${state.storePreset})</span>`;
+    }
+    if (ch.V4 === "flow-tabs") {
+      const f1Active = state.activeFlow === "sprint-1";
+      const f1Alert = scn === "hitl" ? ` <span class="c-warn">!1 HITL</span>` : "";
+      const tab1 = `<span class="click-row ${f1Active ? "bg-sel" : "c-mut"}" data-flow="sprint-1"> ● flow:sprint-1 [branch:main · 2 tmux]${f1Alert} </span>`;
+      const tab2 = `<span class="click-row ${!f1Active ? "bg-sel" : "c-mut"}" data-flow="research"> ◉ flow:kalman-research [read_research · %18] </span>`;
+      return `${tab1} ${tab2} <span class="c-dim">[+ /factory manager]</span>`;
+    }
+    if (ch.V4 === "dual-band") {
+      return [
+        `<span class="c-cyn">● flow:sprint-1</span> <span class="c-dim">(branch_build → main)</span>   [Spec ✓]─▶[Tickets ✓]─▶<span class="c-warn">[⊞ Loop 2/5 · %14 %15]</span>─▶[Memory]`,
+        `<span class="c-acc">◉ flow:kalman-research</span> <span class="c-dim">(read_research)</span>  [Recon ✓]─▶<span class="c-cyn">[Benchmarks ● %18]</span>─▶[Findings.md]`
+      ].join("\n");
+    }
+    return `<span class="c-acc">Π flow:${state.activeFlow}</span> <span class="c-mut">(branch_build → main)</span>   <span class="c-dim">[Flow 1/2 · Alt+N switch · research ● running in bg]</span>`;
+  }
+
+  function renderBoard(ch, cols, scn) {
+    const lines = [];
+    lines.push(renderFlowHeader(ch, cols, scn));
+    lines.push(`<span class="c-acc"><b>[1 Tickets &amp; Sprints]</b></span>  <span class="click-row c-mut" data-goto="flow"> 2 Workflow DAG </span>  <span class="click-row c-mut" data-goto="memory"> 3 Memory (1 provisional) </span>  <span class="click-row c-mut" data-goto="intake"> + Add Ticket </span>`);
+    lines.push(hr(cols));
+
+    // Wave strip for tree-dag
+    if (ch.V1 === "tree-dag") {
+      const w2 = scn === "zero" ? "○ ready (2 disjoint)" : (scn === "hitl" ? "! E1-03 [%14] + ● E1-04 [%15]" : "● E1-03 [%14] + ● E1-04 [%15]");
+      lines.push(`<span class="c-dim">DAG Waves:</span> <span class="c-ok">[Wave 1: E1-01 ✓]</span> ──▶ <span class="c-warn">[Wave 2: E1-02 ✓ · ${w2}]</span> ──▶ <span class="c-blu">[Wave 3: E1-05 ○]</span>`);
+      lines.push("");
+    }
+
+    const sel = TICKETS[state.selectedTicketIdx] || TICKETS[0];
+
+    if (ch.V1 === "kanban-waves") {
+      const colW = Math.max(20, Math.floor((cols - 6) / 3));
+      const ready = TICKETS.filter(t => ["ready", "draft", "blocked"].includes(effectiveStatus(t, scn)));
+      const active = TICKETS.filter(t => ["working", "needs_you", "in_progress"].includes(effectiveStatus(t, scn)));
+      const done = TICKETS.filter(t => effectiveStatus(t, scn) === "done");
+      lines.push(`${pad(`<span class="c-blu"><b>READY / BACKLOG (${ready.length})</b></span>`, colW)} │ ${pad(`<span class="c-warn"><b>ACTIVE / TMUX (${active.length})</b></span>`, colW)} │ <span class="c-ok"><b>DONE (${done.length})</b></span>`);
+      lines.push(hr(cols, "─"));
+      const rows = Math.max(ready.length, active.length, done.length, 3);
+      for (let i = 0; i < rows; i++) {
+        const fmt = (t) => {
+          if (!t) return " ".repeat(colW);
+          const idx = TICKETS.indexOf(t);
+          const st = effectiveStatus(t, scn);
+          const txt = clipPlain(`${ idx === state.selectedTicketIdx ? "▸" : " "}${t.key} ${t.name}${t.pane && scn !== "zero" ? " ["+t.pane+"]" : ""}`, colW);
+          return `<span class="click-row ${idx === state.selectedTicketIdx ? "bg-sel" : ""}" data-tidx="${idx}">${pad(esc(txt), colW)}</span>`;
+        };
+        lines.push(`${fmt(ready[i])} │ ${fmt(active[i])} │ ${fmt(done[i])}`);
+      }
+    } else if (ch.V1 === "box-swimlanes") {
+      lines.push(`<span class="c-bdr">┌─ Epic E1: durable-flow-v2 (sprint-1 · rollup 2/5 done) ──────────────────────────────────────┐</span>`);
+      lines.push(`<span class="c-bdr">│</span>  <span class="click-row ${state.selectedTicketIdx===1?"bg-sel":""}" data-tidx="1">[✓ E1-01 store]</span> ──┬──▶ <span class="click-row ${state.selectedTicketIdx===2?"bg-sel":""}" data-tidx="2">[✓ E1-02 mockup-node]</span>                                        <span class="c-bdr">│</span>`);
+      const e3Badge = scn === "hitl" ? "! NEEDS YOU %14" : (scn === "zero" ? "○ ready" : "● working %14");
+      const e4Badge = scn === "zero" ? "○ ready" : "● working %15";
+      lines.push(`<span class="c-bdr">│</span>                    ├──▶ <span class="click-row ${state.selectedTicketIdx===3?"bg-sel":""}" data-tidx="3">[${e3Badge} E1-03 tmux-runner]</span> ──┬──▶ <span class="click-row ${state.selectedTicketIdx===5?"bg-sel":""}" data-tidx="5">[○ E1-05 board-tui]</span> <span class="c-bdr">│</span>`);
+      lines.push(`<span class="c-bdr">│</span>                    └──▶ <span class="click-row ${state.selectedTicketIdx===4?"bg-sel":""}" data-tidx="4">[${e4Badge} E1-04 flow-dag]</span>    ──┘                      <span class="c-bdr">│</span>`);
+      lines.push(`<span class="c-bdr">└──────────────────────────────────────────────────────────────────────────────────────────────┘</span>`);
+      lines.push(`  <span class="click-row ${state.selectedTicketIdx===6?"bg-sel":""}" data-tidx="6">[◉ R-01 kalman-decay-study · research %18]</span>    <span class="click-row ${state.selectedTicketIdx===7?"bg-sel":""}" data-tidx="7">[· B-09 windows-crlf-filter · backlog]</span>`);
+    } else {
+      // V1: tree-dag (Indented Parent/Child Tree + dependency pills)
+      const useSplit = ch.V2 === "split-accordion" && cols >= 86;
+      const leftW = useSplit ? Math.min(60, Math.floor(cols * 0.52)) : cols;
+      const treeRows = [];
+      TICKETS.forEach((t, idx) => {
+        const st = effectiveStatus(t, scn);
+        const isSel = idx === state.selectedTicketIdx;
+        const indent = t.parent ? (t.key === "E1-05" ? "  └─ " : "  ├─ ") : "▾ ";
+        const pane = (t.pane && scn !== "zero") ? ` <span class="${st==="needs_you"?"c-warn":"c-cyn"}">[tmux ${t.pane}]</span>` : "";
+        const deps = t.blockedBy.length ? ` <span class="c-dim">⟵ ${t.blockedBy.join(",")}</span>` : "";
+        const sprintTag = t.sprint === "backlog" ? ` <span class="c-dim">[backlog]</span>` : (t.sprint === "research" ? ` <span class="c-acc">[research]</span>` : "");
+        const rawLabel = clipPlain(`${isSel ? "▸" : " "}${indent}${t.key} ${t.name}`, Math.max(22, leftW - 22));
+        let rowHtml = `<span class="click-row ${isSel ? "bg-sel" : ""}" data-tidx="${idx}">${statusIcon(st, scn)} ${esc(rawLabel)}${pane}${deps}${sprintTag}</span>`;
+        treeRows.push(rowHtml);
+
+        if ((!useSplit && ch.V2 === "inline-accordion") && (isSel || state.expandedTickets.has(t.key))) {
+          treeRows.push(`     <span class="c-bdra">┌─ ${esc(t.key)}: ${esc(clipPlain(t.title, cols - 16))}</span>`);
+          treeRows.push(`     <span class="c-bdra">│</span> <span class="c-mut">Kind:</span> ${t.kind} · <span class="c-mut">Sprint:</span> ${t.sprint} · <span class="c-mut">Sub-Graph:</span> <span class="c-cyn">${esc(t.subgraph)}</span>`);
+          treeRows.push(`     <span class="c-bdra">│</span> <span class="c-mut">Owns:</span> ${esc(t.owns.join(", "))}`);
+          treeRows.push(`     <span class="c-bdra">│</span> <span class="c-mut">Brief:</span> ${esc(clipPlain(t.brief, cols - 18))}`);
+          if (t.note && scn === "hitl") treeRows.push(`     <span class="c-bdra">│</span> <span class="c-warn">! HITL (${t.pane}): ${esc(clipPlain(t.note, cols - 24))}</span>`);
+          treeRows.push(`     <span class="c-bdra">└─</span> <span class="c-dim">[Enter] ${t.pane && scn !== "zero" ? "Jump to tmux "+t.pane : "Run ticket"} · [s] Toggle Sprint · [g] Open Sub-Graph</span>`);
+        }
+      });
+
+      if (useSplit) {
+        const rightLines = buildTicketDetailLines(sel, cols - leftW - 3, scn);
+        const total = Math.max(treeRows.length, rightLines.length);
+        for (let i = 0; i < total; i++) {
+          const l = treeRows[i] || "";
+          const lPlainLen = l.replace(/<[^>]*>/g, "").length;
+          const padSpaces = " ".repeat(Math.max(1, leftW - lPlainLen));
+          lines.push(`${l}${padSpaces}<span class="c-bdrm">│</span> ${rightLines[i] || ""}`);
+        }
+      } else {
+        lines.push(...treeRows);
+      }
+    }
+
+    if (ch.V2 === "bottom-drawer" || (ch.V1 !== "tree-dag" && ch.V2 !== "inline-accordion")) {
+      lines.push(hr(cols));
+      lines.push(...buildTicketDetailLines(sel, cols, scn));
+    }
+
+    lines.push(hr(cols));
+    lines.push(`<span class="c-dim">↑/↓ select · Space/Enter expand · t attach tmux pane · s sprint/backlog · a add-ticket · m start/resume manager · q close</span>`);
+    return lines.join("\n");
+  }
+
+  function buildTicketDetailLines(t, w, scn) {
+    const st = effectiveStatus(t, scn);
+    const out = [
+      `<span class="c-wht">${esc(t.key)} · ${esc(clipPlain(t.title, Math.max(24, w - 10)))}</span>`,
+      `<span class="c-mut">Status:</span> ${statusIcon(st, scn)} <b>${st.toUpperCase()}</b>   <span class="c-mut">Parent:</span> ${t.parent || "root"}   <span class="c-mut">Sprint:</span> <span class="c-gld">${t.sprint}</span>`,
+      `<span class="c-mut">Blocked by:</span> ${t.blockedBy.length ? t.blockedBy.join(", ") : "none (unblocked)"}   <span class="c-mut">Sub-Graph:</span> <span class="c-cyn">${esc(t.subgraph)}</span>`,
+      `<span class="c-mut">Owns:</span> <span class="c-blu">${esc(clipPlain(t.owns.join(", "), Math.max(20, w - 8)))}</span>`,
+      `<span class="c-mut">Brief:</span> ${esc(clipPlain(t.brief, Math.max(20, w - 9)))}`
+    ];
+    if (t.decisions.length) {
+      out.push(`<span class="c-mut">Memory:</span> <span class="c-acc">${esc(clipPlain(t.decisions.join(" · "), Math.max(20, w - 10)))}</span>`);
+    }
+    if (t.key === "E1-03" && scn === "hitl") {
+      out.push(`<span class="bg-warn"> ! NEEDS YOU in tmux ${t.pane}: ${esc(clipPlain(t.note, Math.max(20, w - 26)))} </span>`);
+      out.push(`<span class="c-ok">↳ Note: Sibling E1-04 continues running in tmux %15 (disjoint Owns — non-blocking!)</span>`);
+    } else if (t.pane && scn !== "zero") {
+      out.push(`<span class="c-cyn">Live worker:</span> interactive pi in <b>tmux ${t.pane}</b> (worktree .factory/runtime/wt-${t.key})`);
+    }
+    out.push(`<span class="c-dim">Actions:</span> <span class="c-wht">[Enter]</span> ${t.pane && scn !== "zero" ? "Attach tmux "+t.pane : "Run sub-graph"} · <span class="c-wht">[s]</span> Move sprint · <span class="c-wht">[z]</span> Zoom sub-graph`);
+    return out;
+  }
+
+  function renderFlow(ch, cols, scn) {
+    const lines = [];
+    lines.push(renderFlowHeader(ch, cols, scn));
+    lines.push(`<span class="click-row c-mut" data-goto="board"> 1 Tickets &amp; Sprints </span>  <span class="c-acc"><b>[2 Workflow DAG]</b></span>  <span class="click-row c-mut" data-goto="memory"> 3 Memory (1 provisional) </span>  <span class="click-row c-mut" data-goto="intake"> + Add Ticket </span>`);
+    lines.push(hr(cols));
+
+    const zoomed = state.zoomedSubgraph || scn === "zoomed";
+
+    if (ch.V3 === "exec-tree") {
+      lines.push(`<span class="c-wht">▾ Flow: sprint-1</span> <span class="c-mut">(template: spec-to-sprint · checkpoint #18 saved)</span>`);
+      lines.push(`  ├─ <span class="c-ok">✓ 1. node:spec_grill</span> <span class="c-dim">(settled Q1–Q14 -> memory/DECISIONS.md)</span>`);
+      lines.push(`  ├─ <span class="c-ok">✓ 2. node:mockup_gate</span> <span class="c-dim">(locked V1..V7 via ShowMe loopback)</span>`);
+      lines.push(`  ├─ <span class="c-ok">✓ 3. node:ticketizer</span> <span class="c-dim">(emitted E1 + 5 child tickets · Owns validated)</span>`);
+      lines.push(`  ├─ <span class="c-cyn">▾ 4. node:ticket_loop</span> <span class="c-mut">(mode: disjoint_parallel · sprint: sprint-1 · Wave 2/3)</span>`);
+      lines.push(`  │    ├─ <span class="c-ok">✓ [⊞ E1-01 sg:build-review]</span> <span class="c-dim">merged 9f21c0</span>`);
+      lines.push(`  │    ├─ <span class="c-ok">✓ [⊞ E1-02 sg:build-review]</span> <span class="c-dim">merged a4d812</span>`);
+      lines.push(`  │    ├─ <span class="click-row c-warn" data-zoom="toggle">▾ [⊟ E1-03 sg:build-review · tmux %14 · ! NEEDS YOU]</span> <span class="c-dim">(click to collapse)</span>`);
+      if (zoomed) {
+        lines.push(`  │    │    ├─ <span class="c-ok">✓ Builder [opus-5-5]</span> <span class="c-dim">R1 · 4 files</span>`);
+        lines.push(`  │    │    ├─ <span class="c-ok">✓ Gate [check.sh]</span> <span class="c-dim">12.4s · rc=0</span>`);
+        lines.push(`  │    │    └─ <span class="c-warn">! Human Question in tmux %14</span> <span class="c-dim">(siblings unaffected)</span>`);
+      }
+      lines.push(`  │    ├─ <span class="c-cyn">● [⊞ E1-04 sg:build-review · tmux %15]</span> <span class="c-dim">Reviewing (sol + neon)</span>`);
+      lines.push(`  │    └─ <span class="c-blu">○ [⊞ E1-05 sg:build-review]</span> <span class="c-dim">waiting on E1-03, E1-04</span>`);
+      lines.push(`  └─ <span class="c-blu">○ 5. node:memory_checkpoint</span> <span class="c-dim">(writes STATE.md + DECISIONS.md)</span>`);
+    } else if (ch.V3 === "breadcrumb-zoom" && zoomed) {
+      lines.push(`<span class="click-row c-blu" data-zoom="out">← Flow: sprint-1</span> <span class="c-dim">/</span> <span class="c-mut">ticket_loop (Wave 2)</span> <span class="c-dim">/</span> <span class="c-acc"><b>⊟ E1-03 · sg:build-review [tmux %14]</b></span>   <span class="c-dim">(click ← or Backspace to zoom out)</span>`);
+      lines.push("");
+      lines.push(`<span class="c-bdr">┌─ Builder (tmux %14) ─┐</span>     <span class="c-bdr">┌─ Mechanical Gate ─┐</span>     <span class="c-bdr">┌─ Cross-Family Review ─┐</span>     <span class="c-bdra">┌─ Human Assist Gate ─┐</span>`);
+      lines.push(`<span class="c-bdr">│</span> <span class="c-ok">✓ opus-5-5 · R2/3</span>    <span class="c-bdr">│────▶│</span> <span class="c-ok">✓ check.sh (12s)</span>  <span class="c-bdr">│────▶│</span> <span class="c-ok">✓ neon</span> · <span class="c-warn">! sol (1 Q)</span>   <span class="c-bdr">│────▶│</span> <span class="c-warn">! Interactive %14</span>   <span class="c-bdra">│</span>`);
+      lines.push(`<span class="c-bdr">│</span> <span class="c-mut">runners/tmux.ts</span>      <span class="c-bdr">│</span>     <span class="c-bdr">│</span> <span class="c-mut">Owns: verified</span>    <span class="c-bdr">│</span>     <span class="c-bdr">│</span> <span class="c-mut">1 design clarification</span> <span class="c-bdr">│</span>     <span class="c-bdra">│</span> <span class="c-wht">[t] Attach tmux %14</span> <span class="c-bdra">│</span>`);
+      lines.push(`<span class="c-bdr">└──────────────────────┘</span>     <span class="c-bdr">└───────────────────┘</span>     <span class="c-bdr">└───────────────────────┘</span>     <span class="c-bdra">└─────────────────────┘</span>`);
+      lines.push(`<span class="c-dim">Artifact Edge In:</span> TicketHandle(E1-03, owns=["extensions/pi-factory/runners/tmux.ts"]) · <span class="c-dim">Checkpoint:</span> .factory/checkpoints/sprint-1.json#n4.E1-03.r2`);
+    } else {
+      // Parent Flow Canvas (Compressed macro sub-graphs, or V3:inline-container)
+      lines.push(`<span class="c-mut">Graph:</span> <span class="c-wht">.factory/workflows/spec-to-sprint.json</span> <span class="c-dim">· Edges carry typed ArtifactHandles (0 transcript bloat) · Click [⊞] box to drill in!</span>`);
+      lines.push("");
+      lines.push(`<span class="c-bdr">┌─ 1. Spec &amp; Grill ─┐</span>   <span class="c-bdr">┌─ 2. Mockup Gate ──┐</span>   <span class="c-bdr">┌─ 3. Ticketizer ───┐</span>   <span class="click-row c-bdra" data-zoom="in">┌─ ⊞ 4. Loop: Sprint-1 (Sub-Graph) ─┐</span>   <span class="c-bdr">┌─ 5. Memory Node ─┐</span>`);
+      lines.push(`<span class="c-bdr">│</span> <span class="c-ok">✓ Q1–Q14 settled</span>  <span class="c-bdr">│──▶│</span> <span class="c-ok">✓ ShowMe locked</span>   <span class="c-bdr">│──▶│</span> <span class="c-ok">✓ 6 tickets DAG</span>   <span class="c-bdr">│──▶</span><span class="click-row" data-zoom="in"><span class="c-bdra">│</span> <span class="c-cyn">● Wave 2/3 · disjoint_parallel</span>    <span class="c-bdra">│</span></span><span class="c-bdr">──▶│</span> <span class="c-ok">✓ STATE synced</span>   <span class="c-bdr">│</span>`);
+      lines.push(`<span class="c-bdr">│</span> <span class="c-dim">out: SpecRef</span>      <span class="c-bdr">│</span>   <span class="c-bdr">│</span> <span class="c-dim">out: DecisionRef</span>  <span class="c-bdr">│</span>   <span class="c-bdr">│</span> <span class="c-dim">out: TicketBatch</span>  <span class="c-bdr">│</span>   <span class="click-row" data-zoom="in"><span class="c-bdra">│</span> <span class="c-warn">E1-03 [%14]</span> · <span class="c-cyn">E1-04 [%15]</span>  <span class="c-wht">[Zoom]</span> <span class="c-bdra">│</span></span>   <span class="c-bdr">│</span> <span class="c-dim">1 provisional Q</span>  <span class="c-bdr">│</span>`);
+      lines.push(`<span class="c-bdr">└───────────────────┘</span>   <span class="c-bdr">└───────────────────┘</span>   <span class="c-bdr">└───────────────────┘</span>   <span class="click-row c-bdra" data-zoom="in">└───────────────────────────────────┘</span>   <span class="c-bdr">└──────────────────┘</span>`);
+
+      if (ch.V3 === "inline-container") {
+        lines.push(`                                                                          <span class="c-bdra">║</span>`);
+        lines.push(`   <span class="c-bdra">╔══ ⊟ Expanded Sub-Graph: Loop Wave 2 (disjoint Owns verified) ════════╩══════════════════════════════════╗</span>`);
+        lines.push(`   <span class="c-bdra">║</span>  <span class="c-warn">Lane E1-03 [tmux %14]:</span> [✓ Build] ─▶ [✓ Gate] ─▶ [! HITL Question waiting in %14]                        <span class="c-bdra">║</span>`);
+        lines.push(`   <span class="c-bdra">║</span>  <span class="c-cyn">Lane E1-04 [tmux %15]:</span> [✓ Build] ─▶ [✓ Gate] ─▶ [● Review: gpt-6.2-sol + gemini-4-neon] ─▶ [○ Staging]  <span class="c-bdra">║</span>`);
+        lines.push(`   <span class="c-bdra">╚═════════════════════════════════════════════════════════════════════════════════════════════════════════╝</span>`);
+      }
+    }
+
+    lines.push(hr(cols));
+    lines.push(`<span class="c-dim">Enter/Click zoom [⊞ Sub-Graph] · Backspace zoom out · t attach tmux · n new custom sub-graph · p pause after wave · q close</span>`);
+    return lines.join("\n");
+  }
+
+  function renderMemory(ch, cols) {
+    const lines = [];
+    lines.push(renderFlowHeader(ch, cols, state.scenario));
+    lines.push(`<span class="click-row c-mut" data-goto="board"> 1 Tickets &amp; Sprints </span>  <span class="click-row c-mut" data-goto="flow"> 2 Workflow DAG </span>  <span class="c-acc"><b>[3 Memory &amp; Decisions]</b></span>  <span class="click-row c-mut" data-goto="intake"> + Add Ticket </span>`);
+    lines.push(hr(cols));
+
+    if (ch.V7 === "tri-ledger") {
+      lines.push(`<span class="c-warn"><b>⚑ PROVISIONAL INBOX (1 awaiting confirmation — Memory Node Tier 3)</b></span>`);
+      lines.push(`  <span class="bg-warn"> [Q13] Multi-Flow Concurrency: FlowRegistry + read_research vs branch_build(targetBranch) </span>`);
+      lines.push(`  <span class="c-mut">Source:</span> Grill Round 3 ("not sure, let go with your recommendation") · <span class="c-wht">[y] Promote to Settled</span>  <span class="c-wht">[e] Edit</span>  <span class="c-wht">[x] Decline</span>`);
+      lines.push("");
+      lines.push(`<span class="c-ok"><b>✓ SETTLED DECISIONS (.factory/memory/DECISIONS.md — append-only, supersede-linked)</b></span>`);
+      lines.push(`  <span class="c-acc">Q12</span> <span class="c-wht">Separate parentKey rollup hierarchy from cycle-checked blockedBy DAG</span> <span class="c-dim">(James: "sure" · 2026-12-13)</span>`);
+      lines.push(`  <span class="c-acc">Q14</span> <span class="c-wht">First-class mockup_gate ShowMe node &amp; skill</span> <span class="c-dim">(James: "yes prefect i was thinking that" · 2026-12-13)</span>`);
+      lines.push(`  <span class="c-acc">Q09</span> <span class="c-wht">Dedicated factory:&lt;repo&gt; tmux window; HITL ticket never blocks disjoint siblings</span> <span class="c-dim">(settled)</span>`);
+      lines.push("");
+      lines.push(`<span class="c-cyn"><b>◈ VERIFIED FINDINGS (.factory/memory/FINDINGS.md — Tier 2 evidence-gated)</b></span>`);
+      lines.push(`  <span class="c-ok">✓ 2026-12-13</span> Host Node <span class="c-wht">v26.10.0</span> includes built-in <span class="c-cyn">node:sqlite DatabaseSync</span> (0 npm deps) <span class="c-dim">[verifiedBy: node -e require("node:sqlite")]</span>`);
+      lines.push(`  <span class="c-ok">✓ 2026-12-13</span> Existing <span class="c-cyn">trackercheck</span> enforces 4096-byte brief cap above ## Report <span class="c-dim">[verifiedBy: ~/.local/bin/trackercheck:38]</span>`);
+    } else {
+      lines.push(`<span class="c-wht">Chronological Project Memory Stream</span> <span class="c-dim">(Filter: [All] [Decisions] [Findings] [State])</span>`);
+      lines.push(`  <span class="c-dim">02:14</span> <span class="c-warn">[PROVISIONAL Q13]</span> FlowRegistry + read_research vs branch_build isolation <span class="c-wht">[y] Settle</span>`);
+      lines.push(`  <span class="c-dim">02:14</span> <span class="c-ok">[DECISION Q14]</span>    First-class mockup_gate ShowMe node &amp; skill ("yes prefect")`);
+      lines.push(`  <span class="c-dim">02:09</span> <span class="c-cyn">[FINDING]</span>         Node v26.10.0 ships built-in node:sqlite DatabaseSync (cmd verified)`);
+      lines.push(`  <span class="c-dim">01:58</span> <span class="c-mut">[STATE]</span>           Checkpoint #18: E1-01, E1-02 merged; E1-03 (%14), E1-04 (%15) active`);
+    }
+
+    lines.push(hr(cols));
+    lines.push(`<span class="c-dim">y confirm provisional · s supersede decision · f search memory · o open file in editor · q close</span>`);
+    return lines.join("\n");
+  }
+
+  function renderIntake(ch, cols) {
+    const lines = [];
+    lines.push(`<span class="c-acc"><b>Π /factory add-ticket</b></span>  <span class="bg-ok"> ✓ Pre-Flight Passed: .factory/ (${state.storePreset}) · git clean · 8 tickets indexed · 0 duplicates </span>`);
+    lines.push(hr(cols));
+
+    if (ch.V6 === "dual-wizard") {
+      const t1 = state.intakeTab === 1 ? `<span class="c-acc"><b>[1 · Quick Basic Ticket (0 tokens)]</b></span>` : `<span class="click-row c-mut" data-itab="1"> 1 · Quick Basic Ticket (0 tokens) </span>`;
+      const t2 = state.intakeTab === 2 ? `<span class="c-acc"><b>[2 · Grill-Me Scoped Ticket / Sub-Tree]</b></span>` : `<span class="click-row c-mut" data-itab="2"> 2 · Grill-Me Scoped Ticket / Sub-Tree </span>`;
+      lines.push(`${t1}   ${t2}   <span class="c-dim">(Click tab to compare!)</span>`);
+      lines.push("");
+      if (state.intakeTab === 1) {
+        lines.push(`  <span class="c-mut">Auto Key:</span>   <span class="c-wht">T-10</span> <span class="c-dim">(or enter parent E1 -> E1-06)</span>`);
+        lines.push(`  <span class="c-mut">Name/Slug:</span>  <span class="bg-sel"> retry-jitter-backoff                   </span>`);
+        lines.push(`  <span class="c-mut">Kind:</span>       <span class="c-ok">[● bug]</span>  [○ feature]  [○ research]  [○ chore]   <span class="c-dim">→ default sub-graph: sg:tdd-bugfix</span>`);
+        lines.push(`  <span class="c-mut">Target:</span>     <span class="c-gld">[● backlog]</span>  [○ sprint-1]  [○ sprint-2]         <span class="c-mut">Blocked by:</span> [none]`);
+        lines.push(`  <span class="c-mut">Owns hint:</span>  extensions/pi-factory/runners/pi-rpc.ts <span class="c-ok">(✓ path exists in repo)</span>`);
+        lines.push("");
+        lines.push(`  <span class="c-wht">[Enter] Save Ticket (0 LLM tokens)</span>   <span class="c-mut">[Tab] Switch to Grill-Me Scoping</span>   <span class="c-mut">[Esc] Cancel</span>`);
+      } else {
+        lines.push(`  <span class="c-cyn">Idea:</span> "Add webhook / Slack notification node when a sprint wave finishes or hits NEEDS_YOU"`);
+        lines.push(`  <span class="c-ok">✓ Recon (0.4s):</span> Checked extensions/pi-factory/flow/ &amp; package.json (rule: zero external npm deps; secret-free memory).`);
+        lines.push("");
+        lines.push(`  <span class="c-warn"><b>Grill Frontier (2 quick questions before generating ticket):</b></span>`);
+        lines.push(`  <span class="c-acc">❓ Q1 · Secret Storage:</span> Webhook URLs must never enter .factory/ git files. Read URL from env var name (e.g. $PI_FACTORY_WEBHOOK_ENV)?`);
+        lines.push(`     <span class="c-ok">➡️ Recommended: Yes — store only the env-var name in node config, never the secret URL.</span>`);
+        lines.push(`  <span class="c-acc">❓ Q2 · Failure Policy:</span> Should a webhook HTTP failure warn-and-continue or halt the sprint flow?`);
+        lines.push(`     <span class="c-ok">➡️ Recommended: Warn-and-continue (log to events.jsonl, never block code merges).</span>`);
+        lines.push("");
+        lines.push(`  <span class="c-dim">Preview output:</span> Creates <span class="c-wht">E1-06 webhook-notify-node</span> (blockedBy: E1-04, owns: <span class="c-blu">extensions/pi-factory/flow/notify.ts</span>) + logs Q1-Q2 to DECISIONS.md`);
+      }
+    } else if (ch.V6 === "grill-chat") {
+      lines.push(`<span class="c-ok">✓ Pre-flight verified .factory/ store.</span> Launching interactive <b>grill-ticket</b> skill in main Pi chat...`);
+      lines.push(`<span class="c-mut">Agent will inspect existing files/tickets, ask 1–2 rounds of frontier questions, then call factory_ticket_create.</span>`);
+    } else {
+      lines.push(`<span class="c-dim">--- Editor Buffer (.factory/tickets/E1-06-webhook-notify.md) ---</span>`);
+      lines.push(`# E1-06: Add webhook notification node on wave completion`);
+      lines.push(`**Status:** draft  |  **Kind:** feature  |  **Parent:** E1  |  **Blocked by:** E1-04  |  **Sprint:** backlog`);
+      lines.push(`**Owns:** extensions/pi-factory/flow/notify.ts, tests/notify.test.ts`);
+      lines.push(`## What to build\n...`);
+    }
+    return lines.join("\n");
+  }
+
+  function renderIdle(ch, cols) {
+    const lines = [];
+    lines.push(`<span class="c-dim">~/Projects/my-app $ pi</span>`);
+    lines.push(`<span class="c-mut">Session started (0 model calls · loaded .factory/ in 3.2ms)</span>`);
+    lines.push("");
+    if (ch.V5 === "quiet-pill") {
+      lines.push(hr(cols, "─", "c-bdrm"));
+      lines.push(`<span class="c-acc">Π pi-factory</span> <span class="c-dim">·</span> <span class="c-wht">Sprint-1:</span> <span class="c-ok">2/5 done</span> <span class="c-dim">·</span> <span class="c-blu">2 ready (E1-03, E1-04 disjoint)</span> <span class="c-dim">·</span> <span class="c-warn">1 provisional decision</span> <span class="c-dim">·</span> <span class="c-mut">alt+shift+w board</span>`);
+    } else if (ch.V5 === "ready-card") {
+      lines.push(`<span class="c-bdr">┌─ Π pi-factory · Sprint-1 (2/5 done · 0 running · 1 backlog bug) ──────────────────────────┐</span>`);
+      lines.push(`<span class="c-bdr">│</span> <span class="c-blu">○ E1-03 tmux-ticket-runner</span>   <span class="c-dim">owns: runners/tmux.ts</span>     <span class="c-ok">(ready · disjoint wave)</span>        <span class="c-bdr">│</span>`);
+      lines.push(`<span class="c-bdr">│</span> <span class="c-blu">○ E1-04 flow-scheduler-dag</span>   <span class="c-dim">owns: flow/engine.ts</span>      <span class="c-ok">(ready · disjoint wave)</span>        <span class="c-bdr">│</span>`);
+      lines.push(`<span class="c-bdr">└─ /factory board · /factory manager (resume sprint) · /factory add-ticket ─────────────────┘</span>`);
+    } else {
+      lines.push(`<span class="c-dim">(0 lines rendered above editor while idle — press Alt+Shift+W or type /factory board to view 6 tickets)</span>`);
+    }
+    lines.push(`<span class="c-bdr">╭─ Editor ──────────────────────────────────────────────────────────────────────────────────╮</span>`);
+    lines.push(`<span class="c-bdr">│</span> <span class="c-wht">▊</span>                                                                                         <span class="c-bdr">│</span>`);
+    lines.push(`<span class="c-bdr">╰───────────────────────────────────────────────────────────────────────────────────────────╯</span>`);
+    lines.push(`<span class="c-dim">pi-cockpit · main · cpro/claude-opus-5-5 · medium · 0 tok · $0.00</span>`);
+    return lines.join("\n");
+  }
+
+  function renderView(ch, cols, scn, view) {
+    if (view === "board") return renderBoard(ch, cols, scn);
+    if (view === "flow") return renderFlow(ch, cols, scn);
+    if (view === "memory") return renderMemory(ch, cols);
+    if (view === "intake") return renderIntake(ch, cols);
+    return renderIdle(ch, cols);
+  }
+
+  function buildDecisionCards() {
+    const grid = document.getElementById("decisionsGrid");
+    grid.innerHTML = DECISIONS.map(d => {
+      const cur = state.choices[d.id];
+      const opts = d.options.map(o => `
+        <div class="d-opt ${cur === o.val ? "selected" : ""}" data-did="${d.id}" data-val="${o.val}">
+          <div class="d-opt-top">
+            <span>${esc(o.label)} <code style="color:var(--pi-accent);font-size:11px;">(${o.val})</code></span>
+            ${o.rec ? '<span class="rec-badge">Recommended</span>' : ""}
+          </div>
+          <div class="d-opt-sub">${esc(o.sub)}</div>
+        </div>
+      `).join("");
+      return `
+        <div class="d-card">
+          <div class="d-card-head">
+            <span class="d-id">${d.id}</span>
+            <span class="d-title">${esc(d.title)}</span>
+            <span class="d-surface-link" data-jump="${d.targetViews[0]}">preview → ${d.targetViews[0]}</span>
+          </div>
+          <p class="d-desc">${esc(d.desc)}</p>
+          <div class="d-opts">${opts}</div>
+        </div>
+      `;
+    }).join("");
+  }
+
+  let toastTimer = null;
+  function flash(msg) {
+    const el = document.getElementById("changeToast");
+    const sh = document.getElementById("liveShell");
+    el.textContent = msg;
+    el.classList.add("visible");
+    sh.classList.add("flash");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      el.classList.remove("visible");
+      sh.classList.remove("flash");
+    }, 1300);
+  }
+
+  function updateAll() {
+    document.getElementById("colsLabel").textContent = `${state.cols}c`;
+    document.getElementById("liveChromeRight").textContent = `${state.cols} cols · store:${state.storePreset}`;
+    document.getElementById("pinnedChromeRight").textContent = `${state.cols} cols`;
+
+    document.querySelectorAll("#surfaceBar .chip").forEach(c => c.classList.toggle("active", c.dataset.view === state.view));
+    document.querySelectorAll("#scenarioBar .chip").forEach(c => c.classList.toggle("active", c.dataset.scn === state.scenario));
+    document.querySelectorAll("[data-store]").forEach(c => c.classList.toggle("active", c.dataset.store === state.storePreset));
+
+    const spec = formatSpec(state.choices);
+    document.getElementById("specInput").value = spec;
+    document.getElementById("liveSpecText").textContent = spec;
+    document.getElementById("zoomStatus").textContent =
+      state.view === "flow" ? (state.zoomedSubgraph || state.scenario === "zoomed" ? "🔍 Zoomed: sg:build-review (E1-03)" : "🗺️ Top-Level Flow Canvas") : "";
+
+    document.getElementById("liveScreen").innerHTML = renderView(state.choices, state.cols, state.scenario, state.view);
+
+    const stageGrid = document.getElementById("stageGrid");
+    const pinnedCol = document.getElementById("pinnedCol");
+    const clearBtn = document.getElementById("clearPinBtn");
+    if (state.pinned) {
+      stageGrid.classList.add("compare-mode");
+      pinnedCol.style.display = "flex";
+      clearBtn.style.display = "inline-block";
+      document.getElementById("pinnedSpecText").textContent = formatSpec(state.pinned);
+      document.getElementById("pinnedScreen").innerHTML = renderView(state.pinned, state.cols, state.scenario, state.view);
+    } else {
+      stageGrid.classList.remove("compare-mode");
+      pinnedCol.style.display = "none";
+      clearBtn.style.display = "none";
+    }
+
+    buildDecisionCards();
+  }
+
+  // Event listeners
+  document.getElementById("surfaceBar").addEventListener("click", e => {
+    const c = e.target.closest("[data-view]");
+    if (!c) return;
+    state.view = c.dataset.view;
+    updateAll();
+  });
+
+  document.getElementById("scenarioBar").addEventListener("click", e => {
+    const c = e.target.closest("[data-scn]");
+    if (!c) return;
+    state.scenario = c.dataset.scn;
+    state.zoomedSubgraph = state.scenario === "zoomed";
+    if (state.scenario === "zero" && state.view !== "board") state.view = "idle";
+    if (state.scenario === "zoomed") state.view = "flow";
+    updateAll();
+    flash(`Scenario → ${state.scenario}`);
+  });
+
+  document.querySelector(".app").addEventListener("click", e => {
+    const st = e.target.closest("[data-store]");
+    if (st) {
+      state.storePreset = st.dataset.store;
+      updateAll();
+      flash(`Store preset → ${state.storePreset}`);
+    }
+  });
+
+  document.getElementById("colsSlider").addEventListener("input", e => {
+    state.cols = Number(e.target.value);
+    updateAll();
+  });
+
+  document.getElementById("unstickToggle").addEventListener("change", e => {
+    document.querySelector(".sticky-top").style.position = e.target.checked ? "static" : "sticky";
+  });
+
+  document.getElementById("decisionsGrid").addEventListener("click", e => {
+    const jump = e.target.closest("[data-jump]");
+    if (jump) {
+      state.view = jump.dataset.jump;
+      updateAll();
+      flash(`Surface → ${state.view}`);
+      return;
+    }
+    const opt = e.target.closest(".d-opt");
+    if (!opt) return;
+    const did = opt.dataset.did;
+    const val = opt.dataset.val;
+    state.choices[did] = val;
+    const meta = DECISIONS.find(d => d.id === did);
+    if (meta) {
+      if (meta.targetScenario) state.scenario = meta.targetScenario;
+      else if (state.scenario === "zero" && did !== "V5") state.scenario = "sprint";
+      if (!meta.targetViews.includes(state.view)) state.view = meta.targetViews[0];
+      if (did === "V3" && val === "breadcrumb-zoom") state.zoomedSubgraph = false;
+    }
+    updateAll();
+    flash(`Selected ${did}:${val}`);
+  });
+
+  document.getElementById("liveScreen").addEventListener("click", e => {
+    const gotoEl = e.target.closest("[data-goto]");
+    if (gotoEl) { state.view = gotoEl.dataset.goto; updateAll(); return; }
+    const flowEl = e.target.closest("[data-flow]");
+    if (flowEl) { state.activeFlow = flowEl.dataset.flow; updateAll(); flash(`Focused flow:${state.activeFlow}`); return; }
+    const itab = e.target.closest("[data-itab]");
+    if (itab) { state.intakeTab = Number(itab.dataset.itab); updateAll(); return; }
+    const zoomEl = e.target.closest("[data-zoom]");
+    if (zoomEl) {
+      const dir = zoomEl.dataset.zoom;
+      state.zoomedSubgraph = dir === "in" ? true : (dir === "out" ? false : !state.zoomedSubgraph);
+      if (state.scenario === "zoomed" && !state.zoomedSubgraph) state.scenario = "hitl";
+      updateAll();
+      flash(state.zoomedSubgraph ? "Drilled into [⊞ sg:build-review]" : "Zoomed out to Parent Flow");
+      return;
+    }
+    const tidx = e.target.closest("[data-tidx]");
+    if (tidx) {
+      const idx = Number(tidx.dataset.tidx);
+      const t = TICKETS[idx];
+      if (state.selectedTicketIdx === idx) {
+        if (state.expandedTickets.has(t.key)) state.expandedTickets.delete(t.key);
+        else state.expandedTickets.add(t.key);
+      } else {
+        state.selectedTicketIdx = idx;
+        state.expandedTickets.add(t.key);
+      }
+      updateAll();
+    }
+  });
+
+  document.getElementById("pinCompareBtn").addEventListener("click", () => {
+    state.pinned = { ...state.choices };
+    updateAll();
+    flash("Pinned (A) for side-by-side compare");
+  });
+  document.getElementById("clearPinBtn").addEventListener("click", () => {
+    state.pinned = null;
+    updateAll();
+  });
+  document.getElementById("resetRecBtn").addEventListener("click", () => {
+    DECISIONS.forEach(d => { state.choices[d.id] = (d.options.find(o => o.rec) || d.options[0]).val; });
+    updateAll();
+    flash("Reset to Recommended");
+  });
+
+  const specInput = document.getElementById("specInput");
+  specInput.addEventListener("click", () => specInput.select());
+  document.getElementById("copyBtn").addEventListener("click", async () => {
+    const text = formatSpec(state.choices);
+    const btn = document.getElementById("copyBtn");
+    let ok = false;
+    if (navigator.clipboard && window.isSecureContext) {
+      try { await navigator.clipboard.writeText(text); ok = true; } catch {}
+    }
+    if (!ok) {
+      specInput.value = text;
+      specInput.focus();
+      specInput.select();
+      try { ok = document.execCommand("copy"); } catch {}
+    }
+    btn.textContent = ok ? "Copied! Paste into Pi" : "Selected — Ctrl/Cmd+C";
+    btn.classList.add("active");
+    setTimeout(() => { btn.textContent = "Copy V2 Spec"; btn.classList.remove("active"); }, 2200);
+  });
+
+  window.addEventListener("keydown", e => {
+    if (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA") return;
+    if (e.key >= "1" && e.key <= "5") {
+      state.view = ["board", "flow", "memory", "intake", "idle"][Number(e.key) - 1];
+      updateAll();
+    } else if (state.view === "board" && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+      e.preventDefault();
+      state.selectedTicketIdx = (state.selectedTicketIdx + (e.key === "ArrowDown" ? 1 : -1) + TICKETS.length) % TICKETS.length;
+      updateAll();
+    } else if (e.key === "Enter" || e.key === " ") {
+      if (state.view === "flow") { e.preventDefault(); state.zoomedSubgraph = !state.zoomedSubgraph; updateAll(); }
+      else if (state.view === "board") {
+        e.preventDefault();
+        const k = TICKETS[state.selectedTicketIdx].key;
+        if (state.expandedTickets.has(k)) state.expandedTickets.delete(k); else state.expandedTickets.add(k);
+        updateAll();
+      }
+    } else if (e.key === "Backspace" && state.view === "flow") {
+      e.preventDefault();
+      state.zoomedSubgraph = false;
+      if (state.scenario === "zoomed") state.scenario = "hitl";
+      updateAll();
+    } else if ((e.key === "s" || e.key === "S") && state.view === "board") {
+      const t = TICKETS[state.selectedTicketIdx];
+      t.sprint = t.sprint === "backlog" ? "sprint-1" : "backlog";
+      updateAll();
+      flash(`${t.key} sprint → ${t.sprint}`);
+    }
+  });
+
+  updateAll();
+})();
+</script>
+</body>
+</html>
