@@ -15,6 +15,12 @@
 - **User words:** Lock V1-V7 from workbench/v2.html
 - **Spec tokens:** `V1:box-swimlanes | V2:split-accordion | V3:inline-container | V4:flow-tabs | V5:ready-card | V6:dual-wizard | V7:tri-ledger`
 
+### `586d87b4-dc28-41c3-bb5b-dc71d29b3da6` — E6 Runner Registry Council Architecture: Pre-Constructor Seat Planner, RegisteredRunner Hybrid, Explicit Pinning, Trusted Config & Catalog/Metrics (2026-12-14)
+
+- Proposed by: `council:20261214-122023-0f2cbf` · Settled by: `human` · Settled at: `2026-12-14T12:33:16.474Z` · Ticket: `E6`
+- **Decision:** 1) Plan/resolve seats asynchronously before FactoryEngine construction (reserving the busy slot first), keeping new FactoryEngine() synchronous. 2) Preserve minimal AgentRunner { run } for test doubles; real backends implement RegisteredRunner extends AgentRunner with strict unambiguous canHandle, sync describe(model), async listModels, and checkQuota(model/opts) with optional QuotaReport.providers. 3) Pin explicitly requested seat models by default; auto-fallback applies to configured defaults/role preference lists unless fallback is opted into, never switching backends on resumed sessionFile and failing closed if cross-family independence cannot be met. 4) Keep role defaults, fallbacks, and modelNotes/avoidRoles in trusted user config (~/.pi/agent/factory-runners.json) + env only — never repo-local binaryPath overrides; preserve bare cli:agy legacy family mapping while requiring pinned cross-family slugs when two seats share cli:agy. 5) Add ~/.pi/agent/factory-catalog.json (async syncCatalog() + <5ms sync cached reads) and ~/.pi/agent/factory-model-metrics.jsonl (advisory per-seat telemetry + council Borda scorecard).
+- **User words:** sure looks go
+
 ## Provisional Inbox
 
 _None._

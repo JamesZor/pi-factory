@@ -1,0 +1,3 @@
+# E6: Pluggable AgentRunner Registry, Model Discovery, Catalog Sync & Metrics Scorecard
+
+Council-settled architecture (council:20261214-122023-0f2cbf): keep AgentRunner minimal ({ run }) for test doubles; introduce RegisteredRunner + RunnerRegistry (strict unambiguous dispatch, provider-scoped cooldowns, official CLI probes only); add synced model catalog (~/.pi/agent/factory-catalog.json) with <5ms sync reads and user-global model metrics/notes (~/.pi/agent/factory-model-metrics.jsonl + factory-runners.json); resolve seats via a pre-constructor Seat Planner before FactoryEngine construction; expose factory_runners tool and /factory runners [sync|metrics|note].
