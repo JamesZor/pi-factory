@@ -14,8 +14,10 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import type { FactoryRunInput } from "../engine.ts";
+import { DEFAULT_BUILDER_MODEL, type FactoryRunInput } from "../engine.ts";
 import { runStructuralRecon } from "../recon.ts";
+import { loadCachedCatalogSync, loadRunnerUserConfigSync } from "../runners/catalog.ts";
+import { type SyncSeatDefaults, resolveSyncSeatDefaults } from "../runners/planner.ts";
 import { hasTerminalControls, sanitizeLine, sanitizeLinePreserveSpaces } from "../sanitize.ts";
 import type { FactoryMode, LaunchInference, LaunchSeed, ReconResult } from "../types.ts";
 
@@ -213,14 +215,22 @@ function planSummary(
 		.join(" · ");
 }
 
-export function inferLaunchPlan(recon: ReconResult, seed: LaunchSeed = {}, cwd: string = recon.root): LaunchInference {
+export function inferLaunchPlan(
+	recon: ReconResult,
+	seed: LaunchSeed = {},
+	cwd: string = recon.root,
+	seatDefaults?: SyncSeatDefaults,
+): LaunchInference {
 	const touched = recon.dirtyPaths.length ? recon.dirtyPaths : recon.changedPaths;
 	const mode: FactoryMode = seed.mode ?? "review_only";
 	const lenses = seed.lenses && seed.lenses.length ? [...seed.lenses] : inferLenses(touched);
 	const checkCommand = seed.checkCommand?.trim() ? seed.checkCommand : inferCheckCommand(cwd, recon.isGit ? recon.root : undefined);
 	const owns = seed.owns && seed.owns.length ? [...seed.owns] : inferOwns(touched);
+	const displayBuilder =
+		seed.builderModel ??
+		(seatDefaults && seatDefaults.builderModel !== DEFAULT_BUILDER_MODEL ? seatDefaults.builderModel : undefined);
 	const summary = planSummary(
-		{ mode, lenses, owns, checkCommand, builderModel: seed.builderModel, unanchored: seed.unanchored, challenger: seed.challenger, showMe: seed.showMe },
+		{ mode, lenses, owns, checkCommand, builderModel: displayBuilder, unanchored: seed.unanchored, challenger: seed.challenger, showMe: seed.showMe },
 		recon,
 	);
 	return { mode, lenses, checkCommand, owns, fileCount: touched.length, summary };
@@ -259,6 +269,11 @@ export interface AlignOptions {
 	signal?: AbortSignal;
 	/** Recon override (tests / callers that already ran recon). */
 	recon?: ReconResult;
+	/** Optional overrides for cached catalog / trusted user config paths (zero subprocesses). */
+	runnersConfigPath?: string;
+	catalogPath?: string;
+	/** Optional pre-resolved sync seat defaults (tests). */
+	seatDefaults?: SyncSeatDefaults;
 }
 
 export type AlignResult =
@@ -270,11 +285,16 @@ export const UNAVAILABLE_REASON = "Interactive TUI required for launch alignment
 const DEFAULT_REVIEW_TASK = "Review the current changes (dirty working tree, or HEAD~1..HEAD when clean) for blocking P0/P1 issues.";
 
 /** Banner shown in the guided select; every line is terminal-sanitised (untrusted LLM/repo text). */
-export function bannerTitle(inf: LaunchInference, seed: LaunchSeed): string {
+export function bannerTitle(inf: LaunchInference, seed: LaunchSeed, warnings?: readonly string[]): string {
 	const lines = [`Π pi-factory · ${inf.summary}`];
 	if (seed.estimatedTax) lines.push(`Coordination tax: ${seed.estimatedTax}`);
 	if (seed.reason) lines.push(`Why: ${seed.reason}`);
 	if (seed.task?.trim()) lines.push(`Task: ${seed.task}`);
+	if (warnings && warnings.length > 0) {
+		for (const w of warnings.slice(0, 2)) {
+			lines.push(`Warning: ${w}`);
+		}
+	}
 	return lines.map((l, i) => (i === 0 ? sanitizeLinePreserveSpaces(l) : sanitizeLine(l, 200))).join("\n");
 }
 
@@ -295,7 +315,13 @@ export async function alignAndBuildRunInput(ctx: LauncherContext, opts: AlignOpt
 	if (bad.length) return { kind: "solo", reason: `rejected: ${bad.join(", ")} contain terminal control characters` };
 	const recon = opts.recon ?? (await runStructuralRecon({ cwd: ctx.cwd }));
 	if (signal?.aborted) return cancelled;
-	const inferred = inferLaunchPlan(recon, seed, ctx.cwd);
+	const seatDefaults =
+		opts.seatDefaults ??
+		resolveSyncSeatDefaults(
+			loadRunnerUserConfigSync(opts.runnersConfigPath),
+			loadCachedCatalogSync(opts.catalogPath),
+		);
+	const inferred = inferLaunchPlan(recon, seed, ctx.cwd, seatDefaults);
 	const dialog = { signal };
 
 	try {
@@ -310,7 +336,7 @@ export async function alignAndBuildRunInput(ctx: LauncherContext, opts: AlignOpt
 			let challenger = Boolean(seed.challenger);
 			let showMe = Boolean(seed.showMe);
 
-			const choice = await ctx.ui.select(bannerTitle(inferred, seed), [...LAUNCHER_OPTIONS], dialog);
+			const choice = await ctx.ui.select(bannerTitle(inferred, seed, seatDefaults.warnings), [...LAUNCHER_OPTIONS], dialog);
 			if (choice === undefined) return cancelled;
 			if (choice === SOLO_OPTION) return { kind: "solo", reason: "user chose Stay Solo" } as const;
 			if (!(LAUNCHER_OPTIONS as readonly string[]).includes(choice)) return cancelled;

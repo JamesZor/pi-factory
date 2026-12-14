@@ -52,7 +52,9 @@ import {
 import { runStructuralRecon } from "./recon.ts";
 import { syncRepoTracker } from "./tracker.ts";
 import { parseCliModel } from "./runners/external-cli.ts";
+import { appendSeatMetric } from "./runners/metrics.ts";
 import { DEFAULT_BUILDER_THINKING } from "./runners/pi-rpc.ts";
+import { RunnerRegistry } from "./runners/registry.ts";
 import { RunStore, newRunId, writeFileAtomic } from "./store.ts";
 import { type ShowMeServer, type ShowMeServerOptions, startShowMeServer } from "./ui/html-server.ts";
 import type {
@@ -67,10 +69,12 @@ import type {
 	LaneSpec,
 	LaneState,
 	LensSpec,
+	ModelMetricEvent,
 	NeedsYouReason,
 	ParsedVerdict,
 	RunPacket,
 	RunnerResult,
+	RunnerStatus,
 	RunnerTelemetry,
 	SeatState,
 	Severity,
@@ -162,7 +166,14 @@ function swapCandidates(lens: LensSpec): string[] {
 		: [DEFAULT_CORRECTNESS_MODEL, ANTHROPIC_FALLBACK_MODEL, DEFAULT_SECURITY_MODEL];
 }
 
-function independentProviders(a: string, b: string): boolean {
+export class CrossFamilyConflictError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "CrossFamilyConflictError";
+	}
+}
+
+export function independentProviders(a: string, b: string): boolean {
 	const ca = parseCliModel(a);
 	const cb = parseCliModel(b);
 	if (ca && cb && ca.backend === cb.backend) {
@@ -177,8 +188,14 @@ function independentProviders(a: string, b: string): boolean {
 /**
  * Resolve lenses and, in build_review, enforce `reviewer.family !== builder.family`
  * (e.g. an openai builder auto-swaps the correctness lens to `cpro/claude-opus-5-5`).
+ * Fails closed (`CrossFamilyConflictError`) when no independent swap candidate exists.
  */
-export function resolveLenses(mode: FactoryMode, builderModel: string, inputs?: Array<string | LensSpec>): LensSpec[] {
+export function resolveLenses(
+	mode: FactoryMode,
+	builderModel: string,
+	inputs?: Array<string | LensSpec>,
+	swapPool?: readonly string[],
+): LensSpec[] {
 	const raw = inputs && inputs.length > 0 ? inputs.map(parseLens) : [{ name: "correctness", model: DEFAULT_CORRECTNESS_MODEL }];
 	if (mode !== "build_review") return raw;
 	const bf = providerFamily(builderModel);
@@ -191,11 +208,17 @@ export function resolveLenses(mode: FactoryMode, builderModel: string, inputs?: 
 		// Independence is only verified when both families are known, differ, and providers/pinned-CLI-families differ.
 		const independent = lf !== "unknown" && lf !== bf && independentProviders(builderModel, lens.model);
 		if (independent) return lens;
-		const replacement = swapCandidates(lens).find((m) => {
+		const candidates = swapPool ?? swapCandidates(lens);
+		const replacement = candidates.find((m) => {
 			const f = providerFamily(m);
 			return f !== "unknown" && f !== bf && independentProviders(builderModel, m);
 		});
-		return replacement ? { name: lens.name, model: replacement, swappedFrom: lens.model } : lens;
+		if (!replacement) {
+			throw new CrossFamilyConflictError(
+				`build_review lens "${lens.name}" (${lens.model}) collides with builder "${builderModel}" (${bf}) and no independent cross-family swap candidate is available`,
+			);
+		}
+		return { name: lens.name, model: replacement, swappedFrom: lens.model };
 	});
 }
 
@@ -493,6 +516,10 @@ export interface FactoryEngineOptions {
 	now?: () => number;
 	showMeOptions?: ShowMeServerOptions;
 	onShowMeServer?: (server: ShowMeServer) => void;
+	/** Override path for advisory seat metrics JSONL (tests). */
+	metricsPath?: string;
+	/** Record per-seat advisory metrics on settlement (default `false` when omitted so unit tests never write to `~/.pi/agent/`). */
+	recordMetrics?: boolean;
 }
 
 class Halt extends Error {
@@ -570,6 +597,32 @@ function shortModel(model: string): string {
 	return id.replace(/^claude-/, "").replace(/:.*$/, "");
 }
 
+/** Per-seat telemetry accumulator for post-settlement `ModelMetricEvent` recording. */
+interface SeatMetricTrack {
+	lastStatus?: RunnerStatus;
+	parseError?: boolean;
+	dirtyMutation?: boolean;
+	quotaPaused?: boolean;
+	durationMs: number;
+	gatePassedFirstRound?: boolean;
+	repairRounds: number;
+	verdict?: Verdict;
+	blockingFindings?: number;
+}
+
+function inferRunnerIdForMetric(runner: AgentRunner, model: string): string {
+	if (runner instanceof RunnerRegistry) {
+		try {
+			return runner.resolve(model).id;
+		} catch {
+			// fall through
+		}
+	}
+	const cli = parseCliModel(model);
+	if (cli) return `cli:${cli.backend}`;
+	return "pi";
+}
+
 export class FactoryEngine {
 	readonly state: FactoryState;
 	readonly packet: RunPacket;
@@ -590,6 +643,7 @@ export class FactoryEngine {
 	private readonly laneCtxs: LaneCtx[] = [];
 	private readonly trackDir?: string;
 	private readonly resumeLanes: Record<string, { worktreePath: string; sessionFile?: string }>;
+	private readonly seatMetrics = new Map<string, SeatMetricTrack>();
 
 	constructor(opts: FactoryEngineOptions, input: FactoryRunInput) {
 		this.opts = opts;
@@ -768,7 +822,92 @@ export class FactoryEngine {
 		};
 	}
 
+	private trackSeat(seatId: string): SeatMetricTrack {
+		let tr = this.seatMetrics.get(seatId);
+		if (!tr) {
+			tr = { durationMs: 0, repairRounds: 0 };
+			this.seatMetrics.set(seatId, tr);
+		}
+		return tr;
+	}
+
+	private recordSeatRun(seatId: string, r: RunnerResult, elapsedMs: number): void {
+		const tr = this.trackSeat(seatId);
+		tr.lastStatus = r.status;
+		if (r.status === "quota_paused") tr.quotaPaused = true;
+		if (Number.isFinite(elapsedMs) && elapsedMs >= 0) tr.durationMs += elapsedMs;
+	}
+
+	private shouldRecordMetrics(): boolean {
+		if (this.opts.recordMetrics === false) return false;
+		return this.opts.recordMetrics === true || typeof this.opts.metricsPath === "string";
+	}
+
+	private recordSettlementMetrics(): void {
+		if (!this.shouldRecordMetrics()) return;
+		const timestamp = new Date(this.now()).toISOString();
+		const council = this.state.council;
+		const councilCount = council?.rankings.length ?? 0;
+		const bordaMax = councilCount > 1 ? councilCount * (councilCount - 1) : undefined;
+		const rankBySeatId = new Map(council?.rankings.map((r) => [r.seatId, r]) ?? []);
+
+		for (const seat of this.state.seats) {
+			if (seat.role === "recon" || seat.role === "gate") continue;
+			const tr = this.seatMetrics.get(seat.id);
+			if (!tr && seat.startedAt === undefined) continue;
+			const fallbackDuration =
+				seat.startedAt !== undefined ? Math.max(0, (seat.endedAt ?? this.now()) - seat.startedAt) : 0;
+			const durationMs = tr && tr.durationMs > 0 ? tr.durationMs : fallbackDuration;
+			const status: RunnerStatus =
+				tr?.lastStatus ??
+				(this.state.status === "aborted" ? "aborted" : seat.status === "done" ? "ok" : "error");
+
+			const event: ModelMetricEvent = {
+				timestamp,
+				runId: this.state.runId,
+				model: seat.model,
+				runnerId: inferRunnerIdForMetric(this.opts.runner, seat.model),
+				family: seat.family,
+				role: seat.role,
+				status,
+				durationMs,
+				turns: seat.turn,
+				totalTokens: seat.totalTokens,
+				cost: seat.cost,
+			};
+
+			if (tr?.parseError) event.parseError = true;
+			if (tr?.dirtyMutation) event.dirtyMutation = true;
+			if (tr?.quotaPaused || status === "quota_paused") event.quotaPaused = true;
+			if (seat.role === "builder") {
+				if (tr?.gatePassedFirstRound !== undefined) event.gatePassedFirstRound = tr.gatePassedFirstRound;
+				event.repairRounds = tr?.repairRounds ?? 0;
+			}
+			if (seat.role === "reviewer") {
+				if (tr?.verdict ?? seat.verdict) event.verdict = tr?.verdict ?? seat.verdict;
+				if (tr?.blockingFindings !== undefined) event.blockingFindings = tr.blockingFindings;
+			}
+			if (seat.role === "council" && council) {
+				const rk = rankBySeatId.get(seat.id);
+				if (rk) {
+					event.bordaPts = rk.bordaScore;
+					if (bordaMax !== undefined) event.bordaMax = bordaMax;
+					event.firstPlace = rk.rank === 1 && !council.tiedTop;
+				}
+			}
+
+			try {
+				appendSeatMetric(event, { metricsPath: this.opts.metricsPath });
+			} catch {
+				// metrics recording must never fail a run
+			}
+		}
+	}
+
 	private classifyRunner(seat: SeatState, r: RunnerResult): void {
+		const tr = this.trackSeat(seat.id);
+		tr.lastStatus = r.status;
+		if (r.status === "quota_paused") tr.quotaPaused = true;
 		if (r.status === "ok") return;
 		seat.status = r.status === "aborted" ? "failed" : "needs_you";
 		seat.endedAt = this.now();
@@ -925,6 +1064,7 @@ export class FactoryEngine {
 				this.emit("tracker_error", { error: (err as Error)?.message ?? String(err) });
 			}
 		}
+		this.recordSettlementMetrics();
 		const result = this.result();
 		this.emit("run_end", { status: result.status, verdict: result.verdict, reason: result.needsYouReason, rounds: result.rounds, isolation: result.isolation, worktreePath: result.worktreePath });
 		return result;
@@ -1054,6 +1194,7 @@ export class FactoryEngine {
 			const guard1 = await verifyWorkingTreeUnchanged(cwd, beforePropose);
 			if (!guard1.ok) {
 				for (const s of seats) {
+					this.trackSeat(s.id).dirtyMutation = true;
 					s.status = "needs_you";
 					s.epistemic = "Council · DIRTY_MUTATION";
 					s.endedAt = this.now();
@@ -1066,8 +1207,10 @@ export class FactoryEngine {
 		const rawProposals: string[] = [];
 		propResults.forEach((r, i) => {
 			const s = seats[i]!;
+			this.recordSeatRun(s.id, r, s.startedAt !== undefined ? Math.max(0, this.now() - s.startedAt) : 0);
 			this.classifyRunner(s, r);
 			if (!r.text.trim()) {
+				this.trackSeat(s.id).parseError = true;
 				s.status = "needs_you";
 				s.epistemic = "Propose · empty";
 				s.endedAt = this.now();
@@ -1116,6 +1259,7 @@ export class FactoryEngine {
 			s.epistemic = "Critique · running";
 		}
 		this.emit("council_critique_start", { labels: anonymized.map((a) => a.label) });
+		const critStartedAt = this.now();
 		const critResults = await Promise.all(
 			seats.map((s, i) =>
 				this.opts.runner.run({
@@ -1136,6 +1280,7 @@ export class FactoryEngine {
 			const guard2 = await verifyWorkingTreeUnchanged(cwd, beforeCritique);
 			if (!guard2.ok) {
 				for (const s of seats) {
+					this.trackSeat(s.id).dirtyMutation = true;
 					s.status = "needs_you";
 					s.epistemic = "Council · DIRTY_MUTATION";
 					s.endedAt = this.now();
@@ -1150,6 +1295,7 @@ export class FactoryEngine {
 		let badSeat: { seat: SeatState; detail: string } | undefined;
 		critResults.forEach((r, i) => {
 			const s = seats[i]!;
+			this.recordSeatRun(s.id, r, Math.max(0, this.now() - critStartedAt));
 			this.classifyRunner(s, r);
 			try {
 				this.store.appendEvent("council_ballot_output", { seat: s.id, label: s.label, model: s.model, text: r.text });
@@ -1159,6 +1305,7 @@ export class FactoryEngine {
 			const parsed = parseCouncilBallot(r.text, expectedLabels);
 			s.endedAt = this.now();
 			if (!parsed.ok) {
+				this.trackSeat(s.id).parseError = true;
 				s.status = "needs_you";
 				s.activity = "invalid ballot";
 				s.epistemic = "Critique · parse error";
@@ -1279,6 +1426,7 @@ export class FactoryEngine {
 			builder.sessionFile = br.sessionFile;
 			this.state.builderSessionFile = br.sessionFile;
 		}
+		this.recordSeatRun(builder.id, br, builder.startedAt !== undefined ? Math.max(0, this.now() - builder.startedAt) : 0);
 		this.classifyRunner(builder, br);
 		builder.status = "done";
 		builder.endedAt = this.now();
@@ -1288,6 +1436,7 @@ export class FactoryEngine {
 		this.checkAbort();
 
 		let gate = await this.gate(baselineDigest, 1);
+		this.trackSeat(builder.id).gatePassedFirstRound = gate.ok;
 		let ledger: Finding[] = [];
 		let prevReviewedTree: string | undefined;
 
@@ -1563,6 +1712,7 @@ export class FactoryEngine {
 			builder.sessionFile = br.sessionFile;
 			ls.builderSessionFile = br.sessionFile;
 		}
+		this.recordSeatRun(builder.id, br, builder.startedAt !== undefined ? Math.max(0, this.now() - builder.startedAt) : 0);
 		this.classifyRunner(builder, br);
 		builder.status = "done";
 		builder.endedAt = this.now();
@@ -1572,6 +1722,7 @@ export class FactoryEngine {
 		halt();
 
 		let gate = await this.laneGate(lc, baseline, 1, signal);
+		this.trackSeat(builder.id).gatePassedFirstRound = gate.ok;
 		let ledger: Finding[] = [];
 		let prevTree: string | undefined;
 		let withNotes = false;
@@ -1637,6 +1788,8 @@ export class FactoryEngine {
 				signal,
 				onTelemetry: this.telemetryInto(builder),
 			});
+			this.trackSeat(builder.id).repairRounds += 1;
+			this.recordSeatRun(builder.id, r, builder.startedAt !== undefined ? Math.max(0, this.now() - builder.startedAt) : 0);
 			this.classifyRunner(builder, r);
 			builder.status = "done";
 			builder.endedAt = this.now();
@@ -1722,6 +1875,7 @@ export class FactoryEngine {
 		const guard = await verifyWorkingTreeUnchanged(cwd, before);
 		if (!guard.ok) {
 			for (const s of reviewers) {
+				this.trackSeat(s.id).dirtyMutation = true;
 				s.status = "needs_you";
 				s.epistemic = "Audit · DIRTY_MUTATION";
 				s.endedAt = this.now();
@@ -1735,6 +1889,7 @@ export class FactoryEngine {
 		const notes: Finding[] = [];
 		results.forEach((r, i) => {
 			const s = reviewers[i]!;
+			this.recordSeatRun(s.id, r, s.startedAt !== undefined ? Math.max(0, this.now() - s.startedAt) : 0);
 			this.classifyRunner(s, r);
 			try {
 				this.store.appendEvent("reviewer_output", { lane: ls.id, round, seat: s.id, lens: s.lens, model: s.model, text: r.text });
@@ -1745,6 +1900,7 @@ export class FactoryEngine {
 			verdicts.push(v);
 			s.endedAt = this.now();
 			if (!v.ok) {
+				this.trackSeat(s.id).parseError = true;
 				s.status = "needs_you";
 				s.activity = "unparseable verdict";
 				s.epistemic = "Audit · parse error";
@@ -1755,6 +1911,9 @@ export class FactoryEngine {
 			const lens = lc.lenses[i]!.name;
 			const b = v.findings.filter(isBlocking).map((f) => ({ ...f, lens }));
 			const n = v.findings.filter((f) => !isBlocking(f)).map((f) => ({ ...f, lens }));
+			const tr = this.trackSeat(s.id);
+			tr.verdict = v.verdict;
+			tr.blockingFindings = (tr.blockingFindings ?? 0) + b.length;
 			blocking.push(...b);
 			notes.push(...n);
 			s.activity = v.overridden ? `${v.rawVerdict} → ${v.verdict}` : v.verdict;
@@ -1980,6 +2139,8 @@ export class FactoryEngine {
 			signal: this.controller.signal,
 			onTelemetry: this.telemetryInto(builder),
 		});
+		this.trackSeat(builder.id).repairRounds += 1;
+		this.recordSeatRun(builder.id, r, builder.startedAt !== undefined ? Math.max(0, this.now() - builder.startedAt) : 0);
 		this.classifyRunner(builder, r);
 		builder.status = "done";
 		builder.endedAt = this.now();
@@ -2025,6 +2186,7 @@ export class FactoryEngine {
 		const guard = await verifyWorkingTreeUnchanged(cwd, before);
 		if (!guard.ok) {
 			for (const s of reviewers) {
+				this.trackSeat(s.id).dirtyMutation = true;
 				s.status = "needs_you";
 				s.epistemic = "Audit · DIRTY_MUTATION";
 				s.endedAt = this.now();
@@ -2038,6 +2200,7 @@ export class FactoryEngine {
 		const notes: Finding[] = [];
 		results.forEach((r, i) => {
 			const s = reviewers[i];
+			this.recordSeatRun(s.id, r, s.startedAt !== undefined ? Math.max(0, this.now() - s.startedAt) : 0);
 			this.classifyRunner(s, r);
 			try {
 				this.store.appendEvent("reviewer_output", { round, seat: s.id, lens: s.lens, model: s.model, text: r.text });
@@ -2048,6 +2211,7 @@ export class FactoryEngine {
 			verdicts.push(v);
 			s.endedAt = this.now();
 			if (!v.ok) {
+				this.trackSeat(s.id).parseError = true;
 				s.status = "needs_you";
 				s.activity = "unparseable verdict";
 				s.epistemic = "Audit · parse error";
@@ -2057,6 +2221,9 @@ export class FactoryEngine {
 			s.status = "done";
 			const b = v.findings.filter(isBlocking).map((f) => ({ ...f, lens: s.lens }));
 			const n = v.findings.filter((f) => !isBlocking(f)).map((f) => ({ ...f, lens: s.lens }));
+			const tr = this.trackSeat(s.id);
+			tr.verdict = v.verdict;
+			tr.blockingFindings = (tr.blockingFindings ?? 0) + b.length;
 			blocking.push(...b);
 			notes.push(...n);
 			s.activity = v.overridden ? `${v.rawVerdict} → ${v.verdict}` : v.verdict;

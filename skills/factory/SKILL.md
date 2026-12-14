@@ -68,8 +68,11 @@ receives both verbatim; a middle-manager rewrite is exactly the telephone game t
   `<dir>/STATE.md` + `<dir>/DECISIONS.md` inside the repo (path-confined; never during guarded phases).
 - **`factory_status`**: inspect, abort or clear the current run. Users can open the live D4:split overlay
   inspector with **Alt+Shift+W** or `/factory inspect` (tabs: telemetry/journal, findings/clashes, actions).
-- Users can launch directly with `/factory`, `/factory review [notes]`, `/factory build [notes]`, `/factory council [question]`, `/factory lanes`, `/factory inspect`.
-- External CLI fallback (`ExternalCliRunner`): any seat (`builderModel`, `lenses`, `councilSeats`) accepts `cli:claude[/<model>]` or `cli:agy[/<model>]` when a Pi provider hits 5-hour quota or OAuth expiry.
+- **`factory_runners`** (read-only): inspect runner health, auth readiness, live quota windows, active cooldowns,
+  cached models (`action: "status"`, optional `forceRefresh`), refresh the model catalog (`action: "sync"`), or
+  view folded advisory per-model scorecards (`action: "metrics"`, optional `role`).
+- Users can launch directly with `/factory`, `/factory review [notes]`, `/factory build [notes]`, `/factory council [question]`, `/factory lanes`, `/factory inspect`, `/factory runners [status|sync|metrics [role]|note <model> [--avoid <r1,r2>] [--clear] [text]]` (human notes and `avoidRoles` are edited only via `/factory runners note`).
+- External CLI fallback (`RunnerRegistry`): any seat (`builderModel`, `lenses`, `councilSeats`) accepts `cli:claude[/<model>]` or `cli:agy[/<model>]`, and configured role defaults auto-fallback across healthy cross-family candidates before launch.
 
 ## After a run
 

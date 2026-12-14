@@ -14,7 +14,8 @@
 
 import { createHash } from "node:crypto";
 
-import { providerFamily } from "./engine.ts";
+import { independentProviders, providerFamily } from "./engine.ts";
+import { parseCliModel } from "./runners/external-cli.ts";
 import { sanitizeLine } from "./sanitize.ts";
 import type { CouncilClash, CouncilRankEntry, CouncilSynthesis, Family, LensSpec, RunPacket } from "./types.ts";
 
@@ -49,29 +50,90 @@ export function parseCouncilSeat(input: string | LensSpec, index: number): LensS
 }
 
 /**
+ * Validate cross-family independence across a council seat list:
+ *  - every seat must have a known family (`anthropic` | `openai` | `google`),
+ *  - when multiple seats share `cli:agy`, every `cli:agy` seat must pin an explicit model slug,
+ *  - at least one pair of seats must satisfy full cross-family + provider independence (`independentProviders`).
+ */
+export function validateCouncilIndependence(
+	models: readonly string[],
+): { ok: true } | { ok: false; reason: string } {
+	const families = new Set<Family>();
+	const agySeats: Array<{ model: string; pinned?: string }> = [];
+	for (const m of models) {
+		const fam = providerFamily(m);
+		if (fam === "unknown") {
+			return {
+				ok: false,
+				reason: `uses model "${m}" of unknown family; explicit anthropic/openai/google models are required`,
+			};
+		}
+		families.add(fam);
+		const cli = parseCliModel(m);
+		if (cli?.backend === "agy") {
+			agySeats.push({ model: m, pinned: cli.model });
+		}
+	}
+	if (agySeats.length >= 2 && agySeats.some((s) => !s.pinned)) {
+		return {
+			ok: false,
+			reason:
+				'when multiple council seats share cli:agy, every cli:agy seat must pin an explicit cross-family model slug (bare "cli:agy" does not pin its execution model)',
+		};
+	}
+	let hasIndependentPair = false;
+	for (let i = 0; i < models.length && !hasIndependentPair; i++) {
+		for (let j = i + 1; j < models.length; j++) {
+			const a = models[i]!;
+			const b = models[j]!;
+			if (providerFamily(a) !== providerFamily(b) && independentProviders(a, b)) {
+				hasIndependentPair = true;
+				break;
+			}
+		}
+	}
+	if (!hasIndependentPair) {
+		return {
+			ok: false,
+			reason: `council requires at least 2 distinct model families for independent judgement (got only ${[...families].join(", ")})`,
+		};
+	}
+	return { ok: true };
+}
+
+/**
  * Resolve council seats and enforce cross-family diversity:
  *  - 2..8 seats,
  *  - every seat belongs to a known family (`anthropic` | `openai` | `google`),
- *  - at least 2 distinct families participate.
+ *  - shared `cli:agy` seats must pin explicit cross-family model slugs,
+ *  - at least 2 distinct independent families participate.
  */
-export function resolveCouncilSeats(inputs?: Array<string | LensSpec>, challenger?: boolean): LensSpec[] {
-	const seats = inputs && inputs.length > 0 ? inputs.map((s, i) => parseCouncilSeat(s, i)) : DEFAULT_COUNCIL_SEATS.map((s) => ({ ...s }));
+export function resolveCouncilSeats(
+	inputs?: Array<string | LensSpec>,
+	challenger?: boolean,
+	defaults?: readonly LensSpec[],
+): LensSpec[] {
+	const seats =
+		inputs && inputs.length > 0
+			? inputs.map((s, i) => parseCouncilSeat(s, i))
+			: defaults && defaults.length > 0
+				? defaults.map((s) => ({ ...s }))
+				: DEFAULT_COUNCIL_SEATS.map((s) => ({ ...s }));
 	if (challenger && !seats.some((s) => s.name.toLowerCase() === "challenger")) {
 		seats.push({ ...CHALLENGER_SEAT });
 	}
 	if (seats.length < 2) throw new CouncilConfigError(`council requires at least 2 seats (got ${seats.length})`);
 	if (seats.length > PROPOSAL_LABELS.length) throw new CouncilConfigError(`council supports at most ${PROPOSAL_LABELS.length} seats (got ${seats.length})`);
-	const families = new Set<Family>();
 	for (const s of seats) {
 		if (!s.model) throw new CouncilConfigError(`council seat "${s.name}" has an empty model`);
 		const fam = providerFamily(s.model);
 		if (fam === "unknown") {
 			throw new CouncilConfigError(`council seat "${s.name}" uses model "${s.model}" of unknown family; explicit anthropic/openai/google models are required`);
 		}
-		families.add(fam);
 	}
-	if (families.size < 2) {
-		throw new CouncilConfigError(`council requires at least 2 distinct model families for independent judgement (got only ${[...families].join(", ")})`);
+	const indep = validateCouncilIndependence(seats.map((s) => s.model));
+	if (!indep.ok) {
+		throw new CouncilConfigError(indep.reason);
 	}
 	return seats;
 }

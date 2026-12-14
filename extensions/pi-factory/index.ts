@@ -22,9 +22,31 @@ import type { TUI } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 
 import { FactoryEngine, type FactoryRunInput, summarizeState } from "./engine.ts";
-import { CompositeRunner } from "./runners/external-cli.ts";
+import {
+	type ModelCatalog,
+	isValidModelRef,
+	loadCachedCatalogSync,
+	loadRunnerUserConfigSync,
+	saveModelNote,
+	syncCatalog,
+} from "./runners/catalog.ts";
+import { formatScorecardTable, loadSeatMetricsSync, summarizeModelMetrics } from "./runners/metrics.ts";
+import { type PlannedRun, createDefaultRunnerRegistry, planSeats } from "./runners/planner.ts";
+import { type CooldownRecord, RunnerRegistry } from "./runners/registry.ts";
 import { signalGroup } from "./runners/pi-rpc.ts";
-import { SURFACE_MODES, type AgentRunner, type FactoryMode, type FactoryResult, type FactoryState, type LaunchSeed, type SurfaceMode, type WidgetView } from "./types.ts";
+import {
+	SURFACE_MODES,
+	type AgentRunner,
+	type FactoryMode,
+	type FactoryResult,
+	type FactoryState,
+	type LaunchSeed,
+	type QuotaReport,
+	type RunnerUserConfig,
+	type SeatRole,
+	type SurfaceMode,
+	type WidgetView,
+} from "./types.ts";
 import { RunStore } from "./store.ts";
 import { sanitizeLine, sanitizeText } from "./sanitize.ts";
 import type { ShowMeServer } from "./ui/html-server.ts";
@@ -85,6 +107,12 @@ export interface PiFactoryOptions {
 	/** Override the agent runner (tests). */
 	runner?: AgentRunner;
 	runsRoot?: string;
+	/** Optional overrides for user catalog, runner config, and metrics JSONL paths (tests). */
+	catalogPath?: string;
+	runnersConfigPath?: string;
+	metricsPath?: string;
+	/** Optional injectable clock (tests). */
+	now?: () => number;
 }
 
 const RunParams = Type.Object({
@@ -166,6 +194,129 @@ const StatusParams = Type.Object({
 	runId: Type.Optional(Type.String()),
 });
 
+const RunnersParams = Type.Object({
+	action: Type.Optional(
+		StringEnum(["status", "sync", "metrics"] as const, {
+			description:
+				"status (default): live runner health, quota windows, auth readiness, cooldowns, models & notes. sync: refresh model catalog across all runners. metrics: folded per-model advisory scorecards.",
+		}),
+	),
+	role: Type.Optional(
+		StringEnum(["recon", "builder", "gate", "reviewer", "council"] as const, {
+			description: "metrics: optional role filter.",
+		}),
+	),
+	forceRefresh: Type.Optional(
+		Type.Boolean({ description: "status: bypass probe TTL cache and re-probe live runner health/quota." }),
+	),
+});
+
+const VALID_SEAT_ROLES = new Set<SeatRole>(["recon", "builder", "gate", "reviewer", "council"]);
+
+class LaunchBusyError extends Error {
+	constructor() {
+		super("busy");
+		this.name = "LaunchBusyError";
+	}
+}
+
+function formatRunnersStatusText(
+	reports: readonly QuotaReport[],
+	cooldowns: readonly CooldownRecord[],
+	catalog: ModelCatalog | undefined,
+	config: RunnerUserConfig,
+): string {
+	const lines: string[] = ["pi-factory runners status:"];
+	if (reports.length === 0) {
+		lines.push("- No RunnerRegistry active (custom runner injected).");
+	} else {
+		for (const r of reports) {
+			const parts = [`auth=${r.authStatus}`];
+			if (r.cooldownUntil) parts.push(`cooldown=${r.cooldownUntil}`);
+			if (r.diagnostic) parts.push(`diag=${sanitizeLine(r.diagnostic, 120)}`);
+			lines.push(`- ${r.runnerId}: ${parts.join(" · ")}`);
+			if (r.providers && Object.keys(r.providers).length > 0) {
+				for (const [pk, pv] of Object.entries(r.providers)) {
+					const pParts = [`auth=${pv.authStatus}`];
+					if (pv.cooldownUntil) pParts.push(`cooldown=${pv.cooldownUntil}`);
+					if (pv.detail) pParts.push(sanitizeLine(pv.detail, 100));
+					lines.push(`  provider ${pk}: ${pParts.join(" · ")}`);
+				}
+			}
+			for (const w of r.windows) {
+				const pct = w.remainingPct !== undefined ? `${w.remainingPct}%` : "?";
+				const scope = w.appliesTo?.length ? ` [${w.appliesTo.join(",")}]` : "";
+				const reset = w.resetsAt ? ` resets ${w.resetsAt}` : "";
+				lines.push(`  quota ${w.label || w.id || w.window}: ${pct} (${w.status})${scope}${reset}`);
+			}
+		}
+	}
+	if (cooldowns.length > 0) {
+		lines.push("Active cooldowns:");
+		for (const cd of cooldowns) {
+			lines.push(`- ${cd.key} until ${cd.untilIso}${cd.detail ? ` (${sanitizeLine(cd.detail, 80)})` : ""}`);
+		}
+	}
+	if (catalog) {
+		const active = catalog.models.filter((m) => m.status === "active");
+		const missing = catalog.models.filter((m) => m.status === "missing");
+		lines.push(`Catalog (${catalog.syncedAt}): ${active.length} active, ${missing.length} missing`);
+	} else {
+		lines.push("Catalog: not synced yet (run /factory runners sync)");
+	}
+	if (config.modelNotes && Object.keys(config.modelNotes).length > 0) {
+		lines.push("Model notes:");
+		for (const [m, n] of Object.entries(config.modelNotes)) {
+			const avoid = n.avoidRoles?.length ? ` [avoid:${n.avoidRoles.join(",")}]` : "";
+			const note = n.note ? ` ${sanitizeLine(n.note, 100)}` : "";
+			lines.push(`- ${m}${avoid}${note}`);
+		}
+	}
+	return lines.join("\n");
+}
+
+function parseRunnersNoteArgs(
+	rest: string,
+): { ok: true; model: string; clear: boolean; avoidRoles?: SeatRole[]; note?: string; inspectOnly: boolean } | { ok: false; error: string } {
+	const tokens = rest.trim().split(/\s+/).filter(Boolean);
+	if (tokens.length === 0) {
+		return { ok: false, error: "Usage: /factory runners note <model> [--avoid <r1,r2>] [--clear] [text]" };
+	}
+	const model = tokens[0]!;
+	if (!isValidModelRef(model)) {
+		return { ok: false, error: `Invalid model reference: ${sanitizeLine(model, 80)}` };
+	}
+	let clear = false;
+	let avoidRoles: SeatRole[] | undefined;
+	const noteWords: string[] = [];
+	for (let i = 1; i < tokens.length; i++) {
+		const tok = tokens[i]!;
+		if (tok === "--clear") {
+			clear = true;
+			continue;
+		}
+		if (tok === "--avoid" || tok.startsWith("--avoid=")) {
+			const rawVal = tok === "--avoid" ? tokens[++i] : tok.slice("--avoid=".length);
+			if (!rawVal) {
+				return { ok: false, error: "--avoid requires a comma-separated role list (recon,builder,gate,reviewer,council)" };
+			}
+			const parsed: SeatRole[] = [];
+			for (const r of rawVal.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean)) {
+				if (!VALID_SEAT_ROLES.has(r as SeatRole)) {
+					return { ok: false, error: `Unknown role "${sanitizeLine(r, 40)}" for --avoid (valid: recon, builder, gate, reviewer, council)` };
+				}
+				if (!parsed.includes(r as SeatRole)) parsed.push(r as SeatRole);
+			}
+			avoidRoles = parsed;
+			continue;
+		}
+		noteWords.push(tok);
+	}
+	const note = noteWords.length > 0 ? noteWords.join(" ") : undefined;
+	const inspectOnly = !clear && avoidRoles === undefined && note === undefined;
+	return { ok: true, model, clear, avoidRoles, note, inspectOnly };
+}
+
 export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = {}): void {
 	// Headless children spawned by pi-factory must never register pi-factory again (no recursion).
 	if (process.env.PI_FACTORY_CHILD === "1") return;
@@ -179,6 +330,8 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 	let state: FactoryState | undefined;
 	let lastResult: FactoryResult | undefined;
 	let engine: FactoryEngine | undefined;
+	/** Identity-scoped reservation token acquired synchronously BEFORE awaiting `planSeats` so stale preflights can never release a newer session's reservation. */
+	let activeLaunchToken: symbol | undefined;
 	let view: WidgetView = "drawer";
 	let surface: SurfaceMode = "topbar";
 	let installed = false;
@@ -198,12 +351,18 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 		children.add(child);
 		child.once("exit", () => children.delete(child));
 	};
-	const runner: AgentRunner =
-		options.runner ??
-		new CompositeRunner({
-			cliOptions: { onSpawn: onChildSpawn },
-			piOptions: { onSpawn: onChildSpawn },
-		});
+	const defaultRegistry = options.runner
+		? undefined
+		: createDefaultRunnerRegistry({
+				cliOptions: { onSpawn: onChildSpawn },
+				piOptions: { onSpawn: onChildSpawn },
+				registryOptions: options.now ? { now: options.now } : undefined,
+			});
+	const registry: RunnerRegistry | undefined =
+		options.runner instanceof RunnerRegistry ? options.runner : defaultRegistry;
+	const runner: AgentRunner = options.runner ?? defaultRegistry!;
+	const shouldRecordMetrics = !options.runner || Boolean(options.metricsPath);
+	const isBusy = () => Boolean(engine || activeLaunchToken !== undefined);
 
 	const hasUI = () => !disposed && !!ctxRef?.hasUI;
 
@@ -290,7 +449,7 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 	}
 
 	function clearWidget(): string {
-		if (engine && state?.status === "running") return "A run is active; use /factory abort first.";
+		if (isBusy() && (activeLaunchToken !== undefined || state?.status === "running")) return "A run is active; use /factory abort first.";
 		closeShowMe();
 		state = undefined;
 		lastResult = undefined;
@@ -439,7 +598,7 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 
 	function resumeRun(ctx: ExtensionContext, rest: string, builderOverride?: string, trackDirOverride?: string): string {
 		void ctx;
-		if (engine) return busyText();
+		if (isBusy()) return busyText();
 		const target = resumeTarget(builderOverride);
 		if ("error" in target) return target.error;
 		const resumeTask = rest.trim()
@@ -484,8 +643,9 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 	 * run cannot start in between and stale engines can never write state/widgets/messages.
 	 */
 	function startRun(input: FactoryRunInput): { engine: FactoryEngine; promise: Promise<FactoryResult>; isCurrent: () => boolean; finish: () => void } {
-		// Invariant: no engine (and so no child process) is ever created for a disposed session.
+		// Invariant: no engine (and so no child process) is ever created for a disposed session, and two engines never overlap.
 		if (disposed) throw new Error("session has ended; refusing to start a run");
+		if (engine) throw new LaunchBusyError();
 		closeShowMe();
 		const holder: { e?: FactoryEngine } = {};
 		const isCurrent = () => !disposed && holder.e !== undefined && engine === holder.e;
@@ -496,6 +656,9 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 					if (isCurrent()) onState(s);
 				},
 				runsRoot: options.runsRoot,
+				metricsPath: options.metricsPath,
+				recordMetrics: shouldRecordMetrics,
+				now: options.now,
 				onShowMeServer: (srv) => {
 					if (!isCurrent()) {
 						void srv.close();
@@ -563,13 +726,128 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 		);
 	}
 
-	function startedText(e: FactoryEngine): string {
+	/**
+	 * Reserve the busy slot synchronously BEFORE awaiting async seat pre-flight (`planSeats`),
+	 * then construct `FactoryEngine` synchronously with the resolved plan.
+	 * Skips live probes cleanly when a custom non-registry `options.runner` test double is injected.
+	 */
+	async function planAndStartRun(
+		input: FactoryRunInput,
+		signal?: AbortSignal,
+	): Promise<{ started: ReturnType<typeof startRun>; planned?: PlannedRun }> {
+		if (disposed) throw new Error("session has ended; refusing to start a run");
+		if (isBusy()) throw new LaunchBusyError();
+		const token = Symbol("launch");
+		activeLaunchToken = token;
+		const myEpoch = epoch;
+		const combined = signal ? AbortSignal.any([signal, sessionAbort.signal]) : sessionAbort.signal;
+		let resolvedInput = input;
+		let planned: PlannedRun | undefined;
+		try {
+			if (registry) {
+				const config = loadRunnerUserConfigSync(options.runnersConfigPath);
+				const catalog = loadCachedCatalogSync(options.catalogPath);
+				planned = await planSeats(input, {
+					registry,
+					config,
+					catalog,
+					probeOpts: { signal: combined },
+					now: options.now,
+				});
+				resolvedInput = planned.input;
+			}
+			if (disposed || epoch !== myEpoch || sessionAbort.signal.aborted || activeLaunchToken !== token) {
+				throw new Error("session has ended; refusing to start a run");
+			}
+			if (signal?.aborted) {
+				throw new Error("cancelled");
+			}
+			const started = startRun(resolvedInput);
+			return { started, planned };
+		} finally {
+			// Only release our own reservation; never clear a newer session's in-flight launch token.
+			if (activeLaunchToken === token) {
+				activeLaunchToken = undefined;
+			}
+		}
+	}
+
+	async function runRunnersStatus(
+		forceRefresh: boolean | undefined,
+		signal?: AbortSignal,
+	): Promise<{ text: string; details: Record<string, unknown> }> {
+		const combined = signal ? AbortSignal.any([signal, sessionAbort.signal]) : sessionAbort.signal;
+		const reports = registry ? await registry.probeAll({ forceRefresh: Boolean(forceRefresh), signal: combined }) : [];
+		const cooldowns = registry ? registry.getActiveCooldowns() : [];
+		const catalog = loadCachedCatalogSync(options.catalogPath);
+		const config = loadRunnerUserConfigSync(options.runnersConfigPath);
+		const scorecards = summarizeModelMetrics(loadSeatMetricsSync({ metricsPath: options.metricsPath }));
+		const text = formatRunnersStatusText(reports, cooldowns, catalog, config);
+		return {
+			text,
+			details: {
+				action: "status",
+				runners: reports,
+				cooldowns,
+				catalog: catalog ?? null,
+				models: catalog?.models ?? [],
+				config,
+				scorecards,
+			},
+		};
+	}
+
+	async function runRunnersSync(signal?: AbortSignal): Promise<{ text: string; details: Record<string, unknown> }> {
+		if (!registry) {
+			return {
+				text: "pi-factory runners sync: no RunnerRegistry active (custom runner injected).",
+				details: { action: "sync", error: "no_registry" },
+			};
+		}
+		const combined = signal ? AbortSignal.any([signal, sessionAbort.signal]) : sessionAbort.signal;
+		const res = await syncCatalog(registry, {
+			catalogPath: options.catalogPath,
+			configPath: options.runnersConfigPath,
+			probeOpts: { signal: combined },
+			now: options.now,
+		});
+		const lines = [
+			`pi-factory runners sync complete (${res.catalog.models.length} cataloged model(s)):`,
+			`- added: ${res.diff.added.length ? res.diff.added.join(", ") : "none"}`,
+			`- removed: ${res.diff.removed.length ? res.diff.removed.join(", ") : "none"}`,
+		];
+		if (res.diff.staleConfiguredModels.length > 0) {
+			lines.push(`- stale configured: ${res.diff.staleConfiguredModels.join(", ")}`);
+		}
+		return {
+			text: lines.join("\n"),
+			details: { action: "sync", catalog: res.catalog, diff: res.diff },
+		};
+	}
+
+	function runRunnersMetrics(role?: SeatRole): { text: string; details: Record<string, unknown> } {
+		const events = loadSeatMetricsSync({ metricsPath: options.metricsPath });
+		const scorecards = summarizeModelMetrics(events, role ? { role } : {});
+		const config = loadRunnerUserConfigSync(options.runnersConfigPath);
+		const header = role ? `pi-factory model metrics (role: ${role}):\n` : "pi-factory model metrics:\n";
+		const table = formatScorecardTable(scorecards, config.modelNotes);
+		return {
+			text: `${header}${table}`,
+			details: { action: "metrics", role: role ?? null, scorecards, modelNotes: config.modelNotes ?? {} },
+		};
+	}
+
+	function startedText(e: FactoryEngine, planned?: PlannedRun): string {
+		const subNote =
+			planned && planned.substitutions.length > 0
+				? ` Auto-substitutions: ${planned.substitutions.map((s) => `${s.seat}:${s.from}→${s.to} (${s.reason})`).join("; ")}.`
+				: "";
 		if (e.packet.mode === "council") {
 			const seats = (e.packet.councilSeats ?? []).map((s) => `${s.name}=${s.model}`).join(", ");
-			return `pi-factory run ${e.state.runId} started in the background (council; seats ${seats}). A summary message will arrive on completion; do not poll. Run dir: ${e.store.dir}`;
+			return `pi-factory run ${e.state.runId} started in the background (council; seats ${seats}).${subNote} A summary message will arrive on completion; do not poll. Run dir: ${e.store.dir}`;
 		}
 		const lenses = e.packet.lenses.map((l) => `${l.name}=${l.model}${l.swappedFrom ? ` (swapped from ${l.swappedFrom})` : ""}`).join(", ");
-		return `pi-factory run ${e.state.runId} started in the background (${e.packet.mode}; builder ${e.packet.mode === "build_review" ? e.packet.builderModel : "n/a"}; lenses ${lenses}). A summary message will arrive on completion; do not poll. Run dir: ${e.store.dir}`;
+		return `pi-factory run ${e.state.runId} started in the background (${e.packet.mode}; builder ${e.packet.mode === "build_review" ? e.packet.builderModel : "n/a"}; lenses ${lenses}).${subNote} A summary message will arrive on completion; do not poll. Run dir: ${e.store.dir}`;
 	}
 
 	function currentRunId(): string | undefined {
@@ -577,11 +855,14 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 	}
 
 	function busyText(): string {
+		if (activeLaunchToken !== undefined && !engine) {
+			return "A pi-factory run is currently starting (seat pre-flight in progress). Wait a moment or use /factory status.";
+		}
 		return `A pi-factory run (${engine?.state.runId ?? "?"}) is already active. Use /factory status or factory_status to inspect or abort it.`;
 	}
 
 	type LaunchOutcome =
-		| { kind: "launched"; engine: FactoryEngine }
+		| { kind: "launched"; engine: FactoryEngine; planned?: PlannedRun }
 		| { kind: "solo"; reason: string }
 		| { kind: "unavailable"; reason: string }
 		| { kind: "busy" }
@@ -594,13 +875,18 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 	 */
 	async function alignAndLaunch(ctx: ExtensionContext, seed: LaunchSeed, signal?: AbortSignal, trackDir?: string): Promise<LaunchOutcome> {
 		if (disposed) return { kind: "solo", reason: "session ended" };
-		if (engine) return { kind: "busy" };
+		if (isBusy()) return { kind: "busy" };
 		const myEpoch = epoch;
 		const combined = signal ? AbortSignal.any([signal, sessionAbort.signal]) : sessionAbort.signal;
 		const stale = () => disposed || epoch !== myEpoch || sessionAbort.signal.aborted;
 		let aligned: AlignResult;
 		try {
-			aligned = await alignAndBuildRunInput(ctx as unknown as LauncherContext, { seed, signal: combined });
+			aligned = await alignAndBuildRunInput(ctx as unknown as LauncherContext, {
+				seed,
+				signal: combined,
+				runnersConfigPath: options.runnersConfigPath,
+				catalogPath: options.catalogPath,
+			});
 		} catch (err) {
 			if (stale()) return { kind: "solo", reason: "session ended" };
 			return { kind: "error", error: (err as Error)?.message ?? String(err) };
@@ -609,22 +895,24 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 		if (aligned.kind !== "launch") return aligned;
 		if (signal?.aborted) return { kind: "solo", reason: "cancelled" };
 		// Another run may have started while the modal was open.
-		if (engine) return { kind: "busy" };
-		let started: ReturnType<typeof startRun>;
+		if (isBusy()) return { kind: "busy" };
+		let res: { started: ReturnType<typeof startRun>; planned?: PlannedRun };
 		try {
-			started = startRun(trackDir ? { ...aligned.input, trackDir } : aligned.input);
+			res = await planAndStartRun(trackDir ? { ...aligned.input, trackDir } : aligned.input, signal);
 		} catch (err) {
+			if (err instanceof LaunchBusyError) return { kind: "busy" };
+			if (stale()) return { kind: "solo", reason: "session ended" };
 			return { kind: "error", error: (err as Error)?.message ?? String(err) };
 		}
-		steerOnCompletion(started);
-		return { kind: "launched", engine: started.engine };
+		steerOnCompletion(res.started);
+		return { kind: "launched", engine: res.started.engine, planned: res.planned };
 	}
 
 	function notifyOutcome(ctx: ExtensionContext, out: LaunchOutcome): void {
 		if (disposed && out.kind === "solo") return; // never notify into a torn-down session
 		switch (out.kind) {
 			case "launched":
-				ctx.ui.notify(sanitizeText(startedText(out.engine)), "info");
+				ctx.ui.notify(sanitizeText(startedText(out.engine, out.planned)), "info");
 				return;
 			case "solo":
 				ctx.ui.notify(`pi-factory: staying solo (${sanitizeLine(out.reason)}).`, "info");
@@ -667,6 +955,7 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 			}
 		}
 		disposed = true;
+		activeLaunchToken = undefined;
 		ctxRef = undefined;
 		tuiRef = undefined;
 		installed = false;
@@ -713,10 +1002,10 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 		},
 	});
 
-	const COMMAND_COMPLETIONS = ["launch", "review", "build", "council", "lanes", "inspect", "resume", "status", "clear", "abort", ...SURFACE_MODES.map((m) => `surface ${m}`), ...V2_SUBCOMMANDS];
+	const COMMAND_COMPLETIONS = ["launch", "review", "build", "council", "lanes", "inspect", "resume", "runners", "status", "clear", "abort", ...SURFACE_MODES.map((m) => `surface ${m}`), ...V2_SUBCOMMANDS];
 
 	pi.registerCommand("factory", {
-		description: "pi-factory: launch | review [notes] | build [notes] | council [question] | lanes | inspect | resume [notes] | status | surface <mode> | clear | abort  (--track <dir> opts into repo tracker sync)",
+		description: "pi-factory: launch | review [notes] | build [notes] | council [question] | lanes | inspect | resume [notes] | runners [status|sync|metrics|note] | status | surface <mode> | clear | abort  (--track <dir> opts into repo tracker sync)",
 		getArgumentCompletions: (prefix) => {
 			const hits = COMMAND_COMPLETIONS.filter((o) => o.startsWith(prefix.trim()));
 			return hits.length ? hits.map((v) => ({ value: v, label: v })) : null;
@@ -732,7 +1021,7 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 					await inspect(ctx);
 					return;
 				case "lanes": {
-					if (engine) {
+					if (isBusy()) {
 						ctx.ui.notify(busyText(), "warning");
 						return;
 					}
@@ -765,12 +1054,78 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 				case "build":
 				case "council": {
 					const mode: FactoryMode = sub === "build" ? "build_review" : sub === "council" ? "council" : "review_only";
-					if (engine) {
+					if (isBusy()) {
 						ctx.ui.notify(busyText(), "warning");
 						return;
 					}
 					// Notes are passed VERBATIM; an empty build/council task is prompted for inside the launcher.
 					notifyOutcome(ctx, await alignAndLaunch(ctx, { mode, task: rest.trim() ? rest : undefined }, undefined, trackDir));
+					return;
+				}
+				case "runners": {
+					const { sub: rSub, payload: rRest } = parseFactoryArgs(rest);
+					const action = rSub.toLowerCase();
+					if (!action || action === "status") {
+						const force = /\B--(refresh|force)\b/.test(rRest);
+						const out = await runRunnersStatus(force);
+						ctx.ui.notify(sanitizeText(out.text), "info");
+						return;
+					}
+					if (action === "sync") {
+						const out = await runRunnersSync();
+						ctx.ui.notify(sanitizeText(out.text), "info");
+						return;
+					}
+					if (action === "metrics") {
+						const roleTok = rRest.trim().split(/\s+/).filter(Boolean)[0]?.toLowerCase();
+						if (roleTok && !VALID_SEAT_ROLES.has(roleTok as SeatRole)) {
+							ctx.ui.notify(`Unknown role "${sanitizeLine(roleTok, 40)}" (valid: recon, builder, gate, reviewer, council)`, "warning");
+							return;
+						}
+						const out = runRunnersMetrics(roleTok ? (roleTok as SeatRole) : undefined);
+						ctx.ui.notify(sanitizeText(out.text), "info");
+						return;
+					}
+					if (action === "note") {
+						const parsed = parseRunnersNoteArgs(rRest);
+						if (!parsed.ok) {
+							ctx.ui.notify(parsed.error, "warning");
+							return;
+						}
+						if (parsed.inspectOnly) {
+							const cfg = loadRunnerUserConfigSync(options.runnersConfigPath);
+							const existing = cfg.modelNotes?.[parsed.model];
+							if (!existing) {
+								ctx.ui.notify(`No note recorded for ${parsed.model}.`, "info");
+							} else {
+								const avoid = existing.avoidRoles?.length ? ` [avoid:${existing.avoidRoles.join(",")}]` : "";
+								const note = existing.note ? ` ${sanitizeLine(existing.note, 200)}` : "";
+								ctx.ui.notify(`${parsed.model}${avoid}${note}`, "info");
+							}
+							return;
+						}
+						try {
+							if (parsed.clear) {
+								saveModelNote(parsed.model, null, { configPath: options.runnersConfigPath });
+								ctx.ui.notify(`Cleared note for ${parsed.model}.`, "info");
+							} else {
+								const cfg = loadRunnerUserConfigSync(options.runnersConfigPath);
+								const prev = cfg.modelNotes?.[parsed.model];
+								const nextNote = {
+									avoidRoles: parsed.avoidRoles !== undefined ? parsed.avoidRoles : prev?.avoidRoles,
+									note: parsed.note !== undefined ? parsed.note : prev?.note,
+								};
+								saveModelNote(parsed.model, nextNote, { configPath: options.runnersConfigPath });
+								const avoidStr = nextNote.avoidRoles?.length ? ` [avoid:${nextNote.avoidRoles.join(",")}]` : "";
+								const noteStr = nextNote.note ? ` ${sanitizeLine(nextNote.note, 120)}` : "";
+								ctx.ui.notify(`Saved note for ${parsed.model}${avoidStr}${noteStr}`, "info");
+							}
+						} catch (err) {
+							ctx.ui.notify(`Failed to save model note: ${sanitizeLine((err as Error)?.message ?? String(err))}`, "error");
+						}
+						return;
+					}
+					ctx.ui.notify("Usage: /factory runners [status | sync | metrics [role] | note <model> [--avoid <r1,r2>] [--clear] [text]]", "warning");
 					return;
 				}
 				case "resume": {
@@ -803,7 +1158,7 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 						await v2.handleCommand(sub, rest, ctx);
 						return;
 					}
-					ctx.ui.notify(`Usage: /factory [launch|review [notes]|build [notes]|council [question]|lanes|inspect|resume [notes]|status|surface <mode>|clear|abort|${V2_SUBCOMMANDS.join("|")}] [--track <dir>]`, "warning");
+					ctx.ui.notify(`Usage: /factory [launch|review [notes]|build [notes]|council [question]|lanes|inspect|resume [notes]|runners|status|surface <mode>|clear|abort|${V2_SUBCOMMANDS.join("|")}] [--track <dir>]`, "warning");
 			}
 		},
 	});
@@ -817,10 +1172,10 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 		parameters: RunParams,
 		async execute(_id, params, signal, _onUpdate, ctx) {
 			ctxRef = ctx;
-			if (engine) {
+			if (isBusy()) {
 				return {
-					content: [{ type: "text", text: `A pi-factory run (${engine.state.runId}) is already active. Use factory_status to inspect or abort it.` }],
-					details: { error: "busy", runId: engine.state.runId },
+					content: [{ type: "text", text: busyText() }],
+					details: { error: "busy", runId: currentRunId() },
 				};
 			}
 			const input: FactoryRunInput = {
@@ -850,15 +1205,22 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 				challenger: params.challenger,
 				showMe: params.showMe,
 			};
-			let started: ReturnType<typeof startRun>;
+			let plannedRes: { started: ReturnType<typeof startRun>; planned?: PlannedRun };
 			try {
-				started = startRun(input);
+				plannedRes = await planAndStartRun(input, signal);
 			} catch (err) {
+				if (err instanceof LaunchBusyError) {
+					return {
+						content: [{ type: "text", text: busyText() }],
+						details: { error: "busy", runId: currentRunId() },
+					};
+				}
 				return {
 					content: [{ type: "text", text: `pi-factory failed to start: ${(err as Error).message}` }],
 					details: { error: (err as Error).message },
 				};
 			}
+			const { started, planned } = plannedRes;
 			const { engine: e, promise, finish } = started;
 			if (params.background === false) {
 				// Foreground: the tool call's AbortSignal aborts the run.
@@ -875,8 +1237,15 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 			}
 			steerOnCompletion(started);
 			return {
-				content: [{ type: "text", text: startedText(e) }],
-				details: { runId: e.state.runId, runDir: e.store.dir, background: true, lenses: e.packet.lenses },
+				content: [{ type: "text", text: startedText(e, planned) }],
+				details: {
+					runId: e.state.runId,
+					runDir: e.store.dir,
+					background: true,
+					lenses: e.packet.lenses,
+					substitutions: planned?.substitutions ?? [],
+					warnings: planned?.warnings ?? [],
+				},
 			};
 		},
 	});
@@ -896,8 +1265,8 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 					details: { decision: "solo", reason: params.reason },
 				};
 			}
-			if (engine) {
-				return { content: [{ type: "text", text: busyText() }], details: { decision: "busy", error: "busy", runId: engine.state.runId } };
+			if (isBusy()) {
+				return { content: [{ type: "text", text: busyText() }], details: { decision: "busy", error: "busy", runId: currentRunId() } };
 			}
 			const seed: LaunchSeed = {
 				mode: params.recommendedRecipe === "build_review" ? "build_review" : params.recommendedRecipe === "council" ? "council" : "review_only",
@@ -915,8 +1284,16 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 				case "launched": {
 					const e = out.engine;
 					return {
-						content: [{ type: "text", text: startedText(e) }],
-						details: { decision: "launched", runId: e.state.runId, runDir: e.store.dir, mode: e.packet.mode, lenses: e.packet.lenses },
+						content: [{ type: "text", text: startedText(e, out.planned) }],
+						details: {
+							decision: "launched",
+							runId: e.state.runId,
+							runDir: e.store.dir,
+							mode: e.packet.mode,
+							lenses: e.packet.lenses,
+							substitutions: out.planned?.substitutions ?? [],
+							warnings: out.planned?.warnings ?? [],
+						},
 					};
 				}
 				case "solo":
@@ -953,6 +1330,33 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 			else if (action === "clear") text = clearWidget();
 			else text = statusText();
 			return { content: [{ type: "text", text }], details: { action, state: state ?? null, result: lastResult ?? null } };
+		},
+	});
+
+	pi.registerTool({
+		name: "factory_runners",
+		label: "Factory Runners",
+		description:
+			"Read-only inspection of pi-factory runner backends (pi, cli:agy, cli:claude): live auth readiness, quota windows, active cooldowns, cached/synced model catalog, and advisory per-model scorecards/notes. Human notes and avoidRoles are modified only via /factory runners note.",
+		promptSnippet: "factory_runners: inspect runner health/quota/models, sync catalog, or view model metrics",
+		parameters: RunnersParams,
+		async execute(_id, params, signal, _onUpdate, ctx) {
+			ctxRef = ctx;
+			const action = params.action === "sync" || params.action === "metrics" ? params.action : "status";
+			if (action === "sync") {
+				const out = await runRunnersSync(signal);
+				return { content: [{ type: "text", text: sanitizeText(out.text) }], details: out.details };
+			}
+			if (action === "metrics") {
+				const role =
+					typeof params.role === "string" && VALID_SEAT_ROLES.has(params.role as SeatRole)
+						? (params.role as SeatRole)
+						: undefined;
+				const out = runRunnersMetrics(role);
+				return { content: [{ type: "text", text: sanitizeText(out.text) }], details: out.details };
+			}
+			const out = await runRunnersStatus(params.forceRefresh, signal);
+			return { content: [{ type: "text", text: sanitizeText(out.text) }], details: out.details };
 		},
 	});
 }
