@@ -17,9 +17,29 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import type { AgentRunner, RunOptions, RunnerResult, RunnerStatus, RunnerTelemetry } from "../types.ts";
+import type {
+	AuthStatus,
+	Family,
+	ModelInfo,
+	ProbeOptions,
+	ProviderQuotaStatus,
+	QuotaReport,
+	RegisteredRunner,
+	RunOptions,
+	RunnerResult,
+	RunnerStatus,
+	RunnerTelemetry,
+} from "../types.ts";
+import { DEFAULT_PROBE_TIMEOUT_MS, reservedNamespaceOf, sanitizeDiagnostic } from "./registry.ts";
 
 export const STDERR_TAIL_BYTES = 8 * 1024;
+const MAX_PROBE_STDOUT_BYTES = 4 * 1024 * 1024;
+const PROBE_KILL_GRACE_MS = 250;
+const PROBE_CONCURRENCY = 4;
+/** Default Pi providers probed by `checkQuota()` when neither `opts.target` nor `PiRpcRunnerOptions.providers` is set. */
+export const DEFAULT_PI_PROVIDERS = ["cpro", "openai-codex", "google-ai-ultra"] as const;
+const THINKING_SUFFIXES = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+const ANSI_ESCAPE_RE = /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
 /** Every headless child: no extension discovery (so pi-factory/host extensions never load recursively). */
 export const HEADLESS_ARGS = ["--no-extensions"];
 /** Default thinking effort for headless builders (`medium` avoids 2–5m/turn over-deliberation on scouting). */
@@ -53,6 +73,468 @@ export function resolvePiBin(explicit?: string): string {
 export function buildSpawnCommand(piBin: string, args: string[]): { command: string; argv: string[] } {
 	if (/\.(?:m?js)$/i.test(piBin)) return { command: process.execPath, argv: [piBin, "--mode", "rpc", ...args] };
 	return { command: piBin, argv: ["--mode", "rpc", ...args] };
+}
+
+/** `[command, argv]` for spawning `piBin` for non-RPC probe commands (`--list-models`, `auth check`). */
+export function buildProbeSpawnCommand(piBin: string, args: string[]): { command: string; argv: string[] } {
+	if (/\.(?:m?js)$/i.test(piBin)) return { command: process.execPath, argv: [piBin, ...args] };
+	return { command: piBin, argv: args };
+}
+
+/** Derive model family from a Pi provider and model slug. */
+export function derivePiModelFamily(provider: string, modelSlug: string): Family {
+	const p = provider.toLowerCase();
+	const id = modelSlug.toLowerCase();
+	if (/^(cpro|anthropic|claude)/.test(p)) return "anthropic";
+	if (/^(openai|codex|azure-openai)/.test(p)) return "openai";
+	if (/^(google|gemini|vertex)/.test(p)) return "google";
+	if (/claude|opus|sonnet|haiku/.test(id)) return "anthropic";
+	if (/^gpt|^o\d|codex/.test(id)) return "openai";
+	if (/gemini/.test(id)) return "google";
+	return "unknown";
+}
+
+/** Strip an optional trailing `:<thinking>` suffix from a Pi model reference. */
+export function stripThinkingSuffix(model: string): { base: string; thinking?: string } {
+	const colon = model.lastIndexOf(":");
+	if (colon > 0) {
+		const suffix = model.slice(colon + 1).toLowerCase();
+		if (THINKING_SUFFIXES.has(suffix)) {
+			return { base: model.slice(0, colon), thinking: suffix };
+		}
+	}
+	return { base: model };
+}
+
+/** Parse token counts with optional K/M/B units (e.g. `272K` -> `272000`, `1M` -> `1000000`). */
+export function parseTokenCount(raw: string | undefined): number | undefined {
+	if (!raw) return undefined;
+	const m = /^(\d+(?:,\d+)*(?:\.\d+)?)\s*([kmb])?$/i.exec(raw.trim());
+	if (!m) return undefined;
+	const base = Number(m[1].replace(/,/g, ""));
+	if (!Number.isFinite(base) || base <= 0) return undefined;
+	const unit = m[2]?.toLowerCase();
+	const mult = unit === "k" ? 1_000 : unit === "m" ? 1_000_000 : unit === "b" ? 1_000_000_000 : 1;
+	return Math.round(base * mult);
+}
+
+function parseYesNo(raw: string | undefined): boolean | undefined {
+	if (!raw) return undefined;
+	const lower = raw.trim().toLowerCase();
+	if (lower === "yes" || lower === "true" || lower === "y" || lower === "1" || lower === "✓") return true;
+	if (lower === "no" || lower === "false" || lower === "n" || lower === "0" || lower === "✗") return false;
+	return undefined;
+}
+
+function isPlaceholderCell(raw: string | undefined): boolean {
+	if (!raw) return false;
+	const lower = raw.trim().toLowerCase();
+	return lower === "-" || lower === "—" || lower === "n/a" || lower === "unknown";
+}
+
+const VALID_PROVIDER_TOKEN_RE = /^[a-z0-9][a-z0-9._-]*$/i;
+const VALID_MODEL_TOKEN_RE = /^[a-z0-9][a-z0-9._:@/-]*$/i;
+
+/** Parse `pi --list-models` tabular stdout into `ModelInfo[]`. */
+export function parsePiListModelsOutput(stdout: string, runnerId = "pi"): ModelInfo[] {
+	const cleaned = stdout.replace(ANSI_ESCAPE_RE, "");
+	const models: ModelInfo[] = [];
+	const seen = new Set<string>();
+
+	for (const rawLine of cleaned.split(/\r?\n/)) {
+		const line = rawLine.trim();
+		if (!line) continue;
+		if (/^[-=_─━]+$/.test(line)) continue;
+		const cols = line.split(/\s+/);
+		if (cols.length < 6) continue;
+
+		const provider = cols[0];
+		const model = cols[1];
+		if (provider.toLowerCase() === "provider" && model.toLowerCase() === "model") continue;
+		if (/^[-=_─━]+$/.test(provider)) continue;
+		if (!VALID_PROVIDER_TOKEN_RE.test(provider) || !VALID_MODEL_TOKEN_RE.test(model)) continue;
+
+		const contextWindow = parseTokenCount(cols[2]);
+		const maxOutputTokens = parseTokenCount(cols[3]);
+		const thinking = parseYesNo(cols[4]);
+		const images = parseYesNo(cols[5]);
+
+		const validContext = contextWindow !== undefined || isPlaceholderCell(cols[2]);
+		const validMaxOut = maxOutputTokens !== undefined || isPlaceholderCell(cols[3]);
+		const validThinking = thinking !== undefined || isPlaceholderCell(cols[4]);
+		const validImages = images !== undefined || isPlaceholderCell(cols[5]);
+		if (!validContext || !validMaxOut || !validThinking || !validImages) continue;
+
+		const id = `${provider}/${model}`;
+		if (seen.has(id)) continue;
+		seen.add(id);
+
+		const info: ModelInfo = {
+			id,
+			runnerId,
+			family: derivePiModelFamily(provider, model),
+			providerKey: provider.toLowerCase(),
+			source: "discovered",
+		};
+		if (contextWindow !== undefined) info.contextWindow = contextWindow;
+		if (maxOutputTokens !== undefined) info.maxOutputTokens = maxOutputTokens;
+		if (thinking !== undefined) info.thinking = thinking;
+		if (images !== undefined) info.images = images;
+		models.push(info);
+	}
+
+	return models;
+}
+
+function mapAuthStatus(raw: unknown): AuthStatus | undefined {
+	if (typeof raw !== "string") return undefined;
+	const lower = raw.trim().toLowerCase();
+	if (lower === "ready" || lower === "ok" || lower === "valid") return "ready";
+	if (lower === "expiring_soon" || lower === "expiring") return "expiring_soon";
+	if (lower === "not_ready" || lower === "missing" || lower === "unconfigured" || lower === "logged_out") return "not_ready";
+	if (lower === "invalid" || lower === "expired" || lower === "revoked" || lower === "unauthorized") return "invalid";
+	if (lower === "unknown") return "unknown";
+	return undefined;
+}
+
+function extractJsonObject(text: string): Json | undefined {
+	const trimmed = text.trim();
+	if (!trimmed) return undefined;
+	try {
+		const parsed = JSON.parse(trimmed);
+		if (isRecord(parsed)) return parsed;
+	} catch {
+		// Fall through to line-by-line scan in case of leading log lines.
+	}
+	const lines = trimmed.split(/\r?\n/);
+	for (let i = lines.length - 1; i >= 0; i--) {
+		const line = lines[i].trim();
+		if (!line.startsWith("{") || !line.endsWith("}")) continue;
+		try {
+			const parsed = JSON.parse(line);
+			if (isRecord(parsed)) return parsed;
+		} catch {
+			// continue scanning
+		}
+	}
+	return undefined;
+}
+
+const CLI_FAILURE_RE =
+	/\b(?:unknown (?:command|option|flag)|unrecognized (?:option|argument)|invalid option|syntaxerror|referenceerror|typeerror|cannot find module|command not found|enoent)\b|^\s*usage:/i;
+
+function parseAuthCheckResult(
+	provider: string,
+	res: ProbeSubprocessResult,
+): { status: ProviderQuotaStatus; failed: boolean; diagnostic?: string } {
+	if (res.timedOut || res.aborted || res.spawnError) {
+		const msg = sanitizeDiagnostic(res.error ?? (res.timedOut ? `pi auth check timed out for ${provider}` : `pi auth check failed for ${provider}`));
+		return {
+			status: { authStatus: "unknown", detail: msg },
+			failed: true,
+			diagnostic: `${provider}: ${msg}`,
+		};
+	}
+
+	const parsed = extractJsonObject(res.stdout);
+	if (parsed) {
+		const mapped = mapAuthStatus(parsed.status);
+		if (mapped) {
+			const rawDetail =
+				typeof parsed.detail === "string"
+					? parsed.detail
+					: typeof parsed.message === "string"
+						? parsed.message
+						: typeof parsed.reason === "string"
+							? parsed.reason
+							: typeof parsed.error === "string"
+								? parsed.error
+								: undefined;
+			const detail = rawDetail ? sanitizeDiagnostic(rawDetail) : undefined;
+			const resetsAt =
+				typeof parsed.resetsAt === "string" && parsed.resetsAt
+					? parsed.resetsAt
+					: typeof parsed.expiresAt === "string" && parsed.expiresAt
+						? parsed.expiresAt
+						: undefined;
+			const entry: ProviderQuotaStatus = { authStatus: mapped };
+			if (resetsAt) entry.resetsAt = resetsAt;
+			if (detail) entry.detail = detail;
+			return {
+				status: entry,
+				failed: false,
+				diagnostic: mapped === "invalid" || mapped === "not_ready" ? `${provider}: ${detail ?? mapped}` : undefined,
+			};
+		}
+	}
+
+	// Documented Pi `auth check` exit-code fallback when JSON output is absent or unrecognized:
+	//   0 = ready, 1 = not_ready, 2 = invalid; any other code or CLI crash = unknown.
+	const combined = [res.stderr, res.stdout].filter(Boolean).join(" ").trim();
+	const sanitizedCombined = combined ? sanitizeDiagnostic(combined) : undefined;
+
+	if (res.exitCode === 0) {
+		const entry: ProviderQuotaStatus = { authStatus: "ready" };
+		if (sanitizedCombined) entry.detail = sanitizedCombined;
+		return { status: entry, failed: false };
+	}
+
+	if ((res.exitCode === 1 || res.exitCode === 2) && !CLI_FAILURE_RE.test(combined)) {
+		const authStatus: AuthStatus = res.exitCode === 1 ? "not_ready" : "invalid";
+		const entry: ProviderQuotaStatus = { authStatus };
+		if (sanitizedCombined) entry.detail = sanitizedCombined;
+		return {
+			status: entry,
+			failed: false,
+			diagnostic: `${provider}: ${sanitizedCombined ?? authStatus}`,
+		};
+	}
+
+	const detail = sanitizedCombined ?? sanitizeDiagnostic(`pi auth check exited with code ${res.exitCode ?? "null"}`);
+	return {
+		status: { authStatus: "unknown", detail },
+		failed: true,
+		diagnostic: `${provider}: ${detail}`,
+	};
+}
+
+/** Normalize a probe timeout to a strictly positive finite millisecond value. */
+export function normalizeProbeTimeoutMs(raw: number | undefined, fallback: number = DEFAULT_PROBE_TIMEOUT_MS): number {
+	if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) return raw;
+	if (typeof fallback === "number" && Number.isFinite(fallback) && fallback > 0) return fallback;
+	return DEFAULT_PROBE_TIMEOUT_MS;
+}
+
+function aggregateAuthStatus(statuses: AuthStatus[]): AuthStatus {
+	if (statuses.length === 0) return "unknown";
+	if (statuses.includes("ready")) return "ready";
+	if (statuses.includes("expiring_soon")) return "expiring_soon";
+	if (statuses.includes("invalid")) return "invalid";
+	if (statuses.includes("not_ready")) return "not_ready";
+	return "unknown";
+}
+
+interface ProbeSubprocessResult {
+	ok: boolean;
+	exitCode: number | null;
+	signal: string | null;
+	stdout: string;
+	stderr: string;
+	timedOut: boolean;
+	aborted: boolean;
+	spawnError: boolean;
+	error?: string;
+}
+
+async function runProbeSubprocess(
+	command: string,
+	argv: string[],
+	opts: {
+		timeoutMs: number;
+		env?: NodeJS.ProcessEnv;
+		signal?: AbortSignal;
+		onSpawn?: (child: ChildProcess) => void;
+	},
+): Promise<ProbeSubprocessResult> {
+	if (opts.signal?.aborted) {
+		return {
+			ok: false,
+			exitCode: null,
+			signal: null,
+			stdout: "",
+			stderr: "",
+			timedOut: false,
+			aborted: true,
+			spawnError: false,
+			error: "probe aborted",
+		};
+	}
+
+	let child: ChildProcess;
+	try {
+		child = spawn(command, argv, {
+			stdio: ["ignore", "pipe", "pipe"],
+			detached: true,
+			env: { ...process.env, ...opts.env, PI_FACTORY_CHILD: "1" },
+		});
+	} catch (err) {
+		return {
+			ok: false,
+			exitCode: null,
+			signal: null,
+			stdout: "",
+			stderr: "",
+			timedOut: false,
+			aborted: false,
+			spawnError: true,
+			error: `spawn failed: ${(err as Error).message}`,
+		};
+	}
+	opts.onSpawn?.(child);
+
+	const timeoutMs = normalizeProbeTimeoutMs(opts.timeoutMs);
+
+	const stdoutChunks: Buffer[] = [];
+	let stdoutBytes = 0;
+	const stderrTail = new ByteTail(STDERR_TAIL_BYTES);
+	let exitCode: number | null = null;
+	let exitSignal: string | null = null;
+	let exited = false;
+	let closed = false;
+	let timedOut = false;
+	let aborted = false;
+	let spawnError = false;
+	let errorMsg: string | undefined;
+
+	child.stdout?.on("error", () => {});
+	child.stderr?.on("error", () => {});
+	child.stdout?.on("data", (chunk: Buffer) => {
+		if (stdoutBytes >= MAX_PROBE_STDOUT_BYTES) return;
+		const remaining = MAX_PROBE_STDOUT_BYTES - stdoutBytes;
+		const slice = chunk.length <= remaining ? chunk : chunk.subarray(0, remaining);
+		stdoutChunks.push(slice);
+		stdoutBytes += slice.length;
+	});
+	child.stderr?.on("data", (chunk: Buffer) => {
+		stderrTail.push(chunk);
+	});
+
+	let resolveExit!: () => void;
+	const exitPromise = new Promise<void>((resolve) => {
+		resolveExit = resolve;
+	});
+	let resolveClose!: () => void;
+	const closePromise = new Promise<void>((resolve) => {
+		resolveClose = resolve;
+	});
+	let resolveHardStop!: () => void;
+	const hardStopPromise = new Promise<void>((resolve) => {
+		resolveHardStop = resolve;
+	});
+
+	child.on("exit", (code, sig) => {
+		exited = true;
+		if (exitCode === null) exitCode = code;
+		if (exitSignal === null) exitSignal = sig;
+		resolveExit();
+	});
+	child.on("close", (code, sig) => {
+		exited = true;
+		closed = true;
+		if (exitCode === null) exitCode = code;
+		if (exitSignal === null) exitSignal = sig;
+		resolveExit();
+		resolveClose();
+	});
+	child.on("error", (err) => {
+		spawnError = true;
+		errorMsg = `spawn error: ${err.message}`;
+		exited = true;
+		closed = true;
+		resolveExit();
+		resolveClose();
+	});
+
+	let terminatePromise: Promise<void> | undefined;
+	const terminateGroup = () => {
+		if (terminatePromise || closed) return;
+		terminatePromise = (async () => {
+			if (!exited) {
+				signalGroup(child, "SIGTERM");
+				if (!(await waitFor(exitPromise, PROBE_KILL_GRACE_MS))) {
+					signalGroup(child, "SIGKILL");
+					await waitFor(exitPromise, PROBE_KILL_GRACE_MS);
+				}
+			}
+			// Close local stdio handles so a detached descendant outside the process group
+			// retaining inherited stdout/stderr cannot keep `close` pending indefinitely.
+			try {
+				child.stdout?.destroy();
+			} catch {
+				// ignore
+			}
+			try {
+				child.stderr?.destroy();
+			} catch {
+				// ignore
+			}
+			try {
+				child.unref();
+			} catch {
+				// ignore
+			}
+			resolveHardStop();
+		})();
+	};
+
+	const onAbort = () => {
+		aborted = true;
+		errorMsg = "probe aborted";
+		terminateGroup();
+	};
+	opts.signal?.addEventListener("abort", onAbort, { once: true });
+
+	const timeoutTimer = setTimeout(() => {
+		timedOut = true;
+		errorMsg = `probe timed out after ${timeoutMs}ms`;
+		terminateGroup();
+	}, timeoutMs);
+
+	try {
+		await Promise.race([closePromise, hardStopPromise]);
+		if (terminatePromise) await terminatePromise;
+	} finally {
+		clearTimeout(timeoutTimer);
+		opts.signal?.removeEventListener("abort", onAbort);
+		if (!closed) {
+			try {
+				child.stdout?.destroy();
+			} catch {
+				// ignore
+			}
+			try {
+				child.stderr?.destroy();
+			} catch {
+				// ignore
+			}
+		}
+		// Reap any lingering grandchildren in the detached process group.
+		try {
+			if (child.pid) process.kill(-child.pid, "SIGKILL");
+		} catch {
+			// process group already gone
+		}
+	}
+
+	const stdout = Buffer.concat(stdoutChunks).toString("utf8");
+	const stderr = stderrTail.toString();
+	return {
+		ok: !timedOut && !aborted && !spawnError && exitCode === 0,
+		exitCode,
+		signal: exitSignal,
+		stdout,
+		stderr,
+		timedOut,
+		aborted,
+		spawnError,
+		error: errorMsg,
+	};
+}
+
+async function mapProbeBounded<T, R>(items: readonly T[], concurrency: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+	const results = new Array<R>(items.length);
+	if (items.length === 0) return results;
+	const limit = Math.min(Math.max(1, concurrency), items.length);
+	let next = 0;
+	const workers = Array.from({ length: limit }, async () => {
+		while (true) {
+			const idx = next++;
+			if (idx >= items.length) return;
+			results[idx] = await fn(items[idx]);
+		}
+	});
+	await Promise.all(workers);
+	return results;
 }
 
 const SAFE_ARG_CONTROL_RE = /[\x00-\x1f\x7f]/;
@@ -210,6 +692,10 @@ export interface PiRpcRunnerOptions {
 	env?: NodeJS.ProcessEnv;
 	defaultTimeoutMs?: number;
 	defaultIdleTimeoutMs?: number;
+	/** Default timeout for pre-flight probe subprocesses (`--list-models`, `auth check`). */
+	defaultProbeTimeoutMs?: number;
+	/** Providers probed by `checkQuota()` when `opts.target` is omitted (default: `DEFAULT_PI_PROVIDERS`). */
+	providers?: string[];
 	/** Called with every spawned child (for parent-side cleanup on session_shutdown). */
 	onSpawn?: (child: ChildProcess) => void;
 }
@@ -250,12 +736,162 @@ interface Outcome {
 	aborted: boolean;
 }
 
-export class PiRpcRunner implements AgentRunner {
+export class PiRpcRunner implements RegisteredRunner {
+	readonly id = "pi";
 	readonly piBin: string;
 	private readonly options: PiRpcRunnerOptions;
+	private readonly discoveredModels = new Map<string, ModelInfo>();
 	constructor(options: PiRpcRunnerOptions = {}) {
 		this.options = options;
 		this.piBin = resolvePiBin(options.piBin);
+	}
+
+	canHandle(model: string): boolean {
+		const trimmed = model?.trim() ?? "";
+		if (!trimmed) return true;
+		return !reservedNamespaceOf(trimmed);
+	}
+
+	describe(model: string): ModelInfo {
+		const trimmed = model?.trim() ?? "";
+		if (!trimmed) {
+			return {
+				id: "pi/default",
+				runnerId: this.id,
+				family: "unknown",
+				providerKey: this.id,
+				source: "inferred",
+			};
+		}
+
+		const { base } = stripThinkingSuffix(trimmed);
+		const cached = this.discoveredModels.get(base) ?? this.discoveredModels.get(base.toLowerCase());
+		if (cached) {
+			return { ...cached };
+		}
+
+		const slash = base.indexOf("/");
+		const provider = slash > 0 ? base.slice(0, slash) : "";
+		const modelSlug = slash > 0 ? base.slice(slash + 1) : base;
+		const providerKey = provider ? provider.toLowerCase() : this.id;
+
+		return {
+			id: base,
+			runnerId: this.id,
+			family: derivePiModelFamily(provider, modelSlug),
+			providerKey,
+			source: "inferred",
+		};
+	}
+
+	async listModels(opts: ProbeOptions = {}): Promise<ModelInfo[]> {
+		const timeoutMs = normalizeProbeTimeoutMs(opts.timeoutMs, this.options.defaultProbeTimeoutMs);
+		const { command, argv } = buildProbeSpawnCommand(this.piBin, ["--list-models"]);
+		const res = await runProbeSubprocess(command, argv, {
+			timeoutMs,
+			env: this.options.env,
+			signal: opts.signal,
+			onSpawn: this.options.onSpawn,
+		});
+		if (!res.ok) return [];
+
+		const parsed = parsePiListModelsOutput(res.stdout, this.id);
+		this.discoveredModels.clear();
+		for (const info of parsed) {
+			this.discoveredModels.set(info.id, { ...info });
+			this.discoveredModels.set(info.id.toLowerCase(), { ...info });
+		}
+		return parsed;
+	}
+
+	async checkQuota(opts: ProbeOptions = {}): Promise<QuotaReport> {
+		const checkedAt = new Date().toISOString();
+		const timeoutMs = normalizeProbeTimeoutMs(opts.timeoutMs, this.options.defaultProbeTimeoutMs);
+		const providersToProbe = this.resolveProvidersToProbe(opts.target);
+
+		if (providersToProbe.length === 0) {
+			return {
+				runnerId: this.id,
+				supported: false,
+				authStatus: "unknown",
+				windows: [],
+				providers: {},
+				checkedAt,
+				diagnostic: "No Pi providers configured to probe.",
+			};
+		}
+
+		const deadlineMs = Date.now() + timeoutMs;
+		const results = await mapProbeBounded(providersToProbe, PROBE_CONCURRENCY, async (provider) => {
+			if (!provider || provider.startsWith("-") || SAFE_ARG_CONTROL_RE.test(provider)) {
+				const detail = sanitizeDiagnostic(`Invalid provider name: ${JSON.stringify(provider)}`);
+				return {
+					provider,
+					status: { authStatus: "unknown" as AuthStatus, detail },
+					failed: true,
+					diagnostic: detail,
+				};
+			}
+			const remainingMs = deadlineMs - Date.now();
+			if (remainingMs <= 0) {
+				const detail = sanitizeDiagnostic(`probe timed out after ${timeoutMs}ms`);
+				return {
+					provider,
+					status: { authStatus: "unknown" as AuthStatus, detail },
+					failed: true,
+					diagnostic: `${provider}: ${detail}`,
+				};
+			}
+			const { command, argv } = buildProbeSpawnCommand(this.piBin, ["auth", "check", "--provider", provider, "--json"]);
+			const res = await runProbeSubprocess(command, argv, {
+				timeoutMs: remainingMs,
+				env: this.options.env,
+				signal: opts.signal,
+				onSpawn: this.options.onSpawn,
+			});
+			const parsed = parseAuthCheckResult(provider, res);
+			return { provider, ...parsed };
+		});
+
+		const providers: Record<string, ProviderQuotaStatus> = {};
+		const statuses: AuthStatus[] = [];
+		const diagnostics: string[] = [];
+
+		for (const item of results) {
+			providers[item.provider] = item.status;
+			statuses.push(item.status.authStatus);
+			if (item.diagnostic) diagnostics.push(item.diagnostic);
+		}
+
+		return {
+			runnerId: this.id,
+			supported: false,
+			authStatus: aggregateAuthStatus(statuses),
+			windows: [],
+			providers,
+			checkedAt,
+			diagnostic: diagnostics.length > 0 ? sanitizeDiagnostic(diagnostics.join("; ")) : undefined,
+		};
+	}
+
+	private resolveProvidersToProbe(target?: string): string[] {
+		const trimmed = target?.trim() ?? "";
+		if (trimmed) {
+			const { base } = stripThinkingSuffix(trimmed);
+			const slash = base.indexOf("/");
+			const provider = (slash > 0 ? base.slice(0, slash) : base).trim().toLowerCase();
+			return provider ? [provider] : [];
+		}
+		const source = this.options.providers && this.options.providers.length > 0 ? this.options.providers : DEFAULT_PI_PROVIDERS;
+		const unique: string[] = [];
+		const seen = new Set<string>();
+		for (const p of source) {
+			const clean = p.trim().toLowerCase();
+			if (!clean || seen.has(clean)) continue;
+			seen.add(clean);
+			unique.push(clean);
+		}
+		return unique;
 	}
 
 	async run(opts: RunOptions): Promise<RunnerResult> {
