@@ -64,3 +64,6 @@
 {"v":1,"opId":"aa770c7d-f7c1-4e7d-8b64-74047550fa9d","lc":64,"ts":"2026-12-14T12:36:10.531Z","actor":"local","kind":"ticket_transition","payload":{"key":"E6-05","status":"ready"}}
 {"v":1,"opId":"1caa2599-5cb9-4659-bb07-46527f005029","lc":65,"ts":"2026-12-14T12:36:10.532Z","actor":"local","kind":"ticket_transition","payload":{"key":"E6-04","status":"ready"}}
 {"v":1,"opId":"bece31c1-d943-449f-aba8-6523e1844ed5","lc":66,"ts":"2026-12-14T12:49:32.803Z","actor":"local","kind":"ticket_transition","payload":{"key":"E6-01","status":"done","publishedCommit":"97751f2"}}
+{"v":1,"opId":"2648d578-ec10-4da2-834f-b0863ca8bd41","lc":67,"ts":"2026-12-14T13:09:46.189Z","actor":"local","kind":"ticket_transition","payload":{"key":"E6-02","status":"done","publishedCommit":"a6b7862"}}
+{"v":1,"opId":"17d54562-dd2f-4720-95a2-d732741c5af9","lc":68,"ts":"2026-12-14T13:09:46.191Z","actor":"local","kind":"ticket_transition","payload":{"key":"E6-03","status":"done","publishedCommit":"a6b7862"}}
+{"v":1,"opId":"b613200a-0360-4f2a-af8e-dc778b81c11e","lc":69,"ts":"2026-12-14T13:09:46.194Z","actor":"local","kind":"ticket_transition","payload":{"key":"E6-05","status":"done","publishedCommit":"a6b7862"}}
