@@ -417,3 +417,144 @@ export interface FactoryResult {
 	laneStates?: LaneState[];
 	trackedFiles?: string[];
 }
+
+// --- E6: Runner contract, quota reporting, model telemetry & trusted user config --------
+
+export type AuthStatus = "ready" | "expiring_soon" | "not_ready" | "invalid" | "unknown";
+
+export type ModelInfoSource = "discovered" | "static" | "inferred";
+
+/** Metadata describing a model handled by a `RegisteredRunner`. */
+export interface ModelInfo {
+	/** Canonical model identifier (e.g. `"cpro/claude-opus-5-5"`, `"cli:claude/sonnet"`, `"cli:agy/gemini-4-neon"`). */
+	id: string;
+	/** Registered runner ID that owns this model (e.g. `"pi"`, `"cli:claude"`, `"cli:agy"`). */
+	runnerId: string;
+	family: Family;
+	/** Provider / quota-bucket key (e.g. `"cpro"`, `"openai-codex"`, `"cli:claude"`, `"cli:agy:google"`). */
+	providerKey: string;
+	displayName?: string;
+	contextWindow?: number;
+	maxOutputTokens?: number;
+	thinking?: boolean;
+	images?: boolean;
+	source: ModelInfoSource;
+	/** Explicit model slug pinned for execution when distinct from a bare/aliased ref. */
+	pinnedModel?: string;
+}
+
+export type QuotaWindowStatus = "ok" | "low" | "exhausted" | "unknown";
+
+export interface QuotaWindow {
+	id: string;
+	window: string;
+	label?: string;
+	/** Remaining quota percentage in 0..100 (never rounding a strictly positive fraction down to 0/exhausted). */
+	remainingPct?: number;
+	/** Raw remaining fraction in 0..1 when available. */
+	remainingFraction?: number;
+	/** ISO-8601 timestamp when this quota window resets. */
+	resetsAt?: string;
+	status: QuotaWindowStatus;
+	/** Model IDs, slugs, or family tags this quota bucket applies to. */
+	appliesTo?: string[];
+}
+
+export interface ProviderQuotaStatus {
+	authStatus: AuthStatus;
+	cooldownUntil?: string;
+	resetsAt?: string;
+	detail?: string;
+}
+
+export interface QuotaReport {
+	runnerId: string;
+	supported: boolean;
+	authStatus: AuthStatus;
+	windows: QuotaWindow[];
+	providers?: Record<string, ProviderQuotaStatus>;
+	cooldownUntil?: string;
+	checkedAt: string;
+	diagnostic?: string;
+}
+
+export interface ProbeOptions {
+	timeoutMs?: number;
+	target?: string;
+	forceRefresh?: boolean;
+	signal?: AbortSignal;
+}
+
+/** Real execution backend registered in `RunnerRegistry` (extends minimal `AgentRunner`). */
+export interface RegisteredRunner extends AgentRunner {
+	readonly id: string;
+	canHandle(model: string): boolean;
+	/** Synchronous, zero-I/O metadata lookup or inference for a model handled by this runner. */
+	describe(model: string): ModelInfo;
+	listModels(opts?: ProbeOptions): Promise<ModelInfo[]>;
+	checkQuota(opts?: ProbeOptions): Promise<QuotaReport>;
+}
+
+/** Per-seat advisory telemetry record appended to `~/.pi/agent/factory-model-metrics.jsonl`. */
+export interface ModelMetricEvent {
+	timestamp: string;
+	runId: string;
+	model: string;
+	runnerId: string;
+	family: Family;
+	role: SeatRole;
+	status: RunnerStatus;
+	parseError?: boolean;
+	dirtyMutation?: boolean;
+	quotaPaused?: boolean;
+	durationMs: number;
+	turns?: number;
+	totalTokens?: number;
+	cost?: number;
+	gatePassedFirstRound?: boolean;
+	repairRounds?: number;
+	verdict?: Verdict;
+	blockingFindings?: number;
+	bordaPts?: number;
+	bordaMax?: number;
+	firstPlace?: boolean;
+}
+
+/** Aggregated advisory scorecard derived from `ModelMetricEvent` records. */
+export interface ModelScorecard {
+	model: string;
+	runnerId?: string;
+	family: Family;
+	runs: number;
+	okCount: number;
+	errorCount: number;
+	quotaPausedCount: number;
+	parseErrorCount: number;
+	dirtyMutationCount: number;
+	avgDurationMs?: number;
+	avgTurns?: number;
+	totalTokens: number;
+	totalCost: number;
+	firstPassGateRate?: number;
+	avgRepairRounds?: number;
+	blockingFindingsTotal: number;
+	councilRuns: number;
+	bordaPtsTotal: number;
+	bordaMaxTotal: number;
+	bordaRate?: number;
+	firstPlaceCount: number;
+	lastUsedAt?: string;
+}
+
+/** Advisory user note for a model ref (strictly model refs only; never binary paths). */
+export interface ModelNote {
+	avoidRoles?: SeatRole[];
+	note?: string;
+}
+
+/** Trusted user-global runner preferences (`~/.pi/agent/factory-runners.json`, model refs only). */
+export interface RunnerUserConfig {
+	roles?: Record<string, string[]>;
+	fallbacks?: Record<string, string[]>;
+	modelNotes?: Record<string, ModelNote>;
+}
