@@ -88,24 +88,12 @@ export function buildCliArgs(backend: CliBackend, o: CliArgsInput): string[] {
 		];
 	}
 	if (o.readOnly) {
-		const readOnlySettings = JSON.stringify({
-			allowNonWorkspaceAccess: false,
-			permissions: {
-				allow: [
-					"command(git)",
-					"command(rg)",
-					"command(find)",
-					"command(ls)",
-					"command(cat)",
-					"command(head)",
-					"command(tail)",
-					"command(wc)",
-					"command(ast-grep)",
-				],
-			},
-		});
-		// agy ignores `--mode plan` if `--disable-slash-commands` is passed, and denies headless `git` unless allowed in `--settings`.
-		return ["--output-format", "json", "--sandbox", "--mode", "plan", "--settings", readOnlySettings, ...model, ...resume, `--print=${o.prompt}`];
+		// In agy print mode, any unapproved Bash inspection (e.g. `git diff` or `node --test`) triggers
+		// `CancelCascadeInvocation` with empty stdout instead of returning a tool error. Use `--mode auto`
+		// inside `--sandbox` + `allowNonWorkspaceAccess:false`; FactoryEngine's SHA-256 treeDigest enforces
+		// fail-closed `DIRTY_MUTATION` if a read-only seat ever mutates a single byte.
+		const readOnlySettings = JSON.stringify({ allowNonWorkspaceAccess: false });
+		return ["--output-format", "json", "--disable-slash-commands", "--sandbox", "--mode", "auto", "--settings", readOnlySettings, ...model, ...resume, `--print=${o.prompt}`];
 	}
 	return ["--output-format", "json", "--disable-slash-commands", "--sandbox", "--mode", "auto", ...model, ...resume, `--print=${o.prompt}`];
 }

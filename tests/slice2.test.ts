@@ -917,8 +917,7 @@ describe("Slice 2 TUI widget, launcher & extension lifecycle", () => {
 		//    providerPrefix distinguishes bare cli:claude vs cli:agy, and PiRpcRunner.buildRunArgs rejects leading "-" on sessionFile!
 		const agyArgs = buildCliArgs("agy", { prompt: "-leading-dash prompt", model: "gemini-2.5-pro", readOnly: true });
 		assert.ok(!agyArgs.includes("-p"), "agy never passes bare -p before --output-format");
-		assert.ok(!agyArgs.includes("--disable-slash-commands"), "agy read-only omits --disable-slash-commands so --mode plan stays active");
-		assert.ok(agyArgs.includes("--settings"), "agy read-only passes headless read-only command permissions via --settings");
+		assert.ok(agyArgs.includes("--sandbox") && agyArgs.includes("--settings"), "agy read-only confines workspace via --sandbox + --settings");
 		assert.equal(agyArgs[agyArgs.length - 1], "--print=-leading-dash prompt");
 
 		const pipePidFile = path.join(TMP, "pipe-gc.pid");
