@@ -87,7 +87,27 @@ export function buildCliArgs(backend: CliBackend, o: CliArgsInput): string[] {
 			o.prompt,
 		];
 	}
-	return ["--output-format", "json", "--disable-slash-commands", "--sandbox", "--mode", o.readOnly ? "plan" : "auto", ...model, ...resume, `--print=${o.prompt}`];
+	if (o.readOnly) {
+		const readOnlySettings = JSON.stringify({
+			allowNonWorkspaceAccess: false,
+			permissions: {
+				allow: [
+					"command(git)",
+					"command(rg)",
+					"command(find)",
+					"command(ls)",
+					"command(cat)",
+					"command(head)",
+					"command(tail)",
+					"command(wc)",
+					"command(ast-grep)",
+				],
+			},
+		});
+		// agy ignores `--mode plan` if `--disable-slash-commands` is passed, and denies headless `git` unless allowed in `--settings`.
+		return ["--output-format", "json", "--sandbox", "--mode", "plan", "--settings", readOnlySettings, ...model, ...resume, `--print=${o.prompt}`];
+	}
+	return ["--output-format", "json", "--disable-slash-commands", "--sandbox", "--mode", "auto", ...model, ...resume, `--print=${o.prompt}`];
 }
 
 const BIN_ENV: Record<CliBackend, string> = { claude: "PI_FACTORY_CLAUDE_BIN", agy: "PI_FACTORY_AGY_BIN" };
