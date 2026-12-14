@@ -72,6 +72,7 @@ import type {
 	ModelMetricEvent,
 	NeedsYouReason,
 	ParsedVerdict,
+	RunOptions,
 	RunPacket,
 	RunnerResult,
 	RunnerStatus,
@@ -604,6 +605,7 @@ interface SeatMetricTrack {
 	dirtyMutation?: boolean;
 	quotaPaused?: boolean;
 	durationMs: number;
+	hasDuration?: boolean;
 	gatePassedFirstRound?: boolean;
 	repairRounds: number;
 	verdict?: Verdict;
@@ -835,7 +837,63 @@ export class FactoryEngine {
 		const tr = this.trackSeat(seatId);
 		tr.lastStatus = r.status;
 		if (r.status === "quota_paused") tr.quotaPaused = true;
-		if (Number.isFinite(elapsedMs) && elapsedMs >= 0) tr.durationMs += elapsedMs;
+		if (Number.isFinite(elapsedMs) && elapsedMs >= 0) {
+			tr.durationMs += elapsedMs;
+			tr.hasDuration = true;
+		}
+	}
+
+	private recordSeatFailure(seatId: string, status: RunnerStatus, elapsedMs: number): void {
+		const tr = this.trackSeat(seatId);
+		tr.lastStatus = status;
+		if (status === "quota_paused") tr.quotaPaused = true;
+		if (Number.isFinite(elapsedMs) && elapsedMs >= 0) {
+			tr.durationMs += elapsedMs;
+			tr.hasDuration = true;
+		}
+	}
+
+	/**
+	 * Execute parallel seats and record each seat's own settlement duration and status as soon as
+	 * THAT seat's promise settles (instead of waiting for `Promise.all`), while ensuring completed
+	 * sibling seats still emit metrics if another sibling throws or rejects.
+	 */
+	private async runParallelSeats(
+		tasks: Array<{ seat: SeatState; runOpts: RunOptions }>,
+		signal?: AbortSignal,
+	): Promise<RunnerResult[]> {
+		const settled = await Promise.allSettled(
+			tasks.map(async ({ seat, runOpts }) => {
+				const seatStartedAt = this.now();
+				try {
+					const r = await this.opts.runner.run(runOpts);
+					const seatDurationMs = Math.max(0, this.now() - seatStartedAt);
+					this.recordSeatRun(seat.id, r, seatDurationMs);
+					return r;
+				} catch (err) {
+					const seatDurationMs = Math.max(0, this.now() - seatStartedAt);
+					const aborted = Boolean(signal?.aborted || this.controller.signal.aborted);
+					this.recordSeatFailure(seat.id, aborted ? "aborted" : "error", seatDurationMs);
+					seat.status = "failed";
+					seat.endedAt = this.now();
+					throw err;
+				}
+			}),
+		);
+
+		const results: RunnerResult[] = [];
+		let firstError: unknown;
+		let hasError = false;
+		for (const item of settled) {
+			if (item.status === "fulfilled") {
+				results.push(item.value);
+			} else if (!hasError) {
+				hasError = true;
+				firstError = item.reason;
+			}
+		}
+		if (hasError) throw firstError;
+		return results;
 	}
 
 	private shouldRecordMetrics(): boolean {
@@ -857,7 +915,7 @@ export class FactoryEngine {
 			if (!tr && seat.startedAt === undefined) continue;
 			const fallbackDuration =
 				seat.startedAt !== undefined ? Math.max(0, (seat.endedAt ?? this.now()) - seat.startedAt) : 0;
-			const durationMs = tr && tr.durationMs > 0 ? tr.durationMs : fallbackDuration;
+			const durationMs = tr?.hasDuration ? tr.durationMs : fallbackDuration;
 			const status: RunnerStatus =
 				tr?.lastStatus ??
 				(this.state.status === "aborted" ? "aborted" : seat.status === "done" ? "ok" : "error");
@@ -1174,9 +1232,10 @@ export class FactoryEngine {
 			s.epistemic = "Propose · running";
 		}
 		this.emit("council_propose_start", { unanchored: Boolean(this.packet.unanchored), challenger: Boolean(this.packet.challenger), seats: specs.length });
-		const propResults = await Promise.all(
-			seats.map((s, i) =>
-				this.opts.runner.run({
+		const propResults = await this.runParallelSeats(
+			seats.map((s, i) => ({
+				seat: s,
+				runOpts: {
 					cwd,
 					prompt: councilProposalPrompt(this.packet, specs[i]!),
 					model: s.model,
@@ -1187,8 +1246,8 @@ export class FactoryEngine {
 					idleTimeoutMs: this.opts.timeouts?.idleMs,
 					signal: this.controller.signal,
 					onTelemetry: this.telemetryInto(s),
-				}),
-			),
+				},
+			})),
 		);
 		if (beforePropose) {
 			const guard1 = await verifyWorkingTreeUnchanged(cwd, beforePropose);
@@ -1207,7 +1266,6 @@ export class FactoryEngine {
 		const rawProposals: string[] = [];
 		propResults.forEach((r, i) => {
 			const s = seats[i]!;
-			this.recordSeatRun(s.id, r, s.startedAt !== undefined ? Math.max(0, this.now() - s.startedAt) : 0);
 			this.classifyRunner(s, r);
 			if (!r.text.trim()) {
 				this.trackSeat(s.id).parseError = true;
@@ -1259,10 +1317,10 @@ export class FactoryEngine {
 			s.epistemic = "Critique · running";
 		}
 		this.emit("council_critique_start", { labels: anonymized.map((a) => a.label) });
-		const critStartedAt = this.now();
-		const critResults = await Promise.all(
-			seats.map((s, i) =>
-				this.opts.runner.run({
+		const critResults = await this.runParallelSeats(
+			seats.map((s, i) => ({
+				seat: s,
+				runOpts: {
 					cwd,
 					prompt: councilCritiquePrompt(this.packet, specs[i]!, anonymized),
 					model: s.model,
@@ -1273,8 +1331,8 @@ export class FactoryEngine {
 					idleTimeoutMs: this.opts.timeouts?.idleMs,
 					signal: this.controller.signal,
 					onTelemetry: this.telemetryInto(s),
-				}),
-			),
+				},
+			})),
 		);
 		if (beforeCritique) {
 			const guard2 = await verifyWorkingTreeUnchanged(cwd, beforeCritique);
@@ -1295,7 +1353,6 @@ export class FactoryEngine {
 		let badSeat: { seat: SeatState; detail: string } | undefined;
 		critResults.forEach((r, i) => {
 			const s = seats[i]!;
-			this.recordSeatRun(s.id, r, Math.max(0, this.now() - critStartedAt));
 			this.classifyRunner(s, r);
 			try {
 				this.store.appendEvent("council_ballot_output", { seat: s.id, label: s.label, model: s.model, text: r.text });
@@ -1856,9 +1913,10 @@ export class FactoryEngine {
 			s.verdict = undefined;
 		}
 		this.emitLane(ls, "lane_review_start", { round });
-		const results = await Promise.all(
-			reviewers.map((s, i) =>
-				this.opts.runner.run({
+		const results = await this.runParallelSeats(
+			reviewers.map((s, i) => ({
+				seat: s,
+				runOpts: {
 					cwd,
 					prompt: reviewerPrompt(lc.packet, lc.lenses[i]!, round, scope, ledger),
 					model: s.model,
@@ -1869,8 +1927,9 @@ export class FactoryEngine {
 					idleTimeoutMs: this.opts.timeouts?.idleMs,
 					signal,
 					onTelemetry: this.telemetryInto(s),
-				}),
-			),
+				},
+			})),
+			signal,
 		);
 		const guard = await verifyWorkingTreeUnchanged(cwd, before);
 		if (!guard.ok) {
@@ -1889,7 +1948,6 @@ export class FactoryEngine {
 		const notes: Finding[] = [];
 		results.forEach((r, i) => {
 			const s = reviewers[i]!;
-			this.recordSeatRun(s.id, r, s.startedAt !== undefined ? Math.max(0, this.now() - s.startedAt) : 0);
 			this.classifyRunner(s, r);
 			try {
 				this.store.appendEvent("reviewer_output", { lane: ls.id, round, seat: s.id, lens: s.lens, model: s.model, text: r.text });
@@ -2167,9 +2225,10 @@ export class FactoryEngine {
 		}
 		this.emit("review_start", { round, delta: round > 1 });
 		const lenses = this.packet.lenses;
-		const results = await Promise.all(
-			reviewers.map((s, i) =>
-				this.opts.runner.run({
+		const results = await this.runParallelSeats(
+			reviewers.map((s, i) => ({
+				seat: s,
+				runOpts: {
 					cwd,
 					prompt: reviewerPrompt(this.packet, lenses[i], round, scope, ledger),
 					model: s.model,
@@ -2180,8 +2239,8 @@ export class FactoryEngine {
 					idleTimeoutMs: this.opts.timeouts?.idleMs,
 					signal: this.controller.signal,
 					onTelemetry: this.telemetryInto(s),
-				}),
-			),
+				},
+			})),
 		);
 		const guard = await verifyWorkingTreeUnchanged(cwd, before);
 		if (!guard.ok) {
@@ -2200,7 +2259,6 @@ export class FactoryEngine {
 		const notes: Finding[] = [];
 		results.forEach((r, i) => {
 			const s = reviewers[i];
-			this.recordSeatRun(s.id, r, s.startedAt !== undefined ? Math.max(0, this.now() - s.startedAt) : 0);
 			this.classifyRunner(s, r);
 			try {
 				this.store.appendEvent("reviewer_output", { round, seat: s.id, lens: s.lens, model: s.model, text: r.text });

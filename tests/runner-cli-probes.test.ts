@@ -11,9 +11,12 @@ import {
 	ClaudeCliRunner,
 	CompositeRunner,
 	ExternalCliRunner,
+	buildCliArgs,
 	parseAgyModelsOutput,
 	parseCliModel,
+	parseCliOutput,
 } from "../extensions/pi-factory/runners/external-cli.ts";
+import type { RunnerTelemetry } from "../extensions/pi-factory/types.ts";
 import { RunnerRegistry, RunnerRegistryError } from "../extensions/pi-factory/runners/registry.ts";
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-factory-cli-probes-"));
@@ -1016,5 +1019,698 @@ describe("RunnerRegistry integration with AgyRunner & ClaudeCliRunner", () => {
 			models.map((m) => m.id),
 			["cli:agy/gemini-2.5-pro"],
 		);
+	});
+});
+
+describe("AgyRunner — stream-json args, parseCliOutput(), and live telemetry streaming", () => {
+	it("buildCliArgs('agy', ...) emits --output-format stream-json while keeping claude on json", () => {
+		const agyBuild = buildCliArgs("agy", { prompt: "ship it", model: "gemini-4-neon", sessionFile: "conv-123" });
+		assert.equal(agyBuild[0], "--output-format");
+		assert.equal(agyBuild[1], "stream-json");
+		assert.ok(agyBuild.includes("--disable-slash-commands"));
+		assert.ok(agyBuild.includes("--sandbox"));
+		assert.ok(agyBuild.includes("--mode") && agyBuild[agyBuild.indexOf("--mode") + 1] === "auto");
+		assert.ok(agyBuild.includes("--model") && agyBuild[agyBuild.indexOf("--model") + 1] === "gemini-4-neon");
+		assert.ok(agyBuild.includes("--resume") && agyBuild[agyBuild.indexOf("--resume") + 1] === "conv-123");
+		assert.equal(agyBuild[agyBuild.length - 1], "--print=ship it");
+
+		const agyRo = buildCliArgs("agy", { prompt: "review it", readOnly: true });
+		assert.equal(agyRo[0], "--output-format");
+		assert.equal(agyRo[1], "stream-json");
+		assert.ok(agyRo.includes("--settings"));
+		assert.equal(agyRo[agyRo.length - 1], "--print=review it");
+
+		const claudeArgs = buildCliArgs("claude", { prompt: "hello" });
+		assert.equal(claudeArgs[claudeArgs.indexOf("--output-format") + 1], "json");
+	});
+
+	it("parseCliOutput() handles agy stream-json NDJSON, error statuses, text_delta fallback, cache_read_tokens, and legacy JSON", () => {
+		const ndjson = [
+			JSON.stringify({
+				event: "init",
+				conversation_id: "conv-uuid-1",
+				init: { model: "gemini-4-neon", cwd: "/tmp", tools: ["run_command"], permission_mode: "auto" },
+			}),
+			JSON.stringify({
+				event: "step_update",
+				step_update: { conversation_id: "conv-uuid-1", step_index: 0, state: "DONE", step_type: "user_input" },
+			}),
+			JSON.stringify({
+				event: "step_update",
+				step_update: {
+					conversation_id: "conv-uuid-1",
+					step_index: 1,
+					state: "DONE",
+					step_type: "agent_response",
+					duration_seconds: 3.0,
+					usage: { input_tokens: 13264, output_tokens: 86, thinking_tokens: 41, cache_read_tokens: 0, total_tokens: 13350 },
+				},
+			}),
+			JSON.stringify({
+				event: "step_update",
+				step_update: {
+					conversation_id: "conv-uuid-1",
+					step_index: 2,
+					state: "ACTIVE",
+					step_type: "tool",
+					tool_name: "run_command",
+					tool_info: { name: "run_command", parameters: { CommandLine: "echo hi" } },
+				},
+			}),
+			JSON.stringify({
+				event: "step_update",
+				step_update: {
+					conversation_id: "conv-uuid-1",
+					step_index: 3,
+					state: "ACTIVE",
+					step_type: "agent_response",
+					text_delta: "DO",
+				},
+			}),
+			JSON.stringify({
+				event: "result",
+				result: {
+					conversation_id: "conv-uuid-1",
+					status: "SUCCESS",
+					response: "DONE\n",
+					duration_seconds: 5.91,
+					num_turns: 1,
+					usage: { input_tokens: 15592, output_tokens: 99, thinking_tokens: 52, cache_read_tokens: 11060, total_tokens: 15691 },
+				},
+			}),
+		].join("\n");
+
+		const ok = parseCliOutput(ndjson);
+		assert.equal(ok.json, true);
+		assert.equal(ok.isError, false);
+		assert.equal(ok.errorText, undefined);
+		assert.equal(ok.text, "DONE\n");
+		assert.equal(ok.sessionId, "conv-uuid-1");
+		assert.equal(ok.turns, 1);
+		assert.equal(ok.inputTokens, 15592);
+		assert.equal(ok.outputTokens, 99);
+		assert.equal(ok.totalTokens, 15691);
+
+		// When total_tokens is omitted, cache_read_tokens is added into inputTokens & totalTokens
+		const cacheOnly = parseCliOutput(
+			JSON.stringify({
+				event: "result",
+				result: {
+					conversation_id: "conv-cache",
+					status: "SUCCESS",
+					response: "cached",
+					num_turns: 2,
+					usage: { input_tokens: 100, cache_read_tokens: 250, output_tokens: 30 },
+				},
+			}),
+		);
+		assert.equal(cacheOnly.json, true);
+		assert.equal(cacheOnly.inputTokens, 350);
+		assert.equal(cacheOnly.outputTokens, 30);
+		assert.equal(cacheOnly.totalTokens, 380);
+		assert.equal(cacheOnly.turns, 2);
+
+		// Non-SUCCESS status sets isError: true with clear errorText
+		const errOut = parseCliOutput(
+			[
+				JSON.stringify({ event: "init", conversation_id: "conv-err", init: { model: "gemini-4-neon" } }),
+				JSON.stringify({
+					event: "result",
+					result: { conversation_id: "conv-err", status: "ERROR", error: "backend overloaded" },
+				}),
+			].join("\n"),
+		);
+		assert.equal(errOut.json, true);
+		assert.equal(errOut.isError, true);
+		assert.equal(errOut.errorText, "backend overloaded");
+		assert.equal(errOut.sessionId, "conv-err");
+
+		// Explicit error field is ALWAYS treated as an error even when response text is also present (and no failing status)
+		const errWithText = parseCliOutput(
+			JSON.stringify({
+				event: "result",
+				result: { conversation_id: "conv-err-text", response: "partial output", error: "429 quota exceeded" },
+			}),
+		);
+		assert.equal(errWithText.json, true);
+		assert.equal(errWithText.isError, true);
+		assert.equal(errWithText.errorText, "429 quota exceeded");
+		assert.equal(errWithText.text, "partial output");
+
+		// Earlier streamError is retained as errorText fallback when a subsequent result frame lacks error details
+		const streamErrFallback = parseCliOutput(
+			[
+				JSON.stringify({ event: "init", conversation_id: "conv-stream-err", init: { model: "gemini-4-neon" } }),
+				JSON.stringify({ event: "error", conversation_id: "conv-stream-err", error: "429 rate_limit_error" }),
+				JSON.stringify({ event: "result", result: { conversation_id: "conv-stream-err", status: "ERROR", response: "" } }),
+			].join("\n"),
+		);
+		assert.equal(streamErrFallback.json, true);
+		assert.equal(streamErrFallback.isError, true);
+		assert.equal(streamErrFallback.errorText, "429 rate_limit_error");
+
+		// Legacy single JSON object with both response text and explicit error field also reports isError: true
+		const legacyErrWithText = parseCliOutput(JSON.stringify({ response: "partial", error: "explicit legacy error" }));
+		assert.equal(legacyErrWithText.json, true);
+		assert.equal(legacyErrWithText.isError, true);
+		assert.equal(legacyErrWithText.errorText, "explicit legacy error");
+
+		// Structured error object without error.message/error.type (e.g. { code: 429 } + sibling message, or {}) is ALWAYS an error
+		const structuredCodeErr = parseCliOutput(
+			JSON.stringify({
+				event: "result",
+				result: { response: "partial", error: { code: 429 }, message: "quota exceeded" },
+			}),
+		);
+		assert.equal(structuredCodeErr.json, true);
+		assert.equal(structuredCodeErr.isError, true);
+		assert.match(structuredCodeErr.errorText ?? "", /429/);
+		assert.match(structuredCodeErr.errorText ?? "", /quota exceeded/);
+
+		const emptyObjErr = parseCliOutput(
+			JSON.stringify({
+				event: "result",
+				result: { response: "partial", error: {} },
+			}),
+		);
+		assert.equal(emptyObjErr.json, true);
+		assert.equal(emptyObjErr.isError, true);
+		assert.ok(emptyObjErr.errorText && emptyObjErr.errorText.length > 0);
+
+		const nullErrOk = parseCliOutput(
+			JSON.stringify({
+				event: "result",
+				result: { status: "SUCCESS", response: "clean", error: null },
+			}),
+		);
+		assert.equal(nullErrOk.isError, false);
+		assert.equal(nullErrOk.text, "clean");
+
+		// Fallback text reconstruction when no result frame is emitted (even with a truncated trailing line)
+		const partial = [
+			JSON.stringify({ event: "init", conversation_id: "conv-partial", init: { model: "gemini-4-neon" } }),
+			JSON.stringify({
+				event: "step_update",
+				step_update: { step_index: 1, state: "ACTIVE", step_type: "agent_response", text_delta: "Hello " },
+			}),
+			JSON.stringify({
+				event: "step_update",
+				step_update: {
+					step_index: 1,
+					state: "DONE",
+					step_type: "agent_response",
+					text_delta: "world",
+					usage: { input_tokens: 400, output_tokens: 25, total_tokens: 425 },
+				},
+			}),
+			'{"event":"step_update","step_update":{"truncated":true',
+		].join("\n");
+		const partialParsed = parseCliOutput(partial);
+		assert.equal(partialParsed.json, true);
+		assert.equal(partialParsed.isError, false);
+		assert.equal(partialParsed.text, "Hello world");
+		assert.equal(partialParsed.sessionId, "conv-partial");
+		assert.equal(partialParsed.turns, 1);
+		assert.equal(partialParsed.totalTokens, 425);
+
+		// Legacy single JSON object (legacy agy & claude) still parses cleanly
+		const legacyAgy = parseCliOutput(
+			JSON.stringify({
+				response: "legacy ok",
+				conversation_id: "legacy-conv",
+				stats: { inputTokens: 120, outputTokens: 45, totalTokens: 165 },
+				cost: 0.004,
+			}),
+		);
+		assert.equal(legacyAgy.json, true);
+		assert.equal(legacyAgy.isError, false);
+		assert.equal(legacyAgy.text, "legacy ok");
+		assert.equal(legacyAgy.sessionId, "legacy-conv");
+		assert.equal(legacyAgy.totalTokens, 165);
+		assert.equal(legacyAgy.cost, 0.004);
+	});
+
+	it("streams live incremental telemetry before process exit, avoids step_index double-counting, handles split chunks, and preserves session on mid-stream 429", async () => {
+		const fakeAgyStream = writeFixture(
+			"fake-agy-stream.mjs",
+			`#!/usr/bin/env node
+const mode = process.env.FAKE_AGY_STREAM_MODE ?? "normal";
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Drain stdin immediately (stdio: "ignore")
+for await (const _ of process.stdin) {}
+
+if (mode === "rate-limit-midstream") {
+	process.stdout.write(JSON.stringify({
+		event: "init",
+		conversation_id: "agy-conv-rate-429",
+		init: { model: "gemini-4-neon", cwd: process.cwd(), tools: ["run_command"], permission_mode: "auto" },
+	}) + "\\n");
+	await wait(25);
+	process.stdout.write(JSON.stringify({
+		event: "step_update",
+		step_update: {
+			conversation_id: "agy-conv-rate-429",
+			step_index: 2,
+			state: "ACTIVE",
+			step_type: "tool",
+			tool_name: "read_file",
+			tool_info: { name: "read_file", parameters: { Path: "src/index.ts" } },
+		},
+	}) + "\\n");
+	await wait(25);
+	process.stderr.write("HTTP 429 Too Many Requests: quota exceeded, retry-after 60s\\n");
+	process.exit(1);
+}
+
+if (mode === "delta-no-result") {
+	process.stdout.write(JSON.stringify({
+		event: "init",
+		conversation_id: "agy-conv-fallback",
+		init: { model: "gemini-4-neon" },
+	}) + "\\n");
+	await wait(15);
+	// Split a multi-byte UTF-8 character ("世") across two raw byte chunks!
+	const line = Buffer.from(
+		JSON.stringify({
+			event: "step_update",
+			step_update: { step_index: 1, state: "ACTIVE", step_type: "agent_response", text_delta: "Hello 世界" },
+		}) + "\\n",
+		"utf8",
+	);
+	const splitIdx = line.indexOf(0xe4) + 1; // mid-UTF-8 sequence for "世"
+	process.stdout.write(line.subarray(0, splitIdx));
+	await wait(15);
+	process.stdout.write(line.subarray(splitIdx));
+	process.exit(0);
+}
+
+// Normal streaming run with split chunk boundaries and trailing partial line (no final LF)
+const initLine = JSON.stringify({
+	event: "init",
+	conversation_id: "agy-stream-conv-1",
+	init: { model: "gemini-4-neon", cwd: process.cwd(), tools: ["run_command"], permission_mode: "auto" },
+}) + "\\n";
+process.stdout.write(initLine.slice(0, 25));
+await wait(20);
+process.stdout.write(initLine.slice(25));
+await wait(20);
+
+process.stdout.write(JSON.stringify({
+	event: "step_update",
+	step_update: {
+		conversation_id: "agy-stream-conv-1",
+		step_index: 1,
+		state: "DONE",
+		step_type: "agent_response",
+		duration_seconds: 1.2,
+		usage: { input_tokens: 13264, output_tokens: 86, thinking_tokens: 41, cache_read_tokens: 0, total_tokens: 13350 },
+	},
+}) + "\\n");
+await wait(20);
+
+process.stdout.write(JSON.stringify({
+	event: "step_update",
+	step_update: {
+		conversation_id: "agy-stream-conv-1",
+		step_index: 2,
+		state: "ACTIVE",
+		step_type: "tool",
+		tool_name: "run_command",
+		tool_info: { name: "run_command", parameters: { CommandLine: "npm test" } },
+	},
+}) + "\\n");
+await wait(25);
+
+process.stdout.write(JSON.stringify({
+	event: "step_update",
+	step_update: {
+		conversation_id: "agy-stream-conv-1",
+		step_index: 2,
+		state: "DONE",
+		step_type: "tool",
+		tool_name: "run_command",
+		duration_seconds: 0.56,
+		tool_info: { name: "run_command", parameters: { CommandLine: "npm test" }, output: "all passed" },
+	},
+}) + "\\n");
+await wait(20);
+
+// Multiple ACTIVE text_delta frames + DONE for the same step_index: 3
+process.stdout.write(JSON.stringify({
+	event: "step_update",
+	step_update: {
+		conversation_id: "agy-stream-conv-1",
+		step_index: 3,
+		state: "ACTIVE",
+		step_type: "agent_response",
+		text_delta: "DO",
+	},
+}) + "\\n");
+await wait(15);
+process.stdout.write(JSON.stringify({
+	event: "step_update",
+	step_update: {
+		conversation_id: "agy-stream-conv-1",
+		step_index: 3,
+		state: "ACTIVE",
+		step_type: "agent_response",
+		text_delta: "NE\\n",
+	},
+}) + "\\n");
+await wait(15);
+process.stdout.write(JSON.stringify({
+	event: "step_update",
+	step_update: {
+		conversation_id: "agy-stream-conv-1",
+		step_index: 3,
+		state: "DONE",
+		step_type: "agent_response",
+		usage: { input_tokens: 2328, output_tokens: 13, cache_read_tokens: 0, total_tokens: 2341 },
+	},
+}) + "\\n");
+await wait(20);
+
+// Emit final result WITHOUT trailing newline to verify flush-on-close
+process.stdout.write(JSON.stringify({
+	event: "result",
+	result: {
+		conversation_id: "agy-stream-conv-1",
+		status: "SUCCESS",
+		response: "DONE\\n",
+		duration_seconds: 5.91,
+		num_turns: 1,
+		usage: { input_tokens: 15592, output_tokens: 99, thinking_tokens: 52, cache_read_tokens: 11060, total_tokens: 15691 },
+	},
+}));
+`,
+		);
+
+		// 1. Live streaming run: assert incremental telemetry BEFORE child exit and no double-counting
+		let exited = false;
+		const events: Array<{ telemetry: RunnerTelemetry; beforeExit: boolean }> = [];
+		const runner = new ExternalCliRunner({
+			binaryPath: fakeAgyStream,
+			env: { FAKE_AGY_STREAM_MODE: "normal" },
+			onSpawn: (child) => {
+				child.on("exit", () => {
+					exited = true;
+				});
+			},
+		});
+
+		const res = await runner.run({
+			cwd: tmpDir,
+			model: "cli:agy/gemini-4-neon",
+			prompt: "run tests",
+			onTelemetry: (t) => {
+				events.push({ telemetry: { ...t }, beforeExit: !exited });
+			},
+		});
+
+		assert.equal(res.status, "ok", res.error);
+		assert.equal(res.text, "DONE\n");
+		assert.equal(res.sessionId, "agy-stream-conv-1");
+		assert.equal(res.sessionFile, "agy-stream-conv-1");
+		assert.equal(res.telemetry.inputTokens, 15592);
+		assert.equal(res.telemetry.outputTokens, 99);
+		assert.equal(res.telemetry.totalTokens, 15691);
+		assert.equal(res.telemetry.turn, 1);
+
+		const live = events.filter((e) => e.beforeExit).map((e) => e.telemetry);
+		assert.ok(live.some((t) => t.activity.includes("agy initialized") && t.sessionId === "agy-stream-conv-1"), "init emitted live");
+		assert.ok(
+			live.some((t) => t.turn === 1 && t.totalTokens === 13350 && t.inputTokens === 13264 && t.outputTokens === 86),
+			"step 1 agent_response tokens emitted live",
+		);
+		assert.ok(
+			live.some((t) => t.toolName === "run_command" && t.activity.includes("tool #1 run_command") && t.activity.includes("npm test")),
+			"tool ACTIVE emitted live with concise summary",
+		);
+		assert.ok(
+			live.some((t) => t.toolName === undefined && t.activity === "tool #1 run_command done"),
+			"tool DONE kept tool #1 without double-counting step_index 2",
+		);
+		const respondingEvents = live.filter((t) => t.activity === "responding...");
+		assert.equal(respondingEvents.length, 1, "repeated ACTIVE text_delta frames on same step_index should be throttled to 1 emit");
+		assert.equal(respondingEvents[0].turn, 2, "step 3 agent_response incremented turn to 2");
+		assert.ok(
+			live.some((t) => t.activity === "turn 2 done" && t.turn === 2 && t.totalTokens === 15691),
+			"step 3 DONE kept turn 2 without double-counting and accumulated live tokens",
+		);
+		assert.equal(
+			events.some((e) => e.telemetry.turn > 2),
+			false,
+			"turn count never double-counted past 2",
+		);
+
+		// 2. Mid-stream 429 after init -> quota_paused preserving conversation_id as sessionFile
+		const rateEvents: RunnerTelemetry[] = [];
+		const rateRunner = new AgyRunner({
+			binaryPath: fakeAgyStream,
+			env: { FAKE_AGY_STREAM_MODE: "rate-limit-midstream" },
+		});
+		const rateRes = await rateRunner.run({
+			cwd: tmpDir,
+			model: "cli:agy/gemini-4-neon",
+			prompt: "do work",
+			onTelemetry: (t) => rateEvents.push({ ...t }),
+		});
+		assert.equal(rateRes.status, "quota_paused", rateRes.error);
+		assert.equal(rateRes.sessionId, "agy-conv-rate-429");
+		assert.equal(rateRes.sessionFile, "agy-conv-rate-429");
+		assert.ok(rateEvents.some((t) => t.toolName === "read_file" && t.activity.includes("src/index.ts")));
+
+		// 3. Split multi-byte UTF-8 text_delta without result frame -> fallback text reconstruction
+		const fallbackRunner = new AgyRunner({
+			binaryPath: fakeAgyStream,
+			env: { FAKE_AGY_STREAM_MODE: "delta-no-result" },
+		});
+		const fallbackRes = await fallbackRunner.run({
+			cwd: tmpDir,
+			model: "cli:agy",
+			prompt: "say hi",
+		});
+		assert.equal(fallbackRes.status, "ok", fallbackRes.error);
+		assert.equal(fallbackRes.text, "Hello 世界");
+		assert.equal(fallbackRes.sessionId, "agy-conv-fallback");
+		assert.equal(fallbackRes.sessionFile, "agy-conv-fallback");
+	});
+
+	it("preserves explicit errors with response text, retains reconstructed text_delta on abnormal exit, and handles oversized (>4 MiB) tool and result frames safely", async () => {
+		const fakeAgyEdge = writeFixture(
+			"fake-agy-stream-edge.mjs",
+			`#!/usr/bin/env node
+const mode = process.env.FAKE_AGY_EDGE_MODE ?? "error-with-text";
+for await (const _ of process.stdin) {}
+
+if (mode === "error-with-text") {
+	process.stdout.write(JSON.stringify({
+		event: "init",
+		conversation_id: "agy-conv-err-text",
+		init: { model: "gemini-4-neon" },
+	}) + "\\n");
+	process.stdout.write(JSON.stringify({
+		event: "result",
+		result: {
+			conversation_id: "agy-conv-err-text",
+			response: "partial response before limit",
+			error: "429 quota exceeded",
+		},
+	}) + "\\n");
+	process.exit(0);
+}
+
+if (mode === "nonzero-delta") {
+	process.stdout.write(JSON.stringify({
+		event: "init",
+		conversation_id: "agy-conv-nonzero-delta",
+		init: { model: "gemini-4-neon" },
+	}) + "\\n");
+	process.stdout.write(JSON.stringify({
+		event: "step_update",
+		step_update: { step_index: 1, state: "ACTIVE", step_type: "agent_response", text_delta: "partial " },
+	}) + "\\n");
+	process.stdout.write(JSON.stringify({
+		event: "step_update",
+		step_update: { step_index: 1, state: "ACTIVE", step_type: "agent_response", text_delta: "answer" },
+	}) + "\\n");
+	process.stderr.write("unexpected crash\\n");
+	process.exit(1);
+}
+
+if (mode === "oversized-tool-then-result") {
+	process.stdout.write(JSON.stringify({
+		event: "init",
+		conversation_id: "agy-conv-big-tool",
+		init: { model: "gemini-4-neon" },
+	}) + "\\n");
+	process.stdout.write(JSON.stringify({
+		event: "step_update",
+		step_update: {
+			conversation_id: "agy-conv-big-tool",
+			step_index: 2,
+			state: "ACTIVE",
+			step_type: "tool",
+			tool_name: "run_command",
+			tool_info: { name: "run_command", parameters: { CommandLine: "cat huge.log" } },
+		},
+	}) + "\\n");
+	process.stdout.write(JSON.stringify({
+		event: "step_update",
+		step_update: {
+			conversation_id: "agy-conv-big-tool",
+			step_index: 2,
+			state: "DONE",
+			step_type: "tool",
+			tool_name: "run_command",
+			tool_info: { name: "run_command", output: "A".repeat(5 * 1024 * 1024) },
+		},
+	}) + "\\n");
+	process.stdout.write(JSON.stringify({
+		event: "result",
+		result: {
+			conversation_id: "agy-conv-big-tool",
+			status: "SUCCESS",
+			response: "AFTER_BIG_TOOL\\n",
+			num_turns: 1,
+			usage: { input_tokens: 100, output_tokens: 20, total_tokens: 120 },
+		},
+	}) + "\\n");
+	process.stdout.end();
+} else if (mode === "oversized-result-ok") {
+	process.stdout.write(JSON.stringify({
+		event: "init",
+		conversation_id: "agy-conv-big-res-ok",
+		init: { model: "gemini-4-neon" },
+	}) + "\\n");
+	process.stdout.write(JSON.stringify({
+		event: "result",
+		result: {
+			conversation_id: "agy-conv-big-res-ok",
+			status: "SUCCESS",
+			response: "X".repeat(5 * 1024 * 1024),
+			num_turns: 1,
+			usage: { input_tokens: 500, output_tokens: 50, total_tokens: 550 },
+		},
+	}) + "\\n");
+	process.stdout.end();
+} else if (mode === "oversized-result-error") {
+	process.stdout.write(JSON.stringify({
+		event: "init",
+		conversation_id: "agy-conv-big-res-err",
+		init: { model: "gemini-4-neon" },
+	}) + "\\n");
+	process.stdout.write(JSON.stringify({
+		event: "result",
+		result: {
+			conversation_id: "agy-conv-big-res-err",
+			status: "ERROR",
+			response: "Y".repeat(5 * 1024 * 1024),
+			error: "429 quota exceeded on big result",
+		},
+	}) + "\\n");
+	process.stdout.end();
+} else if (mode === "structured-code-error") {
+	process.stdout.write(JSON.stringify({
+		event: "init",
+		conversation_id: "agy-conv-struct-429",
+		init: { model: "gemini-4-neon" },
+	}) + "\\n");
+	process.stdout.write(JSON.stringify({
+		event: "result",
+		result: {
+			conversation_id: "agy-conv-struct-429",
+			response: "partial",
+			error: { code: 429 },
+			message: "quota exceeded",
+		},
+	}) + "\\n");
+	process.stdout.end();
+} else if (mode === "oversized-corrupt-terminal") {
+	process.stdout.write(JSON.stringify({
+		event: "init",
+		conversation_id: "agy-conv-big-corrupt",
+		init: { model: "gemini-4-neon" },
+	}) + "\\n");
+	process.stdout.write('{"event":"result","result":{"response":"' + "Z".repeat(5 * 1024 * 1024));
+	process.stdout.end();
+}
+`,
+		);
+
+		// 1. Explicit error field with accompanying response text -> quota_paused + text preserved
+		const errWithTextRes = await new AgyRunner({
+			binaryPath: fakeAgyEdge,
+			env: { FAKE_AGY_EDGE_MODE: "error-with-text" },
+		}).run({ cwd: tmpDir, model: "cli:agy", prompt: "test" });
+		assert.equal(errWithTextRes.status, "quota_paused");
+		assert.equal(errWithTextRes.text, "partial response before limit");
+		assert.equal(errWithTextRes.sessionId, "agy-conv-err-text");
+
+		// 2. Non-zero exit after text_delta -> error status + reconstructed fallback text + session preserved
+		const nonzeroDeltaRes = await new AgyRunner({
+			binaryPath: fakeAgyEdge,
+			env: { FAKE_AGY_EDGE_MODE: "nonzero-delta" },
+		}).run({ cwd: tmpDir, model: "cli:agy", prompt: "test" });
+		assert.equal(nonzeroDeltaRes.status, "error");
+		assert.equal(nonzeroDeltaRes.exitCode, 1);
+		assert.equal(nonzeroDeltaRes.text, "partial answer");
+		assert.equal(nonzeroDeltaRes.sessionId, "agy-conv-nonzero-delta");
+		assert.equal(nonzeroDeltaRes.sessionFile, "agy-conv-nonzero-delta");
+
+		// 3. Oversized (> 4 MiB) tool output followed by a valid result -> succeeds cleanly with live tool telemetry
+		const bigToolEvents: RunnerTelemetry[] = [];
+		const bigToolRes = await new AgyRunner({
+			binaryPath: fakeAgyEdge,
+			env: { FAKE_AGY_EDGE_MODE: "oversized-tool-then-result" },
+		}).run({
+			cwd: tmpDir,
+			model: "cli:agy",
+			prompt: "test",
+			onTelemetry: (t) => bigToolEvents.push({ ...t }),
+		});
+		assert.equal(bigToolRes.status, "ok", bigToolRes.error);
+		assert.equal(bigToolRes.text, "AFTER_BIG_TOOL\n");
+		assert.equal(bigToolRes.sessionId, "agy-conv-big-tool");
+		assert.ok(bigToolEvents.some((t) => t.toolName === "run_command" && t.activity.includes("cat huge.log")));
+
+		// 4. Oversized (> 4 MiB, < STDOUT_CAP) SUCCESS result -> recovered from retained stdout
+		const bigOkRes = await new AgyRunner({
+			binaryPath: fakeAgyEdge,
+			env: { FAKE_AGY_EDGE_MODE: "oversized-result-ok" },
+		}).run({ cwd: tmpDir, model: "cli:agy", prompt: "test" });
+		assert.equal(bigOkRes.status, "ok", bigOkRes.error);
+		assert.equal(bigOkRes.text.length, 5 * 1024 * 1024);
+		assert.equal(bigOkRes.sessionId, "agy-conv-big-res-ok");
+		assert.equal(bigOkRes.telemetry.totalTokens, 550);
+
+		// 5. Oversized (> 4 MiB, < STDOUT_CAP) ERROR result -> recovered as quota_paused (never silently ok!)
+		const bigErrRes = await new AgyRunner({
+			binaryPath: fakeAgyEdge,
+			env: { FAKE_AGY_EDGE_MODE: "oversized-result-error" },
+		}).run({ cwd: tmpDir, model: "cli:agy", prompt: "test" });
+		assert.equal(bigErrRes.status, "quota_paused");
+		assert.match(bigErrRes.error ?? "", /quota/i);
+		assert.equal(bigErrRes.sessionId, "agy-conv-big-res-err");
+
+		// 6. Structured error object ({ code: 429 } + sibling message) on exit 0 -> quota_paused + session preserved
+		const struct429Res = await new AgyRunner({
+			binaryPath: fakeAgyEdge,
+			env: { FAKE_AGY_EDGE_MODE: "structured-code-error" },
+		}).run({ cwd: tmpDir, model: "cli:agy", prompt: "test" });
+		assert.equal(struct429Res.status, "quota_paused");
+		assert.match(struct429Res.error ?? "", /429|quota/i);
+		assert.equal(struct429Res.text, "partial");
+		assert.equal(struct429Res.sessionId, "agy-conv-struct-429");
+
+		// 7. Oversized unrecoverable/corrupt terminal frame on exit 0 -> fails closed (never silently ok!)
+		const bigCorruptRes = await new AgyRunner({
+			binaryPath: fakeAgyEdge,
+			env: { FAKE_AGY_EDGE_MODE: "oversized-corrupt-terminal" },
+		}).run({ cwd: tmpDir, model: "cli:agy", prompt: "test" });
+		assert.equal(bigCorruptRes.status, "error");
+		assert.match(bigCorruptRes.error ?? "", /oversized frame/i);
+		assert.equal(bigCorruptRes.sessionId, "agy-conv-big-corrupt");
 	});
 });

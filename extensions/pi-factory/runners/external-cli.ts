@@ -111,9 +111,9 @@ export function buildCliArgs(backend: CliBackend, o: CliArgsInput): string[] {
 		// inside `--sandbox` + `allowNonWorkspaceAccess:false`; FactoryEngine's SHA-256 treeDigest enforces
 		// fail-closed `DIRTY_MUTATION` if a read-only seat ever mutates a single byte.
 		const readOnlySettings = JSON.stringify({ allowNonWorkspaceAccess: false });
-		return ["--output-format", "json", "--disable-slash-commands", "--sandbox", "--mode", "auto", "--settings", readOnlySettings, ...model, ...resume, `--print=${o.prompt}`];
+		return ["--output-format", "stream-json", "--disable-slash-commands", "--sandbox", "--mode", "auto", "--settings", readOnlySettings, ...model, ...resume, `--print=${o.prompt}`];
 	}
-	return ["--output-format", "json", "--disable-slash-commands", "--sandbox", "--mode", "auto", ...model, ...resume, `--print=${o.prompt}`];
+	return ["--output-format", "stream-json", "--disable-slash-commands", "--sandbox", "--mode", "auto", ...model, ...resume, `--print=${o.prompt}`];
 }
 
 const BIN_ENV: Record<CliBackend, string> = { claude: "PI_FACTORY_CLAUDE_BIN", agy: "PI_FACTORY_AGY_BIN" };
@@ -161,6 +161,494 @@ export interface ParsedCliOutput {
 	turns: number;
 }
 
+const MAX_STREAM_LINE_CHARS = 4 * 1024 * 1024;
+const RECONSTRUCT_TEXT_CAP = 4 * 1024 * 1024;
+
+function extractUsage(usage: Json): { inputTokens: number; outputTokens: number; totalTokens: number } {
+	const rawInput = num(usage.input_tokens);
+	const cacheReadInput = num(usage.cache_read_input_tokens);
+	const cacheCreateInput = num(usage.cache_creation_input_tokens);
+	const cacheReadAgy = num(usage.cache_read_tokens);
+	const outputTokens = num(usage.output_tokens) || num(usage.outputTokens) || num(usage.completion_tokens);
+	const reportedTotal = num(usage.total_tokens) || num(usage.totalTokens);
+
+	let inputTokens: number;
+	if (rawInput > 0 || cacheReadInput > 0 || cacheCreateInput > 0 || cacheReadAgy > 0) {
+		// Claude reports uncached input_tokens + separate cache_read_input_tokens / cache_creation_input_tokens.
+		// Agy reports cache_read_tokens; when reportedTotal === rawInput + outputTokens, rawInput already includes cache_read_tokens.
+		const agyCacheAlreadyIncluded = cacheReadAgy > 0 && reportedTotal > 0 && rawInput + outputTokens === reportedTotal;
+		inputTokens = rawInput + cacheReadInput + cacheCreateInput + (agyCacheAlreadyIncluded ? 0 : cacheReadAgy);
+	} else {
+		inputTokens = num(usage.inputTokens) || num(usage.prompt_tokens);
+	}
+	const totalTokens = reportedTotal || inputTokens + outputTokens;
+	return { inputTokens, outputTokens, totalTokens };
+}
+
+function sanitizeBrief(raw: string, maxLen: number): string {
+	const clean = raw
+		.replace(PROBE_ANSI_RE, "")
+		.replace(/[\x00-\x1f\x7f]+/g, " ")
+		.replace(/\s+/g, " ")
+		.trim();
+	if (!clean) return "";
+	return clean.length > maxLen ? `${clean.slice(0, maxLen - 1)}…` : clean;
+}
+
+function summarizeAgyToolParams(params: unknown): string {
+	if (!isRecord(params)) return "";
+	const pick =
+		params.CommandLine ??
+		params.command ??
+		params.Path ??
+		params.path ??
+		params.file_path ??
+		params.TargetFile ??
+		params.AbsolutePath ??
+		params.Query ??
+		params.query ??
+		params.Pattern ??
+		params.pattern ??
+		params.Url ??
+		params.url ??
+		params.toolSummary;
+	if (typeof pick !== "string") return "";
+	return sanitizeBrief(pick, 48);
+}
+
+function hasExplicitErrorValue(v: unknown): boolean {
+	if (v === undefined || v === null || v === false || v === "") return false;
+	if (typeof v === "string") return v.trim().length > 0;
+	if (typeof v === "number") return Number.isFinite(v) && v !== 0;
+	if (typeof v === "boolean") return v === true;
+	if (Array.isArray(v)) return v.length > 0;
+	if (isRecord(v)) return true;
+	return false;
+}
+
+function describeErrorValue(v: unknown): string | undefined {
+	if (typeof v === "string") return v.trim() || undefined;
+	if (typeof v === "number" && Number.isFinite(v) && v !== 0) return String(v);
+	if (isRecord(v)) {
+		const msg = str(v.message, v.error, v.detail, v.reason, v.type, v.status);
+		const code = typeof v.code === "number" && Number.isFinite(v.code) ? String(v.code) : str(v.code);
+		if (code && msg) return msg.includes(code) ? msg : `${code}: ${msg}`;
+		if (msg) return msg;
+		if (code) return `error code ${code}`;
+		try {
+			const serialized = JSON.stringify(v);
+			if (serialized && serialized !== "{}") return serialized.slice(0, 300);
+		} catch {
+			// ignore circular structures
+		}
+		return undefined;
+	}
+	return undefined;
+}
+
+function extractExplicitError(obj: Json): { hasError: boolean; text?: string } {
+	const hasErr = hasExplicitErrorValue(obj.error) || hasExplicitErrorValue(obj.error_message);
+	if (!hasErr) return { hasError: false };
+	const fromError = describeErrorValue(obj.error) ?? str(obj.error_message);
+	const fallbackMsg = str(obj.error_message, obj.message, obj.detail);
+	if (fromError && fallbackMsg && !fromError.includes(fallbackMsg) && !fallbackMsg.includes(fromError)) {
+		return { hasError: true, text: `${fromError}: ${fallbackMsg}` };
+	}
+	return { hasError: true, text: fromError ?? fallbackMsg };
+}
+
+function isAgyStreamEvent(rec: Json): boolean {
+	if (typeof rec.event !== "string") return false;
+	if (rec.event === "init") return isRecord(rec.init) || typeof rec.conversation_id === "string";
+	if (rec.event === "step_update") return isRecord(rec.step_update);
+	if (rec.event === "result") return isRecord(rec.result);
+	if (rec.event === "error") return rec.error !== undefined || typeof rec.message === "string";
+	return false;
+}
+
+/**
+ * Bounded UTF-8 streaming line splitter for `agy --output-format stream-json`.
+ * Safely handles multi-byte UTF-8 and line boundaries split across chunks, flushes trailing partial lines
+ * on `end()`, and drops oversized single lines (> `maxLineChars`) without buffering unbounded memory.
+ */
+class BoundedLineSplitter {
+	private readonly decoder = new TextDecoder("utf-8");
+	private readonly onLine: (line: string) => void;
+	private readonly maxLineChars: number;
+	private buffer: string;
+	private droppingLine: boolean;
+	private droppedLines: number;
+
+	constructor(onLine: (line: string) => void, maxLineChars: number = MAX_STREAM_LINE_CHARS) {
+		this.onLine = onLine;
+		this.maxLineChars = maxLineChars;
+		this.buffer = "";
+		this.droppingLine = false;
+		this.droppedLines = 0;
+	}
+
+	droppedCount(): number {
+		return this.droppedLines;
+	}
+
+	push(chunk: Uint8Array): void {
+		const text = this.decoder.decode(chunk, { stream: true });
+		if (text) this.append(text);
+	}
+
+	end(): void {
+		const tail = this.decoder.decode();
+		if (tail) this.append(tail);
+		if (!this.droppingLine && this.buffer.length > 0) {
+			const rest = this.buffer.endsWith("\r") ? this.buffer.slice(0, -1) : this.buffer;
+			this.buffer = "";
+			if (rest) this.onLine(rest);
+		} else {
+			this.buffer = "";
+			this.droppingLine = false;
+		}
+	}
+
+	private append(text: string): void {
+		let start = 0;
+		while (start < text.length) {
+			const nl = text.indexOf("\n", start);
+			if (nl === -1) {
+				if (!this.droppingLine) {
+					const piece = text.slice(start);
+					if (this.buffer.length + piece.length > this.maxLineChars) {
+						this.buffer = "";
+						this.droppingLine = true;
+						this.droppedLines += 1;
+					} else {
+						this.buffer += piece;
+					}
+				}
+				return;
+			}
+			if (this.droppingLine) {
+				this.droppingLine = false;
+				this.buffer = "";
+			} else {
+				const piece = text.slice(start, nl);
+				if (this.buffer.length + piece.length <= this.maxLineChars) {
+					let line = this.buffer + piece;
+					this.buffer = "";
+					if (line.endsWith("\r")) line = line.slice(0, -1);
+					if (line) this.onLine(line);
+				} else {
+					this.buffer = "";
+					this.droppedLines += 1;
+				}
+			}
+			start = nl + 1;
+		}
+	}
+}
+
+/**
+ * Incremental parser for `agy --output-format stream-json` NDJSON events.
+ * Shared between live streaming in `executeCliRun` and batch parsing in `parseCliOutput`.
+ */
+class AgyStreamParser {
+	private seenEvents: number;
+	private sessionId: string | undefined;
+	private readonly seenToolSteps: Set<number>;
+	private toolCount: number;
+	private readonly seenResponseSteps: Set<number>;
+	private readonly stepUsage: Map<number, { inputTokens: number; outputTokens: number; totalTokens: number }>;
+	private syntheticIdx: number;
+	private readonly stepDeltas: Map<number, string>;
+	private lastDeltaStepKey: number | undefined;
+	private reconstructedChars: number;
+	private readonly stepLastActivity: Map<number, string>;
+	private resultObj: Json | undefined;
+	private streamError: string | undefined;
+	private inputTokens: number;
+	private outputTokens: number;
+	private totalTokens: number;
+	private cost: number;
+	private turns: number;
+
+	constructor() {
+		this.seenEvents = 0;
+		this.sessionId = undefined;
+		this.seenToolSteps = new Set<number>();
+		this.toolCount = 0;
+		this.seenResponseSteps = new Set<number>();
+		this.stepUsage = new Map<number, { inputTokens: number; outputTokens: number; totalTokens: number }>();
+		this.syntheticIdx = -1;
+		this.stepDeltas = new Map<number, string>();
+		this.lastDeltaStepKey = undefined;
+		this.reconstructedChars = 0;
+		this.stepLastActivity = new Map<number, string>();
+		this.resultObj = undefined;
+		this.streamError = undefined;
+		this.inputTokens = 0;
+		this.outputTokens = 0;
+		this.totalTokens = 0;
+		this.cost = 0;
+		this.turns = 0;
+	}
+
+	hasEvents(): boolean {
+		return this.seenEvents > 0;
+	}
+
+	hasResult(): boolean {
+		return this.resultObj !== undefined;
+	}
+
+	private sumStepUsage(): { inputTokens: number; outputTokens: number; totalTokens: number } {
+		let inputTokens = 0;
+		let outputTokens = 0;
+		let totalTokens = 0;
+		for (const u of this.stepUsage.values()) {
+			inputTokens += u.inputTokens;
+			outputTokens += u.outputTokens;
+			totalTokens += u.totalTokens;
+		}
+		return { inputTokens, outputTokens, totalTokens };
+	}
+
+	private syncTelemetryTotals(telemetry: RunnerTelemetry): void {
+		telemetry.inputTokens = this.inputTokens;
+		telemetry.outputTokens = this.outputTokens;
+		telemetry.totalTokens = this.totalTokens;
+		telemetry.cost = this.cost;
+		if (this.turns > 0) telemetry.turn = this.turns;
+		if (this.sessionId) {
+			telemetry.sessionId = this.sessionId;
+			telemetry.sessionFile = this.sessionId;
+		}
+	}
+
+	/** Consume one parsed JSON record. Returns true if `telemetry` was meaningfully updated and should be emitted. */
+	consume(rec: Json, telemetry?: RunnerTelemetry): boolean {
+		if (!isAgyStreamEvent(rec)) return false;
+		this.seenEvents += 1;
+
+		if (rec.event === "init") {
+			const initObj = isRecord(rec.init) ? rec.init : undefined;
+			const convId = str(rec.conversation_id, initObj?.conversation_id, rec.session_id);
+			if (convId) this.sessionId = convId;
+			const model = str(initObj?.model);
+			const modelTag = model ? sanitizeBrief(model, 40) : "";
+			if (telemetry) {
+				this.syncTelemetryTotals(telemetry);
+				telemetry.toolName = undefined;
+				telemetry.activity = modelTag ? `agy initialized (${modelTag})` : "agy initialized";
+			}
+			return true;
+		}
+
+		if (rec.event === "step_update" && isRecord(rec.step_update)) {
+			const su = rec.step_update;
+			const convId = str(su.conversation_id, rec.conversation_id);
+			let sessionDiscovered = false;
+			if (convId && !this.sessionId) {
+				this.sessionId = convId;
+				sessionDiscovered = true;
+			}
+			const stepIndex = typeof su.step_index === "number" && Number.isFinite(su.step_index) ? su.step_index : undefined;
+			const stepType = typeof su.step_type === "string" ? su.step_type : "";
+			const state = typeof su.state === "string" ? su.state.toUpperCase() : "";
+
+			if (stepType === "tool") {
+				const rawName = str(su.tool_name, isRecord(su.tool_info) ? su.tool_info.name : undefined) ?? "tool";
+				const toolName = sanitizeBrief(rawName, 40) || "tool";
+				let isNewToolStep = false;
+				if (stepIndex !== undefined) {
+					if (!this.seenToolSteps.has(stepIndex)) {
+						this.seenToolSteps.add(stepIndex);
+						this.toolCount += 1;
+						isNewToolStep = true;
+					}
+				} else if (state !== "DONE" && state !== "ERROR" && state !== "FAILED") {
+					this.toolCount += 1;
+					isNewToolStep = true;
+				}
+				const params = isRecord(su.tool_info) ? su.tool_info.parameters : undefined;
+				const summary = summarizeAgyToolParams(params);
+				const isTerminal = state === "DONE" || state === "ERROR" || state === "FAILED";
+				const nextActivity = isTerminal
+					? `tool #${this.toolCount} ${toolName} ${state === "DONE" ? "done" : "failed"}`
+					: sanitizeBrief(summary ? `tool #${this.toolCount} ${toolName}: ${summary}` : `tool #${this.toolCount} ${toolName}`, 96);
+
+				if (telemetry) {
+					this.syncTelemetryTotals(telemetry);
+					const prevActivity = stepIndex !== undefined ? this.stepLastActivity.get(stepIndex) : undefined;
+					if (stepIndex !== undefined) this.stepLastActivity.set(stepIndex, nextActivity);
+					if (isTerminal) {
+						telemetry.toolName = undefined;
+					} else {
+						telemetry.toolName = toolName;
+					}
+					const changed = isNewToolStep || sessionDiscovered || isTerminal || nextActivity !== prevActivity;
+					telemetry.activity = nextActivity;
+					return changed;
+				}
+				return true;
+			}
+
+			if (stepType === "agent_response") {
+				let isNewStep = false;
+				if (stepIndex !== undefined) {
+					if (!this.seenResponseSteps.has(stepIndex)) {
+						this.seenResponseSteps.add(stepIndex);
+						isNewStep = true;
+					}
+				} else if (state === "DONE" || (state === "ACTIVE" && this.seenResponseSteps.size === 0)) {
+					this.seenResponseSteps.add(this.syntheticIdx--);
+					isNewStep = true;
+				}
+				this.turns = Math.max(this.turns, this.seenResponseSteps.size);
+
+				if (typeof su.text_delta === "string" && su.text_delta.length > 0) {
+					const key = stepIndex ?? -1;
+					const prev = this.stepDeltas.get(key) ?? "";
+					if (this.reconstructedChars + su.text_delta.length <= RECONSTRUCT_TEXT_CAP) {
+						this.stepDeltas.set(key, prev + su.text_delta);
+						this.reconstructedChars += su.text_delta.length;
+						this.lastDeltaStepKey = key;
+					}
+				}
+
+				let usageChanged = false;
+				if (isRecord(su.usage)) {
+					const u = extractUsage(su.usage);
+					if (u.inputTokens > 0 || u.outputTokens > 0 || u.totalTokens > 0) {
+						const key = stepIndex ?? this.syntheticIdx--;
+						this.stepUsage.set(key, u);
+						const sums = this.sumStepUsage();
+						if (sums.inputTokens !== this.inputTokens || sums.outputTokens !== this.outputTokens || sums.totalTokens !== this.totalTokens) {
+							this.inputTokens = sums.inputTokens;
+							this.outputTokens = sums.outputTokens;
+							this.totalTokens = sums.totalTokens;
+							usageChanged = true;
+						}
+					}
+				}
+
+				const nextActivity =
+					state === "DONE"
+						? `turn ${this.turns} done`
+						: typeof su.text_delta === "string" && su.text_delta.length > 0
+							? "responding..."
+							: "thinking...";
+
+				if (telemetry) {
+					this.syncTelemetryTotals(telemetry);
+					telemetry.toolName = undefined;
+					const prevActivity = stepIndex !== undefined ? this.stepLastActivity.get(stepIndex) : undefined;
+					if (stepIndex !== undefined) this.stepLastActivity.set(stepIndex, nextActivity);
+					const changed = isNewStep || usageChanged || sessionDiscovered || nextActivity !== prevActivity;
+					if (changed) telemetry.activity = nextActivity;
+					return changed;
+				}
+				return true;
+			}
+
+			if (sessionDiscovered && telemetry) {
+				this.syncTelemetryTotals(telemetry);
+				return true;
+			}
+			return false;
+		}
+
+		if (rec.event === "result" && isRecord(rec.result)) {
+			const r = rec.result;
+			this.resultObj = r;
+			const convId = str(r.conversation_id, rec.conversation_id, r.session_id, rec.session_id);
+			if (convId) this.sessionId = convId;
+			const numTurns = num(r.num_turns);
+			if (numTurns > 0) this.turns = numTurns;
+			if (isRecord(r.usage)) {
+				const u = extractUsage(r.usage);
+				if (u.inputTokens > 0 || u.outputTokens > 0 || u.totalTokens > 0) {
+					this.inputTokens = u.inputTokens;
+					this.outputTokens = u.outputTokens;
+					this.totalTokens = u.totalTokens;
+				}
+			}
+			const cost = num(r.total_cost_usd) || num(r.cost_usd) || num(r.cost) || (isRecord(r.cost) ? num(r.cost.total) : 0);
+			if (cost > 0) this.cost = cost;
+			if (telemetry) {
+				this.syncTelemetryTotals(telemetry);
+				telemetry.toolName = undefined;
+				telemetry.activity = "result received";
+			}
+			return true;
+		}
+
+		if (rec.event === "error") {
+			const convId = str(rec.conversation_id, rec.session_id);
+			if (convId) this.sessionId = convId;
+			const explicit = extractExplicitError(rec);
+			this.streamError = explicit.text ?? str(rec.message, rec.detail) ?? "CLI reported an error";
+			if (telemetry) {
+				this.syncTelemetryTotals(telemetry);
+				telemetry.toolName = undefined;
+				telemetry.activity = "error";
+			}
+			return true;
+		}
+
+		return false;
+	}
+
+	toParsedOutput(): ParsedCliOutput {
+		const r = this.resultObj;
+		const reconstructed = this.lastDeltaStepKey !== undefined ? (this.stepDeltas.get(this.lastDeltaStepKey) ?? "") : "";
+		const responseText = r ? str(r.response, r.result, r.text) : undefined;
+		const text = responseText ?? reconstructed;
+		const resultErr = r ? extractExplicitError(r) : { hasError: false, text: undefined };
+		const rawStatus = r ? str(r.status) : undefined;
+		const statusUpper = rawStatus?.toUpperCase();
+		const nonSuccessStatus = Boolean(statusUpper && statusUpper !== "SUCCESS" && statusUpper !== "OK");
+		const isError = Boolean(
+			resultErr.hasError ||
+				this.streamError ||
+				r?.is_error === true ||
+				r?.isError === true ||
+				(typeof r?.subtype === "string" && r.subtype.startsWith("error")) ||
+				nonSuccessStatus,
+		);
+		const errorText = isError
+			? (resultErr.text ?? this.streamError ?? (r ? str(r.message) : undefined) ?? (text || rawStatus || (r ? str(r.subtype) : undefined) || "CLI reported an error"))
+			: undefined;
+		return {
+			json: true,
+			text,
+			sessionId: this.sessionId,
+			isError,
+			errorText,
+			inputTokens: this.inputTokens,
+			outputTokens: this.outputTokens,
+			totalTokens: this.totalTokens,
+			cost: this.cost,
+			turns: this.turns,
+		};
+	}
+}
+
+function parseAgyStreamFromStdout(stdout: string): { parser: AgyStreamParser; unparsedLines: number } {
+	const parser = new AgyStreamParser();
+	let unparsedLines = 0;
+	for (const rawLine of stdout.split(/\r?\n/)) {
+		const line = rawLine.trim();
+		if (!line) continue;
+		try {
+			const parsed = JSON.parse(line) as unknown;
+			if (isRecord(parsed)) parser.consume(parsed);
+			else unparsedLines += 1;
+		} catch {
+			unparsedLines += 1;
+		}
+	}
+	return { parser, unparsedLines };
+}
+
 function pickResultObject(v: unknown): Json | undefined {
 	if (isRecord(v)) return v;
 	if (Array.isArray(v)) {
@@ -171,15 +659,30 @@ function pickResultObject(v: unknown): Json | undefined {
 }
 
 /**
- * Parse CLI stdout: a JSON object (or array / JSONL whose last `type:"result"` record wins) with
- * `result`/`response`/`text`, `session_id`/`conversation_id`, usage and `is_error`; otherwise plain text.
+ * Parse CLI stdout: `agy --output-format stream-json` NDJSON, a JSON object (or array / JSONL whose
+ * last `type:"result"` record wins) with `result`/`response`/`text`, `session_id`/`conversation_id`,
+ * usage and `is_error`; otherwise plain text.
  */
 export function parseCliOutput(stdout: string): ParsedCliOutput {
 	const trimmed = stdout.trim();
 	let obj: Json | undefined;
 	if (trimmed) {
 		try {
-			obj = pickResultObject(JSON.parse(trimmed));
+			const parsed = JSON.parse(trimmed) as unknown;
+			if (isRecord(parsed) && isAgyStreamEvent(parsed)) {
+				const agy = new AgyStreamParser();
+				agy.consume(parsed);
+				return agy.toParsedOutput();
+			}
+			if (Array.isArray(parsed)) {
+				const objs = parsed.filter(isRecord);
+				if (objs.some(isAgyStreamEvent)) {
+					const agy = new AgyStreamParser();
+					for (const rec of objs) agy.consume(rec);
+					return agy.toParsedOutput();
+				}
+			}
+			obj = pickResultObject(parsed);
 		} catch {
 			const lines = trimmed.split(/\r?\n/).filter((l) => l.trim());
 			const recs: Json[] = [];
@@ -188,27 +691,30 @@ export function parseCliOutput(stdout: string): ParsedCliOutput {
 					const p = JSON.parse(l) as unknown;
 					if (isRecord(p)) recs.push(p);
 				} catch {
-					// not JSONL
+					// not JSONL (or truncated trailing line)
 				}
+			}
+			if (recs.some(isAgyStreamEvent)) {
+				const agy = new AgyStreamParser();
+				for (const rec of recs) agy.consume(rec);
+				return agy.toParsedOutput();
 			}
 			if (recs.length > 0 && recs.length === lines.length) obj = pickResultObject(recs);
 		}
 	}
 	if (!obj) return { json: false, text: stdout.replace(/\s+$/, ""), isError: false, inputTokens: 0, outputTokens: 0, totalTokens: 0, cost: 0, turns: 0 };
 	const usage = isRecord(obj.usage) ? obj.usage : isRecord(obj.stats) ? obj.stats : {};
-	const inputTokens = num(usage.input_tokens) + num(usage.cache_read_input_tokens) + num(usage.cache_creation_input_tokens) || num(usage.inputTokens) || num(usage.prompt_tokens);
-	const outputTokens = num(usage.output_tokens) || num(usage.outputTokens) || num(usage.completion_tokens);
-	const totalTokens = num(usage.total_tokens) || num(usage.totalTokens) || inputTokens + outputTokens;
+	const { inputTokens, outputTokens, totalTokens } = extractUsage(usage);
 	const cost = num(obj.total_cost_usd) || num(obj.cost_usd) || num(obj.cost) || (isRecord(obj.cost) ? num(obj.cost.total) : 0);
 	const text = str(obj.result, obj.response, obj.text) ?? "";
-	const errField = isRecord(obj.error) ? str(obj.error.message, obj.error.type) : str(obj.error);
-	const isError = obj.is_error === true || obj.isError === true || (typeof obj.subtype === "string" && obj.subtype.startsWith("error")) || (!!errField && !text);
+	const explicitErr = extractExplicitError(obj);
+	const isError = obj.is_error === true || obj.isError === true || (typeof obj.subtype === "string" && obj.subtype.startsWith("error")) || explicitErr.hasError;
 	return {
 		json: true,
 		text,
 		sessionId: str(obj.session_id, obj.conversation_id, obj.sessionId, obj.conversationId),
 		isError,
-		errorText: isError ? (errField ?? (text || str(obj.subtype) || "CLI reported an error")) : undefined,
+		errorText: isError ? (explicitErr.text ?? (text || str(obj.subtype) || "CLI reported an error")) : undefined,
 		inputTokens,
 		outputTokens,
 		totalTokens,
@@ -470,13 +976,31 @@ async function executeCliRun(backend: CliBackend, bin: string, ref: CliModelRef,
 		return { ...base, status: "error", text: "", error: `spawn failed: ${(err as Error).message}` };
 	}
 	runnerOpts.onSpawn?.(child);
-	telemetry.turn = 1;
+	telemetry.turn = backend === "agy" ? 0 : 1;
 	telemetry.activity = `${backend} -p running`;
 	emit();
 
 	const stdoutChunks: Buffer[] = [];
 	let stdoutBytes = 0;
 	let stdoutTruncated = false;
+	const agyParser = backend === "agy" ? new AgyStreamParser() : undefined;
+	const agySplitter =
+		agyParser !== undefined
+			? new BoundedLineSplitter((line) => {
+					const trimmed = line.trim();
+					if (!trimmed.startsWith("{")) return;
+					let rec: unknown;
+					try {
+						rec = JSON.parse(trimmed);
+					} catch {
+						return;
+					}
+					if (!isRecord(rec)) return;
+					if (agyParser.consume(rec, telemetry)) {
+						emit();
+					}
+				})
+			: undefined;
 	const stderrTail = new ByteTail(STDERR_TAIL_BYTES);
 	let failure: { status: RunnerStatus; message: string } | undefined;
 	let spawnError: string | undefined;
@@ -535,6 +1059,7 @@ async function executeCliRun(backend: CliBackend, bin: string, ref: CliModelRef,
 
 	child.stdout?.on("data", (chunk: Buffer) => {
 		bumpIdle();
+		agySplitter?.push(chunk);
 		if (stdoutBytes + chunk.length > STDOUT_CAP) {
 			stdoutTruncated = true;
 			return;
@@ -595,14 +1120,42 @@ async function executeCliRun(backend: CliBackend, bin: string, ref: CliModelRef,
 	}
 	await closeLog();
 
+	agySplitter?.end();
+
 	const stdout = Buffer.concat(stdoutChunks).toString("utf8");
-	const parsed = parseCliOutput(stdout);
+	const usedAgyStream = Boolean(agyParser?.hasEvents());
+	const droppedAgyFrames = agySplitter?.droppedCount() ?? 0;
+	let hasVerifiedAgyResult = Boolean(agyParser?.hasResult());
+	let droppedTerminalFrame = false;
+	let parsed: ParsedCliOutput;
+	if (usedAgyStream && agyParser) {
+		if (!hasVerifiedAgyResult && droppedAgyFrames > 0) {
+			if (!stdoutTruncated) {
+				const recovered = parseAgyStreamFromStdout(stdout);
+				if (recovered.parser.hasResult()) {
+					hasVerifiedAgyResult = true;
+					parsed = recovered.parser.toParsedOutput();
+				} else {
+					parsed = recovered.parser.hasEvents() ? recovered.parser.toParsedOutput() : agyParser.toParsedOutput();
+					if (recovered.unparsedLines > 0) droppedTerminalFrame = true;
+				}
+			} else {
+				parsed = agyParser.toParsedOutput();
+				droppedTerminalFrame = true;
+			}
+		} else {
+			parsed = agyParser.toParsedOutput();
+		}
+	} else {
+		parsed = parseCliOutput(stdout);
+	}
 	const stderrText = stderrTail.toString();
 	telemetry.inputTokens = parsed.inputTokens;
 	telemetry.outputTokens = parsed.outputTokens;
 	telemetry.totalTokens = parsed.totalTokens;
 	telemetry.cost = parsed.cost;
 	if (parsed.turns) telemetry.turn = parsed.turns;
+	else if (telemetry.turn === 0) telemetry.turn = 1;
 	const sessionId = parsed.sessionId ?? opts.sessionFile;
 	if (sessionId) {
 		telemetry.sessionId = sessionId;
@@ -618,20 +1171,24 @@ async function executeCliRun(backend: CliBackend, bin: string, ref: CliModelRef,
 		status = "error";
 		error = `spawn error: ${spawnError}`;
 	} else if (code !== 0 || parsed.isError) {
-		const detail = parsed.errorText ?? (parsed.json ? undefined : parsed.text.slice(-2000)) ?? "";
+		const detail = parsed.errorText ?? (parsed.text ? parsed.text.slice(-2000) : undefined) ?? "";
 		const msg = `${backend} exited with code ${code}${sig ? ` (signal ${sig})` : ""}${detail ? `: ${detail}` : ""}`;
-		const quota = [parsed.errorText, parsed.json ? "" : parsed.text, stderrText].find((m) => isQuotaError(m));
+		const quota = [parsed.errorText, parsed.text, stderrText].find((m) => isQuotaError(m));
 		status = quota ? "quota_paused" : "error";
 		error = quota ? `${backend} quota/auth paused: ${(quota.length > 600 ? quota.slice(-600) : quota).trim()}` : msg;
-	} else if (stdoutTruncated) {
+	} else if (droppedTerminalFrame) {
+		status = "error";
+		error = `agy stream dropped oversized frame (> ${MAX_STREAM_LINE_CHARS} chars) without a recoverable result`;
+	} else if (stdoutTruncated && !(usedAgyStream && hasVerifiedAgyResult)) {
 		status = "error";
 		error = `stdout exceeded ${STDOUT_CAP} bytes`;
 	}
+	telemetry.toolName = undefined;
 	telemetry.activity = status === "ok" ? "done" : status;
 	emit();
 	return {
 		status,
-		text: status === "ok" ? parsed.text : "",
+		text: status === "ok" || usedAgyStream ? parsed.text : "",
 		sessionId,
 		sessionFile: sessionId,
 		telemetry: { ...telemetry },

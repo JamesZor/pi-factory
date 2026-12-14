@@ -79,10 +79,46 @@ const SECRET_KEY_PREFIX_RE =
 const SECRET_KV_RE =
 	/\b([a-z0-9_-]*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|token|secret|password|passwd|credential)\s*[:=]\s*)([^\s,;'"`&}\]]{4,})/gi;
 
-const ISO_TIMESTAMP_RE = /\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}))\b/;
-const RETRY_AFTER_RE = /\bretry[- ]after\s*[:=]?\s*(\d+)\s*(ms|s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours)?\b/i;
-const RELATIVE_RESET_RE =
-	/\b(?:resets?|try again|wait|available|cooldown)\b[^.\n]{0,40}?\bin\s+(?:(\d+)\s*(?:h|hr|hrs|hour|hours)\s*)?(?:(\d+)\s*(?:m|min|mins|minute|minutes)\s*)?(?:(\d+)\s*(?:s|sec|secs|second|seconds))?/i;
+const ISO_TIMESTAMP_RE = /\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}))\b/g;
+const RETRY_AFTER_PREFIX_RE = /\bretry[- ]after[ \t]*[:=]?[ \t]*/gi;
+const RELATIVE_RESET_PREFIX_RE = /\b(?:resets?|try again|wait|available|cooldown)\b[^.\n]{0,40}?\bin[ \t]+/gi;
+const DURATION_PART_RE = /^(\d+)[ \t]*([a-zA-Z]+(?:(?=\d+[a-zA-Z])|[\w/-]*))/;
+const DURATION_SEP_RE = /^(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+|[ \t]+|(?=\d))/i;
+const BARE_SECONDS_RE = /^(\d+)(?![\w/-])/;
+const DURATION_UNIT_MS: Record<string, number> = {
+	ms: 1,
+	msec: 1,
+	msecs: 1,
+	millisecond: 1,
+	milliseconds: 1,
+	s: 1_000,
+	sec: 1_000,
+	secs: 1_000,
+	second: 1_000,
+	seconds: 1_000,
+	m: 60_000,
+	min: 60_000,
+	mins: 60_000,
+	minute: 60_000,
+	minutes: 60_000,
+	h: 3_600_000,
+	hr: 3_600_000,
+	hrs: 3_600_000,
+	hour: 3_600_000,
+	hours: 3_600_000,
+	d: 86_400_000,
+	day: 86_400_000,
+	days: 86_400_000,
+};
+const MIN_DIAGNOSTIC_PRETRUNCATE_CHARS = 8192;
+const DIAGNOSTIC_PRETRUNCATE_MULTIPLIER = 16;
+const TRAILING_AUTH_SCHEME_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+$/i;
+const TRAILING_SK_RE = /\bsk-[A-Za-z0-9_-]*$/;
+const TRAILING_AIZA_RE = /\bAIza[0-9A-Za-z_-]*$/;
+const TRAILING_GH_RE = /\bgh[pousr]_[A-Za-z0-9_]*$/;
+const TRAILING_JWT_RE = /\beyJ[A-Za-z0-9_.-]*$/;
+const TRAILING_KV_RE =
+	/\b([a-z0-9_-]*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|token|secret|password|passwd|credential)\s*[:=]\s*)([^\s,;'"`&}\]]+)$/i;
 
 /** Returns the reserved namespace prefix (`cli:`, `api:`, `local:`) if `model` uses one. */
 export function reservedNamespaceOf(model: string): ReservedNamespace | undefined {
@@ -208,60 +244,106 @@ function redactQuotedSecrets(text: string): string {
 /** Sanitize and bound a diagnostic string (exception-safe, strips ANSI/control chars, redacts credentials, caps length). */
 export function sanitizeDiagnostic(input: unknown, maxChars: number = MAX_DIAGNOSTIC_CHARS): string {
 	const raw = safeErrorText(input);
-	const cleaned = redactQuotedSecrets(
-		raw
+	const effectiveMax = Number.isFinite(maxChars) ? Math.max(1, Math.floor(maxChars)) : MAX_DIAGNOSTIC_CHARS;
+	const preLimit = Math.max(MIN_DIAGNOSTIC_PRETRUNCATE_CHARS, effectiveMax * DIAGNOSTIC_PRETRUNCATE_MULTIPLIER);
+	const wasTruncated = raw.length > preLimit;
+	const bounded = wasTruncated ? raw.slice(0, preLimit) : raw;
+
+	let redacted = redactQuotedSecrets(
+		bounded
 			.replace(ANSI_RE, " ")
 			.replace(SECRET_AUTH_SCHEME_RE, "$1 [REDACTED]")
 			.replace(SECRET_JWT_RE, "[REDACTED_JWT]")
 			.replace(SECRET_SK_RE, "sk-[REDACTED]")
 			.replace(SECRET_AIZA_RE, "AIza[REDACTED]")
 			.replace(SECRET_GH_RE, "gh_[REDACTED]"),
-	)
-		.replace(SECRET_KV_RE, "$1[REDACTED]")
-		.replace(CONTROL_AND_WS_RE, " ")
-		.trim();
-	if (cleaned.length <= maxChars) return cleaned;
-	return `${cleaned.slice(0, Math.max(1, maxChars - 1))}…`;
+	).replace(SECRET_KV_RE, "$1[REDACTED]");
+
+	if (wasTruncated) {
+		// Prevent a secret split across the pre-truncation cut boundary from leaking a short prefix.
+		redacted = redacted
+			.replace(TRAILING_AUTH_SCHEME_RE, "$1 [REDACTED]")
+			.replace(TRAILING_JWT_RE, "[REDACTED_JWT]")
+			.replace(TRAILING_SK_RE, "sk-[REDACTED]")
+			.replace(TRAILING_AIZA_RE, "AIza[REDACTED]")
+			.replace(TRAILING_GH_RE, "gh_[REDACTED]")
+			.replace(TRAILING_KV_RE, "$1[REDACTED]");
+	}
+
+	const cleaned = redacted.replace(CONTROL_AND_WS_RE, " ").trim();
+	if (cleaned.length <= effectiveMax) return cleaned;
+	return `${cleaned.slice(0, Math.max(1, effectiveMax - 1))}…`;
 }
 
-function unitToMs(unit: string | undefined): number {
-	if (!unit) return 1000;
-	const u = unit.toLowerCase();
-	if (u === "ms") return 1;
-	if (u.startsWith("s")) return 1000;
-	if (u.startsWith("m")) return 60_000;
-	if (u.startsWith("h")) return 3_600_000;
-	return 1000;
+function parseDurationMs(slice: string, allowBareSeconds: boolean): number | undefined {
+	let pos = 0;
+	let totalMs = 0;
+	let parts = 0;
+
+	while (pos < slice.length) {
+		const rest = slice.slice(pos);
+		const m = DURATION_PART_RE.exec(rest);
+		if (!m) break;
+		const unitMs = DURATION_UNIT_MS[m[2].toLowerCase()];
+		if (unitMs === undefined) {
+			return undefined;
+		}
+		const amount = Number(m[1]);
+		if (!Number.isFinite(amount)) return undefined;
+		totalMs += amount * unitMs;
+		parts++;
+		pos += m[0].length;
+
+		const sep = DURATION_SEP_RE.exec(slice.slice(pos));
+		if (!sep) break;
+		pos += sep[0].length;
+		// Reject any bare or malformed numeric continuation (e.g. "1h 30", "1h, 30", "1h, 30_sec")
+		// consistently across all recognized duration separators.
+		const nextRest = slice.slice(pos);
+		if (!DURATION_PART_RE.test(nextRest) && /^\d/.test(nextRest)) {
+			return undefined;
+		}
+	}
+
+	if (parts > 0) {
+		return Number.isFinite(totalMs) && totalMs > 0 && totalMs <= MAX_RESET_WINDOW_MS ? totalMs : undefined;
+	}
+
+	if (allowBareSeconds) {
+		const bare = BARE_SECONDS_RE.exec(slice);
+		if (bare) {
+			const amount = Number(bare[1]);
+			const delta = amount * 1_000;
+			if (Number.isFinite(delta) && delta > 0 && delta <= MAX_RESET_WINDOW_MS) return delta;
+		}
+	}
+
+	return undefined;
 }
 
 /** Extract a future quota reset timestamp (epoch ms) from an error/stderr string, if parseable. */
 export function parseResetTimeMs(text: string | undefined, nowMs: number): number | undefined {
 	if (!text) return undefined;
 
-	const isoMatch = ISO_TIMESTAMP_RE.exec(text);
-	if (isoMatch) {
+	let earliestIso: number | undefined;
+	for (const isoMatch of text.matchAll(ISO_TIMESTAMP_RE)) {
 		const parsed = Date.parse(isoMatch[1]);
 		if (Number.isFinite(parsed) && parsed > nowMs && parsed - nowMs <= MAX_RESET_WINDOW_MS) {
-			return parsed;
+			earliestIso = earliestIso === undefined ? parsed : Math.min(earliestIso, parsed);
 		}
 	}
+	if (earliestIso !== undefined) return earliestIso;
 
-	const retryAfter = RETRY_AFTER_RE.exec(text);
-	if (retryAfter) {
-		const amount = Number(retryAfter[1]);
-		if (Number.isFinite(amount) && amount > 0) {
-			const delta = amount * unitToMs(retryAfter[2]);
-			if (delta > 0 && delta <= MAX_RESET_WINDOW_MS) return nowMs + delta;
-		}
+	for (const retryMatch of text.matchAll(RETRY_AFTER_PREFIX_RE)) {
+		const start = (retryMatch.index ?? 0) + retryMatch[0].length;
+		const delta = parseDurationMs(text.slice(start), true);
+		if (delta !== undefined) return nowMs + delta;
 	}
 
-	const rel = RELATIVE_RESET_RE.exec(text);
-	if (rel && (rel[1] || rel[2] || rel[3])) {
-		const hours = rel[1] ? Number(rel[1]) : 0;
-		const mins = rel[2] ? Number(rel[2]) : 0;
-		const secs = rel[3] ? Number(rel[3]) : 0;
-		const delta = hours * 3_600_000 + mins * 60_000 + secs * 1000;
-		if (Number.isFinite(delta) && delta > 0 && delta <= MAX_RESET_WINDOW_MS) return nowMs + delta;
+	for (const relMatch of text.matchAll(RELATIVE_RESET_PREFIX_RE)) {
+		const start = (relMatch.index ?? 0) + relMatch[0].length;
+		const delta = parseDurationMs(text.slice(start), false);
+		if (delta !== undefined) return nowMs + delta;
 	}
 
 	return undefined;
@@ -513,6 +595,7 @@ export class RunnerRegistry implements AgentRunner {
 	private readonly cooldowns = new Map<string, CooldownRecord>();
 	private readonly quotaCache = new Map<string, CacheEntry<QuotaReport>>();
 	private readonly modelsCache = new Map<string, CacheEntry<ModelInfo[]>>();
+	private registrationGen = 0;
 
 	private readonly defaultRunnerId: string;
 	private readonly cacheTtlMs: number;
@@ -539,6 +622,7 @@ export class RunnerRegistry implements AgentRunner {
 			throw new RunnerRegistryError("DUPLICATE_RUNNER", `Runner "${runner.id}" is already registered.`);
 		}
 		this.runners.set(runner.id, runner);
+		this.registrationGen++;
 		this.invalidateCachesFor(runner.id);
 		return this;
 	}
@@ -547,6 +631,7 @@ export class RunnerRegistry implements AgentRunner {
 	unregister(id: string): boolean {
 		const removed = this.runners.delete(id);
 		if (removed) {
+			this.registrationGen++;
 			this.invalidateCachesFor(id);
 		}
 		return removed;
@@ -619,16 +704,20 @@ export class RunnerRegistry implements AgentRunner {
 
 	/** Dispatch `run(opts)` to the resolved runner and update provider-scoped cooldown state. */
 	async run(opts: RunOptions): Promise<RunnerResult> {
-		const runner = this.resolve(opts.model);
-		const result = await runner.run(opts);
-		const key = cooldownKeyFor(runner, opts.model);
+		const trimmed = opts.model?.trim();
+		const normalizedModel = trimmed ? trimmed : undefined;
+		const runner = this.resolve(normalizedModel);
+		const dispatchOpts: RunOptions =
+			opts.model === normalizedModel ? opts : { ...opts, model: normalizedModel };
+		const result = await runner.run(dispatchOpts);
+		const key = cooldownKeyFor(runner, normalizedModel);
 
 		if (result.status === "quota_paused") {
 			const nowMs = this.now();
 			const combined = [result.error, result.stderrTail, result.text].filter(Boolean).join("\n");
 			const parsedUntil = parseResetTimeMs(combined, nowMs);
 			const untilMs = parsedUntil ?? nowMs + this.defaultCooldownMs;
-			const providerKey = canonicalProviderKeyFor(runner, opts.model, key);
+			const providerKey = canonicalProviderKeyFor(runner, normalizedModel, key);
 			const detail = sanitizeDiagnostic(result.error || result.stderrTail || "quota_paused");
 			this.cooldowns.set(key, {
 				key,
@@ -665,11 +754,12 @@ export class RunnerRegistry implements AgentRunner {
 
 	/** Probe a single registered runner's quota (cached, fail-open, with active cooldowns merged). */
 	async checkQuota(runnerId: string, opts: ProbeOptions = {}): Promise<QuotaReport> {
+		const gen = this.registrationGen;
 		const runner = this.runners.get(runnerId);
 		if (!runner) {
 			throw new RunnerRegistryError("NO_RUNNER", `Runner "${runnerId}" is not registered.`);
 		}
-		return this.probeRunnerQuota(runner, opts);
+		return this.probeRunnerQuota(runner, opts, gen);
 	}
 
 	/**
@@ -678,8 +768,9 @@ export class RunnerRegistry implements AgentRunner {
 	 * errors/timeouts, never throws when a runner fails, and merges active cooldowns on read.
 	 */
 	async probeAll(opts: ProbeOptions = {}): Promise<QuotaReport[]> {
+		const gen = this.registrationGen;
 		const runners = this.list();
-		return mapBounded(runners, this.maxProbeConcurrency, (runner) => this.probeRunnerQuota(runner, opts));
+		return mapBounded(runners, this.maxProbeConcurrency, (runner) => this.probeRunnerQuota(runner, opts, gen));
 	}
 
 	/**
@@ -687,8 +778,9 @@ export class RunnerRegistry implements AgentRunner {
 	 * Uses TTL caching (bypassable via `forceRefresh`) and fails open (`[]`) for any failing runner.
 	 */
 	async listAllModels(opts: ProbeOptions = {}): Promise<ModelInfo[]> {
+		const gen = this.registrationGen;
 		const runners = this.list();
-		const perRunner = await mapBounded(runners, this.maxProbeConcurrency, (runner) => this.probeRunnerModels(runner, opts));
+		const perRunner = await mapBounded(runners, this.maxProbeConcurrency, (runner) => this.probeRunnerModels(runner, opts, gen));
 		return perRunner.flat();
 	}
 
@@ -767,7 +859,7 @@ export class RunnerRegistry implements AgentRunner {
 		return merged;
 	}
 
-	private async probeRunnerQuota(runner: RegisteredRunner, opts: ProbeOptions): Promise<QuotaReport> {
+	private async probeRunnerQuota(runner: RegisteredRunner, opts: ProbeOptions, gen: number): Promise<QuotaReport> {
 		try {
 			const nowMs = this.now();
 			const cKey = this.cacheKey(runner.id, opts.target);
@@ -801,7 +893,7 @@ export class RunnerRegistry implements AgentRunner {
 			}
 
 			const postNow = this.now();
-			if (!opts.signal?.aborted && this.cacheTtlMs > 0) {
+			if (!opts.signal?.aborted && this.cacheTtlMs > 0 && this.registrationGen === gen) {
 				this.quotaCache.set(cKey, { value: baseReport, expiresAt: postNow + this.cacheTtlMs });
 			}
 			return this.mergeActiveCooldowns(baseReport, postNow, targetKey);
@@ -817,7 +909,7 @@ export class RunnerRegistry implements AgentRunner {
 		}
 	}
 
-	private async probeRunnerModels(runner: RegisteredRunner, opts: ProbeOptions): Promise<ModelInfo[]> {
+	private async probeRunnerModels(runner: RegisteredRunner, opts: ProbeOptions, gen: number): Promise<ModelInfo[]> {
 		try {
 			const nowMs = this.now();
 			const cKey = this.cacheKey(runner.id, opts.target);
@@ -843,7 +935,7 @@ export class RunnerRegistry implements AgentRunner {
 			}
 
 			const postNow = this.now();
-			if (!opts.signal?.aborted && this.cacheTtlMs > 0) {
+			if (!opts.signal?.aborted && this.cacheTtlMs > 0 && this.registrationGen === gen) {
 				this.modelsCache.set(cKey, { value: models, expiresAt: postNow + this.cacheTtlMs });
 			}
 			return models.map((m) => ({ ...m }));

@@ -1099,3 +1099,729 @@ export async function worktreeUnchanged(wt: ScratchWorktree, tmpDir: string): Pr
 		return false;
 	}
 }
+
+// --- prune ---------------------------------------------------------------------------
+
+export interface PruneCandidate {
+	kind: "worktree" | "branch";
+	path?: string;
+	branch?: string;
+	runId?: string;
+	laneId?: string;
+	reason: string;
+}
+
+export interface PruneResult {
+	repoRoot: string;
+	dryRun: boolean;
+	removed: PruneCandidate[];
+	skippedActive: PruneCandidate[];
+	errors: Array<{ candidate: PruneCandidate; error: string }>;
+}
+
+export interface PruneOptions {
+	cwd: string;
+	dryRun?: boolean;
+	activeRunIds?: ReadonlySet<string>;
+	activeWorktreePaths?: ReadonlySet<string>;
+	/** Optional live revalidation hook consulted right before each destructive mutation. */
+	getActiveProtection?: () => { activeRunIds?: ReadonlySet<string>; activeWorktreePaths?: ReadonlySet<string> };
+}
+
+interface WorktreeListEntry {
+	worktree: string;
+	head?: string;
+	branchRef?: string;
+	branch?: string;
+	detached: boolean;
+	bare: boolean;
+	locked: boolean;
+	prunable: boolean;
+	prunableReason?: string;
+}
+
+const SCRATCH_BRANCH_PREFIX = "pi-factory/";
+
+/** Parse `git worktree list --porcelain -z` into structured worktree records. */
+export function parseWorktreeListPorcelainZ(raw: string): WorktreeListEntry[] {
+	const entries: WorktreeListEntry[] = [];
+	let current: WorktreeListEntry | null = null;
+	for (const token of raw.split("\0")) {
+		if (token === "") {
+			if (current) {
+				entries.push(current);
+				current = null;
+			}
+			continue;
+		}
+		if (token.startsWith("worktree ")) {
+			if (current) entries.push(current);
+			current = {
+				worktree: token.slice("worktree ".length),
+				detached: false,
+				bare: false,
+				locked: false,
+				prunable: false,
+			};
+			continue;
+		}
+		if (!current) continue;
+		if (token.startsWith("HEAD ")) {
+			current.head = token.slice("HEAD ".length);
+		} else if (token.startsWith("branch ")) {
+			const ref = token.slice("branch ".length);
+			current.branchRef = ref;
+			if (ref.startsWith("refs/heads/")) {
+				current.branch = ref.slice("refs/heads/".length);
+			}
+		} else if (token === "detached") {
+			current.detached = true;
+		} else if (token === "bare") {
+			current.bare = true;
+		} else if (token === "locked" || token.startsWith("locked ")) {
+			current.locked = true;
+		} else if (token === "prunable" || token.startsWith("prunable ")) {
+			current.prunable = true;
+			if (token.startsWith("prunable ")) {
+				current.prunableReason = token.slice("prunable ".length);
+			}
+		}
+	}
+	if (current) entries.push(current);
+	return entries;
+}
+
+function parseScratchBranchMeta(branch: string | undefined): { runId?: string; laneId?: string } {
+	if (!branch || !branch.startsWith(SCRATCH_BRANCH_PREFIX)) return {};
+	const rest = branch.slice(SCRATCH_BRANCH_PREFIX.length);
+	const parts = rest.split("/").filter(Boolean);
+	return {
+		runId: parts[0],
+		laneId: parts[1],
+	};
+}
+
+function isTmpScratchWorktreePath(wtRealPath: string): boolean {
+	const tmpRaw = path.resolve(os.tmpdir());
+	const tmpReal = realOrResolved(os.tmpdir());
+	const parent = path.dirname(wtRealPath);
+	const base = path.basename(wtRealPath);
+	return base.startsWith("pi-factory-wt-") && (parent === tmpReal || parent === tmpRaw);
+}
+
+async function readScratchMetaBranch(wtPath: string): Promise<string | undefined> {
+	try {
+		const stPath = lstatOrNull(wtPath);
+		if (!stPath || stPath.isSymbolicLink() || !stPath.isDirectory()) return undefined;
+		const gd = await runGit(wtPath, ["rev-parse", "--git-dir"]);
+		if (gd.code !== 0 || !gd.stdout.trim()) return undefined;
+		const wtGitDir = realOrResolved(path.resolve(wtPath, gd.stdout.trim()));
+		const metaFile = path.join(wtGitDir, META_FILENAME);
+		const st = lstatOrNull(metaFile);
+		if (!st || st.isSymbolicLink() || !st.isFile()) return undefined;
+		const raw = JSON.parse(fs.readFileSync(metaFile, "utf8")) as { branch?: unknown };
+		if (typeof raw.branch === "string" && raw.branch.startsWith(SCRATCH_BRANCH_PREFIX)) {
+			return raw.branch;
+		}
+	} catch {
+		// ignore unreadable or non-factory metadata
+	}
+	return undefined;
+}
+
+/**
+ * Verify that `wtPath` is currently a real (non-symlink) directory whose `.git` file links directly
+ * to `repoCommonDir` as a linked worktree. Prevents `git worktree remove` or `fs.rmSync` from ever
+ * touching a reused directory, an unrelated repo, or a symlink target.
+ */
+async function verifyLiveLinkedWorktree(wtPath: string, repoCommonDir: string): Promise<boolean> {
+	const st = lstatOrNull(wtPath);
+	if (!st || st.isSymbolicLink() || !st.isDirectory()) return false;
+	const dotGit = lstatOrNull(path.join(wtPath, ".git"));
+	if (!dotGit || dotGit.isSymbolicLink() || !dotGit.isFile()) return false;
+	const [top, gd, cd] = await Promise.all([
+		runGit(wtPath, ["rev-parse", "--show-toplevel"]),
+		runGit(wtPath, ["rev-parse", "--git-dir"]),
+		runGit(wtPath, ["rev-parse", "--git-common-dir"]),
+	]);
+	if (top.code !== 0 || gd.code !== 0 || cd.code !== 0) return false;
+	const wtReal = realOrResolved(wtPath);
+	if (realOrResolved(top.stdout.trim()) !== wtReal) return false;
+	const wtGitDir = realOrResolved(path.resolve(wtPath, gd.stdout.trim()));
+	const wtCommonDir = realOrResolved(path.resolve(wtPath, cd.stdout.trim()));
+	return wtCommonDir === repoCommonDir && wtGitDir !== wtCommonDir;
+}
+
+/**
+ * Remove ONLY the git admin directory (`<repoCommonDir>/worktrees/<name>`) registered for a specific
+ * stale/prunable worktree path, without running repository-wide `git worktree prune` (which would
+ * also delete protected active or non-factory stale worktree registrations) and without touching
+ * anything on disk at `entryWorktreePath`.
+ */
+function removeWorktreeAdminDir(repoCommonDir: string, entryWorktreePath: string): { ok: boolean; error?: string } {
+	const worktreesAdminRoot = path.join(repoCommonDir, "worktrees");
+	let dirs: fs.Dirent[];
+	try {
+		dirs = fs.readdirSync(worktreesAdminRoot, { withFileTypes: true });
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return { ok: true };
+		return { ok: false, error: (err as Error)?.message ?? String(err) };
+	}
+	const targetAbs = path.resolve(entryWorktreePath);
+	const targetReal = realOrResolved(entryWorktreePath);
+	let removedAny = false;
+	for (const d of dirs) {
+		if (!d.isDirectory()) continue;
+		const adminDir = path.join(worktreesAdminRoot, d.name);
+		const gitdirFile = path.join(adminDir, "gitdir");
+		const st = lstatOrNull(gitdirFile);
+		if (!st || st.isSymbolicLink() || !st.isFile()) continue;
+		let rawGitdir: string;
+		try {
+			rawGitdir = fs.readFileSync(gitdirFile, "utf8").trim();
+		} catch {
+			continue;
+		}
+		if (!rawGitdir) continue;
+		const registeredDotGit = path.isAbsolute(rawGitdir) ? rawGitdir : path.resolve(adminDir, rawGitdir);
+		const registeredWt = path.dirname(registeredDotGit);
+		if (path.resolve(registeredWt) === targetAbs || realOrResolved(registeredWt) === targetReal) {
+			if (!isInsideDir(worktreesAdminRoot, adminDir) || adminDir === worktreesAdminRoot) {
+				return { ok: false, error: `refusing to remove admin path outside worktrees dir: ${adminDir}` };
+			}
+			try {
+				fs.rmSync(adminDir, { recursive: true, force: true });
+				removedAny = true;
+			} catch (err) {
+				return { ok: false, error: (err as Error)?.message ?? String(err) };
+			}
+		}
+	}
+	return removedAny ? { ok: true } : { ok: false, error: `could not locate git worktree admin metadata for ${entryWorktreePath}` };
+}
+
+function normalizePathSet(paths?: ReadonlySet<string>): Set<string> {
+	const out = new Set<string>();
+	if (!paths) return out;
+	for (const p of paths) {
+		if (!p) continue;
+		out.add(realOrResolved(p));
+		out.add(path.resolve(p));
+	}
+	return out;
+}
+
+/**
+ * Safely list (when `dryRun: true`) or remove preserved `pi-factory/*` scratch worktrees and orphaned
+ * `pi-factory/*` branches for the repository containing `opts.cwd`.
+ *
+ * Fail-closed safety invariants:
+ *  1. Never removes the main checkout worktree or any branch currently checked out in the main worktree.
+ *  2. Never removes any worktree or branch belonging to an active run (`activeRunIds` or `activeWorktreePaths`,
+ *     including live revalidation via `getActiveProtection`).
+ *  3. Never removes any worktree that contains a protected checkout (main, active, or non-factory nested worktree).
+ *  4. Never recursively deletes an existing directory or symlink target for stale/unlinked registrations;
+ *     only git admin metadata is removed unless live git linkage to `repoRoot` is verified.
+ *  5. Never runs repository-wide `git worktree prune` when protected (active or non-factory) stale entries exist.
+ *  6. Never removes any branch that does not strictly start with `pi-factory/`.
+ *  7. In `dryRun: true` mode, performs zero git or filesystem mutations.
+ *  8. Collects per-candidate errors instead of aborting halfway if one removal fails.
+ */
+export async function pruneScratchWorktrees(opts: PruneOptions): Promise<PruneResult> {
+	const dryRun = Boolean(opts.dryRun);
+	try {
+		if (!fs.statSync(opts.cwd).isDirectory()) {
+			throw new WorktreeUnavailableError("not_git", `${opts.cwd} is not a directory`);
+		}
+	} catch (err) {
+		if (err instanceof WorktreeUnavailableError) throw err;
+		throw new WorktreeUnavailableError("not_git", `${opts.cwd} does not exist`);
+	}
+
+	const top = await runGit(opts.cwd, ["rev-parse", "--show-toplevel"]);
+	if (top.code !== 0 || !top.stdout.trim()) {
+		throw new WorktreeUnavailableError("not_git", `not a git work tree: ${opts.cwd}`);
+	}
+	const currentTop = realOrResolved(top.stdout.trim());
+
+	const wtListOut = await mustGit(currentTop, ["worktree", "list", "--porcelain", "-z"], "git worktree list");
+	const entries = parseWorktreeListPorcelainZ(wtListOut.stdout);
+	const mainEntry = entries[0];
+	const repoRoot = mainEntry ? realOrResolved(mainEntry.worktree) : currentTop;
+	const mainBranch = mainEntry?.branch;
+	const commonDirOut = await mustGit(repoRoot, ["rev-parse", "--git-common-dir"], "resolve git common dir");
+	const repoCommonDir = realOrResolved(path.resolve(repoRoot, commonDirOut.stdout.trim()));
+
+	const activeRunIds = new Set<string>(opts.activeRunIds ?? []);
+	const activePaths = normalizePathSet(opts.activeWorktreePaths);
+
+	const removed: PruneCandidate[] = [];
+	const skippedActive: PruneCandidate[] = [];
+	const errors: Array<{ candidate: PruneCandidate; error: string }> = [];
+
+	// Track branches already handled in the worktree pass or protected because they are checked out elsewhere.
+	const handledBranches = new Set<string>();
+	const protectedBranches = new Set<string>();
+	if (mainBranch) protectedBranches.add(mainBranch);
+
+	// Precompute all protected paths so we never recursively delete a parent containing a protected checkout.
+	const protectedPaths = new Set<string>([repoRoot, currentTop, ...activePaths]);
+	// Existing unverified/reused directories or symlinks registered as stale worktrees:
+	// their own metadata may be cleaned up, but no ancestor worktree may recursively delete them on disk.
+	const protectedFilesystemPaths = new Set<string>();
+	// True whenever ANY protected (non-factory, active, skipped, or failed) linked worktree registration exists.
+	// Suppresses repository-wide `git worktree prune` even if a protected checkout's directory disappears mid-prune.
+	let hasProtectedLinkedWorktree = false;
+
+	interface ClassifiedLinkedWorktree {
+		entry: WorktreeListEntry;
+		wtReal: string;
+		wtAbs: string;
+		effectiveBranch?: string;
+		runId?: string;
+		laneId?: string;
+		isTmpScratch: boolean;
+		isStale: boolean;
+		isVerifiedLive: boolean;
+		hasExistingUnverifiedPath: boolean;
+	}
+
+	const eligibleWorktrees: ClassifiedLinkedWorktree[] = [];
+	const initialKnownLinkedPaths = new Set<string>();
+	for (const e of entries.slice(1)) {
+		initialKnownLinkedPaths.add(realOrResolved(e.worktree));
+		initialKnownLinkedPaths.add(path.resolve(e.worktree));
+	}
+
+	const readLiveProtection = () => {
+		const live = opts.getActiveProtection?.();
+		const runIds = new Set<string>(activeRunIds);
+		if (live?.activeRunIds) {
+			for (const id of live.activeRunIds) runIds.add(id);
+		}
+		const paths = new Set<string>(activePaths);
+		if (live?.activeWorktreePaths) {
+			for (const p of normalizePathSet(live.activeWorktreePaths)) paths.add(p);
+		}
+		// Resolve every live activeRunId to all matching classified worktree paths so ancestor
+		// containment checks protect newly active nested children even when only runId is reported.
+		for (const item of eligibleWorktrees) {
+			if (item.runId && runIds.has(item.runId)) {
+				paths.add(item.wtReal);
+				paths.add(item.wtAbs);
+			}
+		}
+		return { runIds, paths };
+	};
+
+	// 1a. First pass over linked worktrees: classify non-factory, active, and unverified stale entries before any mutation.
+	const linkedEntries = entries.slice(1);
+	for (const entry of linkedEntries) {
+		const wtReal = realOrResolved(entry.worktree);
+		const wtAbs = path.resolve(entry.worktree);
+		const entrySt = lstatOrNull(entry.worktree);
+		const entryIsStale = entry.prunable || !entrySt || entrySt.isSymbolicLink() || !entrySt.isDirectory();
+
+		// Safety invariant 1: never touch the main worktree.
+		if (wtReal === repoRoot) {
+			protectedPaths.add(wtReal);
+			protectedPaths.add(wtAbs);
+			if (entry.branch) protectedBranches.add(entry.branch);
+			continue;
+		}
+
+		const isFactoryBranch = Boolean(entry.branch && entry.branch.startsWith(SCRATCH_BRANCH_PREFIX));
+		// Fail-closed: if a linked worktree is checked out on a non-factory branch, never touch it.
+		if (entry.branch && !isFactoryBranch) {
+			protectedPaths.add(wtReal);
+			protectedPaths.add(wtAbs);
+			protectedBranches.add(entry.branch);
+			hasProtectedLinkedWorktree = true;
+			continue;
+		}
+
+		// For detached or branchless linked worktrees, require positive pi-factory ownership evidence.
+		let metaBranch: string | undefined;
+		const isTmpScratch = isTmpScratchWorktreePath(wtReal);
+		if (!isFactoryBranch) {
+			metaBranch = await readScratchMetaBranch(entry.worktree);
+			if (!metaBranch && !isTmpScratch) {
+				protectedPaths.add(wtReal);
+				protectedPaths.add(wtAbs);
+				hasProtectedLinkedWorktree = true;
+				continue;
+			}
+		}
+
+		const effectiveBranch = isFactoryBranch ? entry.branch : metaBranch;
+		const { runId, laneId } = parseScratchBranchMeta(effectiveBranch);
+		const liveProt = readLiveProtection();
+		const isCurrentCwdWt = wtReal === currentTop;
+		const isPathActive = liveProt.paths.has(wtReal) || liveProt.paths.has(wtAbs);
+		const isRunActive = Boolean(runId && liveProt.runIds.has(runId));
+
+		if (effectiveBranch) handledBranches.add(effectiveBranch);
+
+		if (isCurrentCwdWt || isPathActive || isRunActive) {
+			protectedPaths.add(wtReal);
+			protectedPaths.add(wtAbs);
+			if (effectiveBranch) protectedBranches.add(effectiveBranch);
+			hasProtectedLinkedWorktree = true;
+			const reason = isCurrentCwdWt ? "current working directory" : "active run";
+			skippedActive.push({
+				kind: "worktree",
+				path: wtReal,
+				...(effectiveBranch ? { branch: effectiveBranch } : {}),
+				...(runId ? { runId } : {}),
+				...(laneId ? { laneId } : {}),
+				reason,
+			});
+			continue;
+		}
+
+		const isVerifiedLive = !entryIsStale && (await verifyLiveLinkedWorktree(entry.worktree, repoCommonDir));
+		const hasExistingUnverifiedPath = !isVerifiedLive && entrySt !== null;
+		if (hasExistingUnverifiedPath) {
+			// An existing unverified/reused directory or symlink must never be deleted by an ancestor's recursive removal.
+			protectedFilesystemPaths.add(wtAbs);
+			protectedFilesystemPaths.add(wtReal);
+		}
+
+		eligibleWorktrees.push({
+			entry,
+			wtReal,
+			wtAbs,
+			effectiveBranch,
+			runId,
+			laneId,
+			isTmpScratch,
+			isStale: entryIsStale,
+			isVerifiedLive,
+			hasExistingUnverifiedPath,
+		});
+	}
+
+	const containsAnyProtectedPath = (
+		wtReal: string,
+		wtAbs: string,
+		extraPaths?: ReadonlySet<string>,
+		includeUnverifiedFilesystemPaths = true,
+	): boolean => {
+		for (const p of protectedPaths) {
+			if (isInsideDir(wtReal, p) || isInsideDir(wtAbs, p)) return true;
+		}
+		if (extraPaths) {
+			for (const p of extraPaths) {
+				if (isInsideDir(wtReal, p) || isInsideDir(wtAbs, p)) return true;
+			}
+		}
+		if (includeUnverifiedFilesystemPaths) {
+			for (const p of protectedFilesystemPaths) {
+				if (p !== wtReal && p !== wtAbs && (isInsideDir(wtReal, p) || isInsideDir(wtAbs, p))) {
+					return true;
+				}
+			}
+		}
+		return false;
+	};
+
+	// 1b. Second pass: enforce nested-worktree containment protection and perform dry-run or live removal.
+	for (const item of eligibleWorktrees) {
+		const { entry, wtReal, wtAbs, effectiveBranch, runId, laneId, isTmpScratch, isVerifiedLive, hasExistingUnverifiedPath } = item;
+		const metadataOnly = !isVerifiedLive;
+		const liveProt = readLiveProtection();
+		const becameActive =
+			liveProt.paths.has(wtReal) ||
+			liveProt.paths.has(wtAbs) ||
+			Boolean(runId && liveProt.runIds.has(runId));
+		// A metadata-only cleanup never touches disk, so only live (filesystem-deleting) removals are blocked by nested unverified paths.
+		const containsProtected = containsAnyProtectedPath(wtReal, wtAbs, liveProt.paths, !metadataOnly);
+		// If an unverified/reused path lives inside an eligible live parent worktree, preserve its registration
+		// so subsequent prune calls continue to see it and never recursively delete the parent and its sentinel files.
+		const protectsEligibleParent =
+			hasExistingUnverifiedPath &&
+			eligibleWorktrees.some(
+				(other) =>
+					other !== item &&
+					other.isVerifiedLive &&
+					other.wtReal !== wtReal &&
+					other.wtAbs !== wtAbs &&
+					(isInsideDir(other.wtReal, wtReal) || isInsideDir(other.wtAbs, wtAbs)),
+			);
+
+		if (becameActive || containsProtected || protectsEligibleParent) {
+			protectedPaths.add(wtReal);
+			protectedPaths.add(wtAbs);
+			if (effectiveBranch) protectedBranches.add(effectiveBranch);
+			hasProtectedLinkedWorktree = true;
+			skippedActive.push({
+				kind: "worktree",
+				path: wtReal,
+				...(effectiveBranch ? { branch: effectiveBranch } : {}),
+				...(runId ? { runId } : {}),
+				...(laneId ? { laneId } : {}),
+				reason: becameActive
+					? "active run"
+					: protectsEligibleParent
+						? "nested unverified path protects parent worktree"
+						: "contains protected worktree",
+			});
+			continue;
+		}
+
+		const reason = metadataOnly
+			? "prunable scratch worktree (stale metadata)"
+			: isTmpScratch
+				? "preserved scratch worktree (tmpdir)"
+				: "preserved scratch worktree";
+		const candidate: PruneCandidate = {
+			kind: "worktree",
+			path: metadataOnly ? wtAbs : wtReal,
+			...(effectiveBranch ? { branch: effectiveBranch } : {}),
+			...(runId ? { runId } : {}),
+			...(laneId ? { laneId } : {}),
+			reason,
+		};
+
+		if (dryRun) {
+			removed.push(candidate);
+			continue;
+		}
+
+		// Live revalidation immediately before destructive removal.
+		const recheck = readLiveProtection();
+		let freshContainsProtected = false;
+		if (!metadataOnly) {
+			// Refresh worktree registrations before recursive deletion so newly registered nested worktrees
+			// (active by runId/path, non-factory, or previously unseen) are always discovered (fail-closed on git error).
+			const freshListOut = await runGit(repoRoot, ["worktree", "list", "--porcelain", "-z"]);
+			if (freshListOut.code !== 0) {
+				freshContainsProtected = true;
+			} else {
+				const freshEntries = parseWorktreeListPorcelainZ(freshListOut.stdout).slice(1);
+				for (const fresh of freshEntries) {
+					const fReal = realOrResolved(fresh.worktree);
+					const fAbs = path.resolve(fresh.worktree);
+					if (fReal === wtReal || fAbs === wtAbs) continue;
+					if (!isInsideDir(wtReal, fReal) && !isInsideDir(wtAbs, fAbs)) continue;
+
+					const freshIsFactory = Boolean(fresh.branch && fresh.branch.startsWith(SCRATCH_BRANCH_PREFIX));
+					const freshBranch = freshIsFactory ? fresh.branch : await readScratchMetaBranch(fresh.worktree);
+					const freshRunId = parseScratchBranchMeta(freshBranch).runId;
+					const freshUnseen = !initialKnownLinkedPaths.has(fReal) && !initialKnownLinkedPaths.has(fAbs);
+					const freshActive =
+						recheck.paths.has(fReal) ||
+						recheck.paths.has(fAbs) ||
+						Boolean(freshRunId && recheck.runIds.has(freshRunId));
+					if (freshUnseen || freshActive || !freshIsFactory) {
+						freshContainsProtected = true;
+						break;
+					}
+				}
+			}
+		}
+		const recheckActive =
+			recheck.paths.has(wtReal) ||
+			recheck.paths.has(wtAbs) ||
+			Boolean(runId && recheck.runIds.has(runId));
+		const recheckContainsProtected = freshContainsProtected || containsAnyProtectedPath(wtReal, wtAbs, recheck.paths, !metadataOnly);
+		if (recheckActive || recheckContainsProtected) {
+			protectedPaths.add(wtReal);
+			protectedPaths.add(wtAbs);
+			if (effectiveBranch) protectedBranches.add(effectiveBranch);
+			hasProtectedLinkedWorktree = true;
+			skippedActive.push({
+				kind: "worktree",
+				path: wtReal,
+				...(effectiveBranch ? { branch: effectiveBranch } : {}),
+				...(runId ? { runId } : {}),
+				...(laneId ? { laneId } : {}),
+				reason: recheckActive ? "active run" : "contains protected worktree",
+			});
+			continue;
+		}
+
+		// Live removal of eligible scratch worktree.
+		let wtRemoved = false;
+		let wtRemoveErr = "";
+		if (metadataOnly) {
+			// Stale / unlinked / symlink-replaced / reused-directory registration:
+			// remove ONLY its git admin metadata; NEVER recursively delete any directory or symlink on disk.
+			const adminRes = removeWorktreeAdminDir(repoCommonDir, entry.worktree);
+			if (adminRes.ok) {
+				wtRemoved = true;
+			} else {
+				wtRemoveErr = adminRes.error ?? `failed to remove stale worktree metadata for ${entry.worktree}`;
+			}
+		} else {
+			const rm = await runGit(repoRoot, [...NO_HOOKS, "worktree", "remove", "--force", "--force", entry.worktree]);
+			if (rm.code === 0) {
+				wtRemoved = true;
+				// Clean up any leftover real (non-symlink) directory outside repoRoot (e.g. tmpdir pi-factory-wt-*).
+				const leftover = lstatOrNull(entry.worktree);
+				if (leftover && !leftover.isSymbolicLink() && leftover.isDirectory()) {
+					const leftoverReal = realOrResolved(entry.worktree);
+					if (!isInsideDir(repoRoot, leftoverReal) && leftoverReal !== currentTop && !containsAnyProtectedPath(leftoverReal, wtAbs, recheck.paths, true)) {
+						try {
+							fs.rmSync(entry.worktree, { recursive: true, force: true });
+						} catch (err) {
+							wtRemoved = false;
+							wtRemoveErr = (err as Error)?.message ?? String(err);
+						}
+					}
+				}
+			} else {
+				wtRemoveErr = rm.stderr.trim() || `git worktree remove failed (exit ${rm.code})`;
+			}
+		}
+
+		if (!wtRemoved) {
+			if (effectiveBranch) protectedBranches.add(effectiveBranch);
+			hasProtectedLinkedWorktree = true;
+			errors.push({ candidate, error: wtRemoveErr });
+			continue;
+		}
+
+		removed.push(candidate);
+
+		// Delete the worktree's associated scratch branch (strictly pi-factory/* and not protected).
+		if (effectiveBranch && effectiveBranch.startsWith(SCRATCH_BRANCH_PREFIX) && !protectedBranches.has(effectiveBranch)) {
+			const branchRecheck = readLiveProtection();
+			if (runId && branchRecheck.runIds.has(runId)) {
+				protectedBranches.add(effectiveBranch);
+				continue;
+			}
+			const exists = await runGit(repoRoot, ["rev-parse", "--verify", "-q", `refs/heads/${effectiveBranch}`]);
+			if (exists.code === 0) {
+				const del = await runGit(repoRoot, [...NO_HOOKS, "branch", "-D", effectiveBranch]);
+				if (del.code !== 0) {
+					errors.push({
+						candidate: {
+							kind: "branch",
+							branch: effectiveBranch,
+							...(runId ? { runId } : {}),
+							...(laneId ? { laneId } : {}),
+							reason: "associated scratch branch",
+						},
+						error: del.stderr.trim() || `git branch -D failed (exit ${del.code})`,
+					});
+				}
+			}
+		}
+	}
+
+	// 2. Inspect local branches matching refs/heads/pi-factory/*.
+	const refsOut = await mustGit(repoRoot, ["for-each-ref", "--format=%(refname:short)", "refs/heads/pi-factory/"], "git for-each-ref");
+	const branches = refsOut.stdout
+		.split("\n")
+		.map((line) => line.trim())
+		.filter(Boolean);
+
+	for (const branch of branches) {
+		// Safety invariant 6: never touch any branch that does not strictly start with pi-factory/.
+		if (!branch.startsWith(SCRATCH_BRANCH_PREFIX)) continue;
+		if (handledBranches.has(branch)) continue;
+
+		const { runId, laneId } = parseScratchBranchMeta(branch);
+
+		// Safety invariant 1: never delete the branch checked out in the main worktree or another worktree.
+		if (branch === mainBranch || protectedBranches.has(branch)) {
+			skippedActive.push({
+				kind: "branch",
+				branch,
+				...(runId ? { runId } : {}),
+				...(laneId ? { laneId } : {}),
+				reason: branch === mainBranch ? "checked out in main worktree" : "checked out in another worktree",
+			});
+			continue;
+		}
+
+		// Safety invariant 2: never delete a branch belonging to an active run (including live revalidation).
+		const liveProt = readLiveProtection();
+		if (runId && liveProt.runIds.has(runId)) {
+			skippedActive.push({
+				kind: "branch",
+				branch,
+				runId,
+				...(laneId ? { laneId } : {}),
+				reason: "active run",
+			});
+			continue;
+		}
+
+		const candidate: PruneCandidate = {
+			kind: "branch",
+			branch,
+			...(runId ? { runId } : {}),
+			...(laneId ? { laneId } : {}),
+			reason: "orphaned scratch branch",
+		};
+
+		if (dryRun) {
+			removed.push(candidate);
+			continue;
+		}
+
+		const del = await runGit(repoRoot, [...NO_HOOKS, "branch", "-D", branch]);
+		if (del.code === 0) {
+			removed.push(candidate);
+		} else {
+			errors.push({
+				candidate,
+				error: del.stderr.trim() || `git branch -D failed (exit ${del.code})`,
+			});
+		}
+	}
+
+	// 3. Final stale worktree metadata prune in live mode ONLY after re-inspecting live registrations
+	//    and confirming zero linked worktrees remain (prevents pruning protected or newly registered entries).
+	//    (Eligible stale entries were already removed individually via removeWorktreeAdminDir.)
+	if (!dryRun && !hasProtectedLinkedWorktree) {
+		const finalList = await runGit(repoRoot, ["worktree", "list", "--porcelain", "-z"]);
+		const remainingLinked = finalList.code === 0 ? parseWorktreeListPorcelainZ(finalList.stdout).slice(1) : null;
+		if (remainingLinked !== null && remainingLinked.length === 0) {
+			const pr = await runGit(repoRoot, ["worktree", "prune"]);
+			if (pr.code !== 0) {
+				errors.push({
+					candidate: { kind: "worktree", path: repoRoot, reason: "git worktree prune" },
+					error: pr.stderr.trim() || `git worktree prune failed (exit ${pr.code})`,
+				});
+			}
+		}
+	}
+
+	return { repoRoot, dryRun, removed, skippedActive, errors };
+}
+
+/** Format a human-readable summary of `pruneScratchWorktrees` output for `/factory prune`. */
+export function formatPruneSummary(result: PruneResult): string {
+	const tag = result.dryRun ? " (dry-run)" : "";
+	if (result.removed.length === 0 && result.skippedActive.length === 0 && result.errors.length === 0) {
+		return `pi-factory prune${tag}: nothing to prune.`;
+	}
+	const lines: string[] = [`pi-factory prune${tag} — ${result.repoRoot}`];
+	const formatItem = (c: PruneCandidate): string => {
+		if (c.kind === "worktree") {
+			const br = c.branch ? ` [${c.branch}]` : "";
+			return `- worktree ${c.path ?? "(unknown)"}${br} (${c.reason})`;
+		}
+		return `- branch ${c.branch ?? "(unknown)"} (${c.reason})`;
+	};
+	if (result.removed.length > 0) {
+		const verb = result.dryRun ? "Would remove" : "Removed";
+		lines.push(`${verb} ${result.removed.length} item(s):`);
+		for (const c of result.removed) lines.push(formatItem(c));
+	}
+	if (result.skippedActive.length > 0) {
+		lines.push(`Skipped ${result.skippedActive.length} active/protected item(s):`);
+		for (const c of result.skippedActive) lines.push(formatItem(c));
+	}
+	if (result.errors.length > 0) {
+		lines.push(`Errors (${result.errors.length}):`);
+		for (const e of result.errors) {
+			const label = e.candidate.path ?? e.candidate.branch ?? "(unknown)";
+			lines.push(`- ${e.candidate.kind} ${label}: ${e.error}`);
+		}
+	}
+	return lines.join("\n");
+}

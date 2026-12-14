@@ -47,13 +47,14 @@ import {
 	type SurfaceMode,
 	type WidgetView,
 } from "./types.ts";
-import { RunStore } from "./store.ts";
+import { RunStore, repoSlug, runsRoot } from "./store.ts";
 import { sanitizeLine, sanitizeText } from "./sanitize.ts";
 import type { ShowMeServer } from "./ui/html-server.ts";
 import { type AlignResult, type LauncherContext, alignAndBuildRunInput } from "./ui/launcher.ts";
 import { type InspectorAction, type InspectorUiContext, INSPECT_SHORTCUT, openInspector } from "./ui/overlay.ts";
 import { type WidgetTheme, renderFactoryWidget } from "./ui/widget.ts";
 import { createV2Controller, V2_SUBCOMMANDS } from "./v2/index.ts";
+import { formatPruneSummary, pruneScratchWorktrees } from "./worktree.ts";
 
 /**
  * Extract a `--track <dir>` / `--track=<dir>` OPTION from /factory args. It is honoured only in option position:
@@ -317,6 +318,29 @@ function parseRunnersNoteArgs(
 	return { ok: true, model, clear, avoidRoles, note, inspectOnly };
 }
 
+export function parsePruneArgs(rest: string): { ok: true; dryRun: boolean } | { ok: false; error: string } {
+	const tokens = rest.trim().split(/\s+/).filter(Boolean);
+	let dryRun = false;
+	for (const tok of tokens) {
+		if (tok === "--dry-run" || tok === "-n") {
+			dryRun = true;
+			continue;
+		}
+		return { ok: false, error: "Usage: /factory prune [--dry-run]" };
+	}
+	return { ok: true, dryRun };
+}
+
+function isPidAlive(pid: number): boolean {
+	if (!Number.isInteger(pid) || pid <= 0) return false;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (err) {
+		return (err as NodeJS.ErrnoException)?.code === "EPERM";
+	}
+}
+
 export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = {}): void {
 	// Headless children spawned by pi-factory must never register pi-factory again (no recursion).
 	if (process.env.PI_FACTORY_CHILD === "1") return;
@@ -332,6 +356,8 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 	let engine: FactoryEngine | undefined;
 	/** Identity-scoped reservation token acquired synchronously BEFORE awaiting `planSeats` so stale preflights can never release a newer session's reservation. */
 	let activeLaunchToken: symbol | undefined;
+	/** Count of in-flight live (mutating) `/factory prune` operations; mutually excluded with launching/resuming runs. */
+	let livePruneInFlight = 0;
 	let view: WidgetView = "drawer";
 	let surface: SurfaceMode = "topbar";
 	let installed = false;
@@ -362,7 +388,7 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 		options.runner instanceof RunnerRegistry ? options.runner : defaultRegistry;
 	const runner: AgentRunner = options.runner ?? defaultRegistry!;
 	const shouldRecordMetrics = !options.runner || Boolean(options.metricsPath);
-	const isBusy = () => Boolean(engine || activeLaunchToken !== undefined);
+	const isBusy = () => Boolean(engine || activeLaunchToken !== undefined || livePruneInFlight > 0);
 
 	const hasUI = () => !disposed && !!ctxRef?.hasUI;
 
@@ -643,9 +669,9 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 	 * run cannot start in between and stale engines can never write state/widgets/messages.
 	 */
 	function startRun(input: FactoryRunInput): { engine: FactoryEngine; promise: Promise<FactoryResult>; isCurrent: () => boolean; finish: () => void } {
-		// Invariant: no engine (and so no child process) is ever created for a disposed session, and two engines never overlap.
+		// Invariant: no engine (and so no child process) is ever created for a disposed session, and two engines (or a live prune) never overlap.
 		if (disposed) throw new Error("session has ended; refusing to start a run");
-		if (engine) throw new LaunchBusyError();
+		if (engine || livePruneInFlight > 0) throw new LaunchBusyError();
 		closeShowMe();
 		const holder: { e?: FactoryEngine } = {};
 		const isCurrent = () => !disposed && holder.e !== undefined && engine === holder.e;
@@ -854,7 +880,85 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 		return engine?.state.runId;
 	}
 
+	/** Collect run IDs and worktree paths that must NEVER be pruned (in-process active run/lanes + live-PID state files). */
+	function collectActiveWorktreeProtection(cwd: string): { activeRunIds: Set<string>; activeWorktreePaths: Set<string> } {
+		const activeRunIds = new Set<string>();
+		const activeWorktreePaths = new Set<string>();
+		const recordState = (s: FactoryState | undefined) => {
+			if (!s) return;
+			if (s.runId) activeRunIds.add(s.runId);
+			if (s.worktreePath) activeWorktreePaths.add(s.worktreePath);
+			if (s.laneStates) {
+				for (const lane of s.laneStates) {
+					if (lane.worktreePath) activeWorktreePaths.add(lane.worktreePath);
+				}
+			}
+		};
+		if (engine) recordState(engine.state);
+		if (state?.status === "running") recordState(state);
+
+		const scanDirs = [
+			path.join(options.runsRoot ?? runsRoot(), repoSlug(cwd)),
+			path.join(cwd, ".factory", "runs"),
+		];
+		for (const dir of scanDirs) {
+			let entries: fs.Dirent[];
+			try {
+				entries = fs.readdirSync(dir, { withFileTypes: true });
+			} catch {
+				continue;
+			}
+			for (const ent of entries) {
+				if (!ent.isDirectory()) continue;
+				const stateFile = path.join(dir, ent.name, "state.json");
+				try {
+					const raw = JSON.parse(fs.readFileSync(stateFile, "utf8")) as FactoryState & { pid?: unknown };
+					if (raw.status !== "running") continue;
+					if (typeof raw.pid === "number" && isPidAlive(raw.pid)) {
+						recordState(raw);
+					}
+				} catch {
+					// ignore unreadable or corrupt state files
+				}
+			}
+		}
+		return { activeRunIds, activeWorktreePaths };
+	}
+
+	async function handlePruneCommand(rest: string, ctx: ExtensionContext): Promise<void> {
+		const parsed = parsePruneArgs(rest);
+		if (!parsed.ok) {
+			ctx.ui.notify(parsed.error, "warning");
+			return;
+		}
+		if (!parsed.dryRun && activeLaunchToken !== undefined) {
+			ctx.ui.notify("pi-factory prune: a run is currently starting; wait a moment or use --dry-run.", "warning");
+			return;
+		}
+		if (!parsed.dryRun) livePruneInFlight++;
+		try {
+			const { activeRunIds, activeWorktreePaths } = collectActiveWorktreeProtection(ctx.cwd);
+			const res = await pruneScratchWorktrees({
+				cwd: ctx.cwd,
+				dryRun: parsed.dryRun,
+				activeRunIds,
+				activeWorktreePaths,
+				getActiveProtection: () => collectActiveWorktreeProtection(ctx.cwd),
+			});
+			const summary = sanitizeText(formatPruneSummary(res));
+			ctx.ui.notify(summary, res.errors.length > 0 ? "warning" : "info");
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : String(err);
+			ctx.ui.notify(`pi-factory prune: ${sanitizeLine(msg)}`, "warning");
+		} finally {
+			if (!parsed.dryRun) livePruneInFlight = Math.max(0, livePruneInFlight - 1);
+		}
+	}
+
 	function busyText(): string {
+		if (livePruneInFlight > 0) {
+			return "A pi-factory prune is currently in progress. Wait a moment and retry.";
+		}
 		if (activeLaunchToken !== undefined && !engine) {
 			return "A pi-factory run is currently starting (seat pre-flight in progress). Wait a moment or use /factory status.";
 		}
@@ -1002,16 +1106,21 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 		},
 	});
 
-	const COMMAND_COMPLETIONS = ["launch", "review", "build", "council", "lanes", "inspect", "resume", "runners", "status", "clear", "abort", ...SURFACE_MODES.map((m) => `surface ${m}`), ...V2_SUBCOMMANDS];
+	const COMMAND_COMPLETIONS = ["launch", "review", "build", "council", "lanes", "inspect", "resume", "runners", "prune", "status", "clear", "abort", ...SURFACE_MODES.map((m) => `surface ${m}`), ...V2_SUBCOMMANDS];
 
 	pi.registerCommand("factory", {
-		description: "pi-factory: launch | review [notes] | build [notes] | council [question] | lanes | inspect | resume [notes] | runners [status|sync|metrics|note] | status | surface <mode> | clear | abort  (--track <dir> opts into repo tracker sync)",
+		description: "pi-factory: launch | review [notes] | build [notes] | council [question] | lanes | inspect | resume [notes] | runners [status|sync|metrics|note] | prune [--dry-run] | status | surface <mode> | clear | abort  (--track <dir> opts into repo tracker sync)",
 		getArgumentCompletions: (prefix) => {
 			const hits = COMMAND_COMPLETIONS.filter((o) => o.startsWith(prefix.trim()));
 			return hits.length ? hits.map((v) => ({ value: v, label: v })) : null;
 		},
 		handler: async (args, ctx) => {
 			ctxRef = ctx;
+			const rawParsed = parseFactoryArgs(args);
+			if (rawParsed.sub === "prune") {
+				await handlePruneCommand(rawParsed.payload, ctx);
+				return;
+			}
 			const tf = extractTrackFlag(args);
 			const trackDir = tf.trackDir;
 			const { sub, payload: rest } = parseFactoryArgs(tf.args);
@@ -1128,6 +1237,11 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 					ctx.ui.notify("Usage: /factory runners [status | sync | metrics [role] | note <model> [--avoid <r1,r2>] [--clear] [text]]", "warning");
 					return;
 				}
+				case "prune": {
+					// Reached only when a global option like `--track <dir>` preceded `prune`, which prune does not accept.
+					ctx.ui.notify("Usage: /factory prune [--dry-run]", "warning");
+					return;
+				}
 				case "resume": {
 					const msg = resumeRun(ctx, rest, undefined, trackDir);
 					ctx.ui.notify(msg, /^pi-factory run/.test(msg) ? "info" : "warning");
@@ -1158,7 +1272,7 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 						await v2.handleCommand(sub, rest, ctx);
 						return;
 					}
-					ctx.ui.notify(`Usage: /factory [launch|review [notes]|build [notes]|council [question]|lanes|inspect|resume [notes]|runners|status|surface <mode>|clear|abort|${V2_SUBCOMMANDS.join("|")}] [--track <dir>]`, "warning");
+					ctx.ui.notify(`Usage: /factory [launch|review [notes]|build [notes]|council [question]|lanes|inspect|resume [notes]|runners|prune [--dry-run]|status|surface <mode>|clear|abort|${V2_SUBCOMMANDS.join("|")}] [--track <dir>]`, "warning");
 			}
 		},
 	});

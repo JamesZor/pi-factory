@@ -904,6 +904,151 @@ describe("E6-04: FactoryEngine post-settlement metrics recording", () => {
 			else process.env.PI_FACTORY_METRICS_PATH = prevEnv;
 		}
 	});
+
+	test("records distinct per-seat settlement durations for fast vs slow parallel reviewers", async () => {
+		const repo = makeRepo();
+		const runsRoot = tmpDir("runs");
+		const metricsPath = path.join(tmpDir("metrics"), "parallel-durations.jsonl");
+
+		const runner: AgentRunner = {
+			async run(opts: RunOptions): Promise<RunnerResult> {
+				const delayMs = opts.model === DEFAULT_CORRECTNESS_MODEL ? 10 : 140;
+				await new Promise((r) => setTimeout(r, delayMs));
+				return okResult('```json\n{"verdict":"APPROVED","findings":[]}\n```');
+			},
+		};
+
+		const engine = new FactoryEngine(
+			{ runner, runsRoot, metricsPath, recordMetrics: true },
+			{
+				mode: "review_only",
+				task: "parallel timing check",
+				cwd: repo,
+				autoRecon: false,
+				lenses: [
+					`correctness=${DEFAULT_CORRECTNESS_MODEL}`,
+					`security=${DEFAULT_SECURITY_MODEL}`,
+				],
+			},
+		);
+
+		const res = await engine.run();
+		assert.equal(res.status, "verified");
+
+		const events = loadSeatMetricsSync({ metricsPath });
+		assert.equal(events.length, 2);
+		const fastEv = events.find((e) => e.model === DEFAULT_CORRECTNESS_MODEL);
+		const slowEv = events.find((e) => e.model === DEFAULT_SECURITY_MODEL);
+		assert.ok(fastEv && slowEv);
+		assert.equal(fastEv.status, "ok");
+		assert.equal(slowEv.status, "ok");
+		assert.ok(
+			fastEv.durationMs < slowEv.durationMs,
+			`fast seat (${fastEv.durationMs}ms) must record shorter duration than slow seat (${slowEv.durationMs}ms)`,
+		);
+		assert.ok(
+			slowEv.durationMs - fastEv.durationMs >= 60,
+			`expected distinct settlement gap >=60ms, got fast=${fastEv.durationMs}ms slow=${slowEv.durationMs}ms`,
+		);
+	});
+
+	test("preserves completed sibling metrics and accurate status when a parallel reviewer throws or fails", async () => {
+		const repo = makeRepo();
+		const runsRoot = tmpDir("runs");
+		const metricsPath = path.join(tmpDir("metrics"), "sibling-failure.jsonl");
+
+		// Fast sibling throws at 10ms while slow sibling finishes ok at 100ms.
+		const runner: AgentRunner = {
+			async run(opts: RunOptions): Promise<RunnerResult> {
+				if (opts.model === DEFAULT_CORRECTNESS_MODEL) {
+					await new Promise((r) => setTimeout(r, 10));
+					throw new Error("boom in fast reviewer");
+				}
+				await new Promise((r) => setTimeout(r, 100));
+				return okResult('```json\n{"verdict":"APPROVED","findings":[]}\n```');
+			},
+		};
+
+		const engine = new FactoryEngine(
+			{ runner, runsRoot, metricsPath, recordMetrics: true },
+			{
+				mode: "review_only",
+				task: "sibling throw check",
+				cwd: repo,
+				autoRecon: false,
+				lenses: [
+					`correctness=${DEFAULT_CORRECTNESS_MODEL}`,
+					`security=${DEFAULT_SECURITY_MODEL}`,
+				],
+			},
+		);
+
+		const res = await engine.run();
+		assert.equal(res.status, "failed");
+
+		const events = loadSeatMetricsSync({ metricsPath });
+		assert.equal(events.length, 2);
+		const failedEv = events.find((e) => e.model === DEFAULT_CORRECTNESS_MODEL);
+		const okEv = events.find((e) => e.model === DEFAULT_SECURITY_MODEL);
+		assert.ok(failedEv && okEv);
+		assert.equal(failedEv.status, "error");
+		assert.equal(okEv.status, "ok");
+		assert.ok(
+			failedEv.durationMs < okEv.durationMs,
+			`failed fast seat (${failedEv.durationMs}ms) should settle before slow ok seat (${okEv.durationMs}ms)`,
+		);
+	});
+
+	test("records distinct per-seat durations and preserves sibling metrics on failure in parallel council stages", async () => {
+		const repo = makeRepo();
+		const runsRoot = tmpDir("runs");
+		const metricsPath = path.join(tmpDir("metrics"), "council-parallel-timing.jsonl");
+
+		const runner: AgentRunner = {
+			async run(opts: RunOptions): Promise<RunnerResult> {
+				const isFast = opts.model === DEFAULT_BUILDER_MODEL;
+				await new Promise((r) => setTimeout(r, isFast ? 10 : 90));
+				if (opts.prompt.includes("ANONYMIZED PROPOSALS")) {
+					if (!isFast) {
+						return okResult("", { status: "error", error: "critique runner failure" });
+					}
+					return okResult(
+						'```json\n{"critiques":{"A":"good","B":"ok"},"ranking":["A","B"],"agreements":[],"traps":[],"clashes":[]}\n```',
+					);
+				}
+				return okResult(`Proposal from ${opts.model}`);
+			},
+		};
+
+		const engine = new FactoryEngine(
+			{ runner, runsRoot, metricsPath, recordMetrics: true },
+			{
+				mode: "council",
+				task: "council parallel timing & failure",
+				cwd: repo,
+				autoRecon: false,
+				councilSeats: [
+					`arch=${DEFAULT_BUILDER_MODEL}`,
+					`sys=${DEFAULT_CORRECTNESS_MODEL}`,
+				],
+			},
+		);
+
+		const res = await engine.run();
+		assert.equal(res.status, "needs_you");
+
+		const events = loadSeatMetricsSync({ metricsPath });
+		assert.equal(events.length, 2);
+		const fastEv = events.find((e) => e.model === DEFAULT_BUILDER_MODEL);
+		const slowEv = events.find((e) => e.model === DEFAULT_CORRECTNESS_MODEL);
+		assert.ok(fastEv && slowEv);
+		assert.equal(fastEv.status, "ok");
+		assert.equal(slowEv.status, "error");
+		assert.ok(
+			fastEv.durationMs < slowEv.durationMs,
+			`fast council seat (${fastEv.durationMs}ms) must record shorter cumulative duration than slow seat (${slowEv.durationMs}ms)`,
+		);
+	});
 });
 
 // --- 5. index.ts busy-slot lock, factory_runners tool & /factory runners ---------------

@@ -229,6 +229,23 @@ describe("RunnerRegistry — registration, lookup, and strict dispatch", () => {
 		assert.equal(info.family, "anthropic");
 		assert.equal(info.providerKey, "cpro");
 	});
+
+	it("forwards trimmed model (or undefined when blank) in RunnerRegistry.run()", async () => {
+		const reg = new RunnerRegistry();
+		const pi = makeRunner({ id: "pi", canHandle: (m) => !m.includes(":") });
+		const agy = makeRunner({ id: "cli:agy", canHandle: (m) => m === "cli:agy" || m.startsWith("cli:agy/") });
+		reg.register(pi).register(agy);
+
+		await reg.run({ cwd: "/tmp", prompt: "a", model: "  cli:agy/gemini-4-neon-medium  " });
+		assert.equal(agy.runCalls.length, 1);
+		assert.equal(agy.runCalls[0]!.model, "cli:agy/gemini-4-neon-medium");
+
+		await reg.run({ cwd: "/tmp", prompt: "b", model: "   " });
+		await reg.run({ cwd: "/tmp", prompt: "c", model: "" });
+		assert.equal(pi.runCalls.length, 2);
+		assert.equal(pi.runCalls[0]!.model, undefined);
+		assert.equal(pi.runCalls[1]!.model, undefined);
+	});
 });
 
 describe("RunnerRegistry — provider-scoped cooldowns", () => {
@@ -285,6 +302,48 @@ describe("RunnerRegistry — provider-scoped cooldowns", () => {
 		// Past timestamps are ignored.
 		assert.equal(parseResetTimeMs("2026-12-14T11:00:00Z", now), undefined);
 		assert.equal(parseResetTimeMs("generic 429 error", now), undefined);
+
+		// Multi-unit durations in both retry-after and relative reset phrases.
+		assert.equal(parseResetTimeMs("retry-after: 1h 30m", now), now + 90 * 60_000);
+		assert.equal(parseResetTimeMs("Retry-After: 2h 15m 10s", now), now + (2 * 3600 + 15 * 60 + 10) * 1000);
+		assert.equal(parseResetTimeMs("retry-after: 1 hour 30 minutes", now), now + 90 * 60_000);
+		assert.equal(parseResetTimeMs("try again in 1 hour 30 minutes", now), now + 90 * 60_000);
+		assert.equal(parseResetTimeMs("resets in 2h 15m 10s", now), now + (2 * 3600 + 15 * 60 + 10) * 1000);
+		assert.equal(parseResetTimeMs("cooldown in 1 hour, 30 minutes and 5 seconds", now), now + (5400 + 5) * 1000);
+
+		// Partial unit matches and malformed unit continuations must be rejected; ms / milliseconds handled explicitly.
+		assert.equal(parseResetTimeMs("try again in 500 ms", now), now + 500);
+		assert.equal(parseResetTimeMs("try again in 500 milliseconds", now), now + 500);
+		assert.equal(parseResetTimeMs("retry-after: 500 ms", now), now + 500);
+		assert.equal(parseResetTimeMs("resets in 2h15m10s", now), now + (2 * 3600 + 15 * 60 + 10) * 1000);
+		assert.equal(parseResetTimeMs("try again in 500 mfoo", now), undefined);
+		assert.equal(parseResetTimeMs("try again in 500 months", now), undefined);
+		assert.equal(parseResetTimeMs("retry-after: 500 mb", now), undefined);
+		assert.equal(parseResetTimeMs("resets in 500 m_seconds", now), undefined);
+		assert.equal(parseResetTimeMs("resets in 500 m-sec", now), undefined);
+		assert.equal(parseResetTimeMs("resets in 500 m/s", now), undefined);
+		assert.equal(parseResetTimeMs("resets in 500m2", now), undefined);
+		assert.equal(parseResetTimeMs("retry-after: 1h 30mfoo", now), undefined);
+		assert.equal(parseResetTimeMs("retry-after: 1h 30m_seconds", now), undefined);
+		assert.equal(parseResetTimeMs("resets in 1h 30", now), undefined);
+		assert.equal(parseResetTimeMs("retry-after: 1h, 30", now), undefined);
+		assert.equal(parseResetTimeMs("resets in 1h, 30_sec", now), undefined);
+		assert.equal(parseResetTimeMs("resets in 1h, and 30", now), undefined);
+		assert.equal(parseResetTimeMs("retry-after: 90_000", now), undefined);
+		assert.equal(parseResetTimeMs("retry-after: 90-sec", now), undefined);
+
+		// Scans ALL ISO timestamps and picks the earliest valid future timestamp within window.
+		assert.equal(
+			parseResetTimeMs("[2026-12-14T11:59:58Z] ERROR 429 rate limited; resets at 2026-12-14T12:30:00Z", now),
+			Date.parse("2026-12-14T12:30:00.000Z"),
+		);
+		assert.equal(
+			parseResetTimeMs(
+				"[2026-12-14T11:00:00Z] out-of-window 2027-01-01T00:00:00Z; later 2026-12-14T12:45:00Z; sooner 2026-12-14T12:10:00Z",
+				now,
+			),
+			Date.parse("2026-12-14T12:10:00.000Z"),
+		);
 	});
 
 	it("records cooldown on quota_paused, isolates providers, never clears on authStatus==='ready' or non-ok run, and clears only on status==='ok'", async () => {
@@ -703,6 +762,123 @@ describe("RunnerRegistry — bounded parallel probeAll / listAllModels, TTL cach
 			models.map((m) => m.id),
 			["cpro/claude-opus-5-5", "cli:badwindows/m1"],
 		);
+	});
+
+	it("guards probeAll() and listAllModels() caches with registrationGen against unregister/register races", async () => {
+		const clock = 1_000_000;
+		const reg = new RunnerRegistry({ cacheTtlMs: 60_000, now: () => clock });
+
+		let releaseOldQuota!: () => void;
+		const oldQuotaGate = new Promise<void>((r) => {
+			releaseOldQuota = r;
+		});
+		let releaseOldModels!: () => void;
+		const oldModelsGate = new Promise<void>((r) => {
+			releaseOldModels = r;
+		});
+
+		const oldRunner = makeRunner({
+			id: "cli:agy",
+			canHandle: (m) => m.startsWith("cli:agy"),
+			checkQuota: async () => {
+				await oldQuotaGate;
+				return {
+					runnerId: "cli:agy",
+					supported: true,
+					authStatus: "invalid",
+					windows: [],
+					checkedAt: new Date(clock).toISOString(),
+					diagnostic: "stale-old-runner",
+				};
+			},
+			listModels: async () => {
+				await oldModelsGate;
+				return [
+					{
+						id: "cli:agy/stale-model",
+						runnerId: "cli:agy",
+						family: "google",
+						providerKey: "cli:agy:google",
+						source: "static",
+					},
+				];
+			},
+		});
+
+		const newRunner = makeRunner({
+			id: "cli:agy",
+			canHandle: (m) => m.startsWith("cli:agy"),
+			checkQuota: async () => ({
+				runnerId: "cli:agy",
+				supported: true,
+				authStatus: "ready",
+				windows: [],
+				checkedAt: new Date(clock).toISOString(),
+				diagnostic: "fresh-new-runner",
+			}),
+			listModels: async () => [
+				{
+					id: "cli:agy/fresh-model",
+					runnerId: "cli:agy",
+					family: "google",
+					providerKey: "cli:agy:google",
+					source: "discovered",
+				},
+			],
+		});
+
+		reg.register(oldRunner);
+
+		// Start in-flight probes against oldRunner.
+		const inflightQuota = reg.probeAll();
+		const inflightModels = reg.listAllModels();
+		await new Promise((r) => setTimeout(r, 10));
+
+		// Unregister oldRunner and register newRunner while probes are still in flight.
+		assert.equal(reg.unregister("cli:agy"), true);
+		reg.register(newRunner);
+
+		// Now let oldRunner's stale probes complete; they must NOT poison the caches.
+		releaseOldQuota();
+		releaseOldModels();
+		await Promise.all([inflightQuota, inflightModels]);
+
+		// Subsequent reads must query newRunner rather than returning stale cached results.
+		const reports = await reg.probeAll();
+		assert.equal(reports.length, 1);
+		assert.equal(reports[0]!.authStatus, "ready");
+		assert.equal(reports[0]!.diagnostic, "fresh-new-runner");
+		assert.equal(newRunner.quotaCalls.length, 1);
+
+		const models = await reg.listAllModels();
+		assert.deepEqual(
+			models.map((m) => m.id),
+			["cli:agy/fresh-model"],
+		);
+		assert.equal(newRunner.modelCalls.length, 1);
+	});
+
+	it("sanitizeDiagnostic pre-truncates huge inputs without leaking partial secrets at the cut boundary", () => {
+		const huge = `prefix error: ${"a".repeat(2_000_000)} sk-tailsecret1234567890`;
+		const t0 = Date.now();
+		const cleanedHuge = sanitizeDiagnostic(huge);
+		const elapsed = Date.now() - t0;
+		assert.ok(cleanedHuge.length <= MAX_DIAGNOSTIC_CHARS);
+		assert.ok(cleanedHuge.startsWith("prefix error:"));
+		assert.ok(elapsed < 1000, `sanitizeDiagnostic took too long on 2MB input (${elapsed}ms)`);
+
+		// Secrets split right across the 8192-char pre-truncation cut boundary must not leak partial values.
+		const boundarySk = sanitizeDiagnostic(`${" ".repeat(8185)}sk-1234567890abcdef`);
+		assert.ok(!boundarySk.includes("1234"), `partial sk- secret leaked at cut boundary: ${boundarySk}`);
+		assert.ok(boundarySk.includes("sk-[REDACTED]"), `expected redacted sk- marker: ${boundarySk}`);
+
+		const boundaryBearer = sanitizeDiagnostic(`${" ".repeat(8181)}Bearer abcde123456789`);
+		assert.ok(!boundaryBearer.includes("abcde"), `partial Bearer secret leaked at cut boundary: ${boundaryBearer}`);
+		assert.ok(boundaryBearer.includes("Bearer [REDACTED]"), `expected redacted Bearer marker: ${boundaryBearer}`);
+
+		const boundaryKv = sanitizeDiagnostic(`${" ".repeat(8181)}api_key=xyz987654321`);
+		assert.ok(!boundaryKv.includes("xyz"), `partial kv secret leaked at cut boundary: ${boundaryKv}`);
+		assert.ok(boundaryKv.includes("api_key=[REDACTED]"), `expected redacted kv marker: ${boundaryKv}`);
 	});
 });
 

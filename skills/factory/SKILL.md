@@ -71,7 +71,7 @@ receives both verbatim; a middle-manager rewrite is exactly the telephone game t
 - **`factory_runners`** (read-only): inspect runner health, auth readiness, live quota windows, active cooldowns,
   cached models (`action: "status"`, optional `forceRefresh`), refresh the model catalog (`action: "sync"`), or
   view folded advisory per-model scorecards (`action: "metrics"`, optional `role`).
-- Users can launch directly with `/factory`, `/factory review [notes]`, `/factory build [notes]`, `/factory council [question]`, `/factory lanes`, `/factory inspect`, `/factory runners [status|sync|metrics [role]|note <model> [--avoid <r1,r2>] [--clear] [text]]` (human notes and `avoidRoles` are edited only via `/factory runners note`).
+- Users can launch directly with `/factory`, `/factory review [notes]`, `/factory build [notes]`, `/factory council [question]`, `/factory lanes`, `/factory inspect`, `/factory runners [status|sync|metrics [role]|note <model> [--avoid <r1,r2>] [--clear] [text]]` (human notes and `avoidRoles` are edited only via `/factory runners note`), and `/factory prune [--dry-run]` (safely list or remove preserved `pi-factory/*` scratch worktrees and orphaned temporary branches while skipping active runs and the main checkout).
 - External CLI fallback (`RunnerRegistry`): any seat (`builderModel`, `lenses`, `councilSeats`) accepts `cli:claude[/<model>]` or `cli:agy[/<model>]`, and configured role defaults auto-fallback across healthy cross-family candidates before launch.
 
 ## After a run
