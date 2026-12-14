@@ -931,7 +931,11 @@ describe("Slice 2 TUI widget, launcher & extension lifecycle", () => {
 		const keptCliLens = resolveLenses("build_review", "cli:claude", ["security=cli:agy"]);
 		assert.equal(keptCliLens[0].model, "cli:agy", "explicit cross-family cli:agy lens is NOT swapped away");
 		const swappedSameBackend = resolveLenses("build_review", "cli:agy", ["correctness=cli:agy/gpt-6.2-sol"]);
-		assert.notEqual(swappedSameBackend[0].model, "cli:agy/gpt-6.2-sol", "same cli:agy backend collision IS swapped");
+		assert.notEqual(swappedSameBackend[0].model, "cli:agy/gpt-6.2-sol", "unpinned cli:agy backend collision IS swapped");
+		const keptPinnedCrossFamilyAgy = resolveLenses("build_review", "cli:agy/claude-sonnet-5-5-high", ["correctness=cli:agy/gemini-4-neon-high"]);
+		assert.equal(keptPinnedCrossFamilyAgy[0].model, "cli:agy/gemini-4-neon-high", "pinned cross-family cli:agy seats are kept");
+		const swappedPinnedSameFamilyAgy = resolveLenses("build_review", "cli:agy/claude-sonnet-5-5-high", ["correctness=cli:agy/claude-opus-5-5-high"]);
+		assert.notEqual(swappedPinnedSameFamilyAgy[0].model, "cli:agy/claude-opus-5-5-high", "pinned same-family cli:agy seats ARE swapped");
 
 		assert.throws(() => buildRunArgs({ sessionFile: "--evil-flag" }), /must not start with "-"/);
 	});

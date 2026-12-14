@@ -162,6 +162,18 @@ function swapCandidates(lens: LensSpec): string[] {
 		: [DEFAULT_CORRECTNESS_MODEL, ANTHROPIC_FALLBACK_MODEL, DEFAULT_SECURITY_MODEL];
 }
 
+function independentProviders(a: string, b: string): boolean {
+	const ca = parseCliModel(a);
+	const cb = parseCliModel(b);
+	if (ca && cb && ca.backend === cb.backend) {
+		// Same multi-family CLI transport (e.g. agy) is independent iff BOTH seats pin explicit cross-family model slugs.
+		const fa = providerFamily(a);
+		const fb = providerFamily(b);
+		return Boolean(ca.model && cb.model && fa !== "unknown" && fb !== "unknown" && fa !== fb);
+	}
+	return providerPrefix(a) !== providerPrefix(b);
+}
+
 /**
  * Resolve lenses and, in build_review, enforce `reviewer.family !== builder.family`
  * (e.g. an openai builder auto-swaps the correctness lens to `cpro/claude-opus-5-5`).
@@ -174,15 +186,14 @@ export function resolveLenses(mode: FactoryMode, builderModel: string, inputs?: 
 		// An unknown alias (e.g. `router/production`) may route to any family: independence is unprovable.
 		throw new UnknownBuilderFamilyError(builderModel);
 	}
-	const bp = providerPrefix(builderModel);
 	return raw.map((lens) => {
 		const lf = providerFamily(lens.model);
-		// Independence is only verified when both families are known, differ, and providers differ.
-		const independent = lf !== "unknown" && lf !== bf && providerPrefix(lens.model) !== bp;
+		// Independence is only verified when both families are known, differ, and providers/pinned-CLI-families differ.
+		const independent = lf !== "unknown" && lf !== bf && independentProviders(builderModel, lens.model);
 		if (independent) return lens;
 		const replacement = swapCandidates(lens).find((m) => {
 			const f = providerFamily(m);
-			return f !== "unknown" && f !== bf && providerPrefix(m) !== bp;
+			return f !== "unknown" && f !== bf && independentProviders(builderModel, m);
 		});
 		return replacement ? { name: lens.name, model: replacement, swappedFrom: lens.model } : lens;
 	});
