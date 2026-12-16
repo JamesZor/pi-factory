@@ -923,7 +923,14 @@ describe("skills/factory/SKILL.md + prompts", () => {
 			assert.match(body, /git status/);
 		}
 		const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")) as { pi: { skills: string[]; prompts: string[] } };
-		assert.ok(pkg.pi.skills.includes("./skills") && pkg.pi.prompts.includes("./prompts/*.md"), "package manifest ships skills + prompts");
+		assert.ok(
+			pkg.pi.skills.includes("./skills/factory") &&
+				pkg.pi.skills.includes("./skills/mockup") &&
+				!pkg.pi.skills.includes("./skills") &&
+				!pkg.pi.skills.includes("./skills/pi-factory-agy") &&
+				pkg.pi.prompts.includes("./prompts/*.md"),
+			"package manifest ships Pi skills (isolated from agy skill) + prompts",
+		);
 	});
 });
 

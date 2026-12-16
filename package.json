@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "description": "Composable multi-agent orchestration, cross-family review loops, councils, and live DAG TUI mission control for Pi.",
   "type": "module",
+  "bin": {
+    "pi-factory": "./bin/pi-factory.mjs"
+  },
   "license": "MIT",
   "keywords": [
     "pi-package"
@@ -12,7 +15,8 @@
       "./extensions/pi-factory/index.ts"
     ],
     "skills": [
-      "./skills"
+      "./skills/factory",
+      "./skills/mockup"
     ],
     "prompts": [
       "./prompts/*.md"
