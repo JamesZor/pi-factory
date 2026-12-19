@@ -28,7 +28,35 @@ export function sha256Hex(input: string | Uint8Array): string {
 
 // Graph and artifact contracts ---------------------------------------------------------
 
-export type ArtifactKind = "SpecRef" | "TicketBatch" | "WorktreeRef" | "VerdictRef" | "DecisionRef" | "MemoryPatch";
+export type BuiltinArtifactKind = "SpecRef" | "TicketBatch" | "WorktreeRef" | "VerdictRef" | "DecisionRef" | "MemoryPatch";
+export type CustomArtifactKind = `x-${string}`;
+export type ArtifactKind = BuiltinArtifactKind | CustomArtifactKind;
+
+export type VerdictStatus = "pass" | "reject";
+
+/**
+ * Structured scientific/gate verdict.
+ * `reject` is a clean domain rejection (not a process error); execution failures settle node status `failed`.
+ */
+export interface VerdictRef {
+	v: 1;
+	status: VerdictStatus;
+	summary: string;
+	code?: string;
+	score?: number;
+	reason?: string;
+	metrics?: Record<string, number | string | boolean | null>;
+	details?: Record<string, unknown>;
+}
+
+export type ArtifactFormat = "json" | "text" | "binary";
+
+export interface ArtifactTypeSpec {
+	maxBytes: number;
+	mediaType?: string;
+	format?: ArtifactFormat;
+	description?: string;
+}
 
 export interface ArtifactHandle {
 	kind: ArtifactKind;
@@ -37,14 +65,103 @@ export interface ArtifactHandle {
 	path?: string;
 	sha256: string;
 	summary?: string;
+	/** Optional verified byte size for bounded artifact checks. */
+	bytes?: number;
 }
 
 export type FlowIsolation = "read_research" | "branch_build";
-export type AgentNodeImpl = "review_only" | "build_review" | "council" | "parallel_lanes" | "tmux_ticket" | "recon" | "ticketizer";
+export type AgentNodeImpl = "review_only" | "build_review" | "council" | "parallel_lanes" | "tmux_ticket" | "recon" | "ticketizer" | "adapter";
 export type GateVia = "cmd" | "route" | "human" | "mockup";
+export type LoopOver = "once" | "tickets" | "repeat";
 export type TicketLoopMode = "sequential" | "disjoint_parallel" | "sprint_filter";
 export type MemoryTier = "state" | "finding" | "decision";
 export type NodePortMap = Record<string, ArtifactKind>;
+
+export type ReplayPolicy = "never" | "idempotent_only" | "operator_only";
+
+export interface CommandAdapterSpec {
+	id: string;
+	kind: "command";
+	/** Relative POSIX path inside the committed repository snapshot. */
+	script: string;
+	/** Defaults to "node"; other runtimes require explicit local trust opt-in. */
+	runtime?: string;
+	/** Explicit argv template tokens (no shell interpolation). */
+	args?: string[];
+	inputs: NodePortMap;
+	outputs: NodePortMap;
+	/** Named shared capacity slot governed by operator local policy (default capacity 1). */
+	resource?: string;
+	timeoutMs: number;
+	maxOutputBytes: number;
+	/** Exit codes (1..255) representing a clean rejection when a VerdictRef output is produced. */
+	rejectExitCodes?: number[];
+	replayPolicy?: ReplayPolicy;
+	description?: string;
+}
+
+export interface AgentAdapterSpec {
+	id: string;
+	kind: "agent";
+	/** Operator-selected local role name (model, binary and flags live in local policy, never repo data). */
+	role: string;
+	/** Relative POSIX path inside the committed repository snapshot. */
+	prompt: string;
+	inputs: NodePortMap;
+	outputs: NodePortMap;
+	/** Named shared capacity slot governed by operator local policy (default capacity 1). */
+	resource?: string;
+	timeoutMs: number;
+	maxPromptBytes: number;
+	maxOutputBytes: number;
+	/** Must be true for artifact-only project-local adapters. */
+	readOnly: true;
+	/** Agent adapters must never declare "idempotent_only" auto-replay. */
+	replayPolicy?: Exclude<ReplayPolicy, "idempotent_only">;
+	description?: string;
+}
+
+export type AdapterSpec = CommandAdapterSpec | AgentAdapterSpec;
+
+export interface GraphLimits {
+	/** Max concurrent nodes in this graph (integer >= 1, capped by local policy). Default 1. */
+	maxConcurrency?: number;
+	/** Max static worst-case node/iteration expansions (integer >= 1, capped by local policy). */
+	maxTotalExpansions?: number;
+	/** Max subgraph nesting depth (integer >= 1, capped by local policy). */
+	maxDepth?: number;
+	/** Max bytes allowed for any single artifact when not overridden (integer >= 1, capped by local policy). */
+	maxArtifactBytes?: number;
+}
+
+export interface RepeatSpec {
+	/** Maximum number of iterations (integer in [1, 8]). */
+	maxIterations: number;
+	/** Subgraph output port (must be VerdictRef) that triggers early stop when status === "pass". */
+	untilVerdict: string;
+	/** Mapping from child subgraph input port -> child subgraph output port carried into iteration i+1. */
+	carry: Record<string, string>;
+	/**
+	 * Mapping from loop node input port -> child subgraph input port supplied on iteration 1
+	 * (and reused for non-carried static inputs). Defaults to identity matching when omitted.
+	 */
+	initialInputs?: Record<string, string>;
+	/**
+	 * Mapping from child subgraph output port -> loop node output port exported after the final iteration.
+	 * Defaults to identity matching when omitted.
+	 */
+	finalOutputs?: Record<string, string>;
+}
+
+export type EdgeCondition = "always" | "verdict_pass" | "verdict_reject";
+export type SkippedInputPolicy = "skip" | "pass_outcome";
+
+export interface GraphEdgeOptions {
+	/** Gate downstream execution on a source VerdictRef; unsatisfied conditions skip cleanly. */
+	when?: EdgeCondition;
+	/** When "pass_outcome", a join node receives an explicit skipped-branch outcome instead of skipping itself. */
+	onSkipped?: SkippedInputPolicy;
+}
 
 interface NodeBase {
 	id: string;
@@ -55,14 +172,15 @@ interface NodeBase {
 }
 
 export type NodeSpec = NodeBase & (
-	| { kind: "agent"; impl: AgentNodeImpl; readOnly?: boolean }
-	| { kind: "gate"; via: GateVia }
-	| { kind: "loop"; over: "once" | "tickets"; mode?: TicketLoopMode; sprint?: string; subgraph: string }
+	| { kind: "agent"; impl: AgentNodeImpl; readOnly?: boolean; adapter?: string }
+	| { kind: "gate"; via: GateVia; adapter?: string }
+	| { kind: "loop"; over: "once" | "tickets"; mode?: TicketLoopMode; sprint?: string; subgraph: string; repeat?: never }
+	| { kind: "loop"; over: "repeat"; subgraph: string; repeat?: RepeatSpec; mode?: never; sprint?: never }
 	| { kind: "memory"; op: "read" | "write"; tier: MemoryTier }
 );
 
 /** Ports are addressed as nodeId.portName, $in.portName (source), or $out.portName (sink). */
-export type GraphEdge = [fromPort: string, toPort: string];
+export type GraphEdge = [fromPort: string, toPort: string] | [fromPort: string, toPort: string, options: GraphEdgeOptions];
 
 export interface SubGraphSpec {
 	version: 1;
@@ -72,11 +190,19 @@ export interface SubGraphSpec {
 	outputs: NodePortMap;
 	nodes: NodeSpec[];
 	edges: GraphEdge[];
+	/** Declared bounds for custom `x-*` artifact kinds (and optional overrides for built-ins). */
+	artifacts?: Record<string, ArtifactTypeSpec>;
+	/** Declarative command/agent adapters scoped to this graph (read_research only). */
+	adapters?: Record<string, AdapterSpec>;
+	/** Static concurrency, expansion, depth and artifact size bounds (capped by local policy). */
+	limits?: GraphLimits;
 }
 
 export interface WorkflowSpec extends SubGraphSpec {
 	isolation: FlowIsolation;
 	targetBranch?: string;
+	/** Optional workflow-level concurrency request (capped by local policy; default 1). */
+	maxConcurrency?: number;
 }
 
 export interface GraphValidationIssue {
@@ -387,6 +513,90 @@ export interface TicketRunState {
 	nodes?: Record<string, NodeRunState>;
 }
 
+export type AttemptStatus =
+	| "pending"
+	| "admitted"
+	| "running"
+	| "succeeded"
+	| "rejected"
+	| "failed"
+	| "aborted"
+	| "uncertain"
+	| "reconciled";
+
+export interface AttemptIdentity {
+	flowId: string;
+	nodeKey: string;
+	/** 1-based monotonic attempt number per (flowId, nodeKey). */
+	attemptNumber: number;
+	attemptId: string;
+	/** Hash binding bundle, policy, receipt (when bound), node spec, input handles, and repeat iteration. */
+	inputDigest: string;
+	bundleSha256: string;
+	policySha256: string;
+	/** Digest of the `ApprovalReceipt` authorizing this attempt; prevents reusing attempts across different approval receipts. */
+	receiptDigest?: string;
+	/** Present for iterations inside a repeat loop. */
+	iteration?: number;
+}
+
+export interface AttemptRecord {
+	identity: AttemptIdentity;
+	adapterId?: string;
+	adapterKind?: "command" | "agent";
+	replayPolicy: ReplayPolicy;
+	status: AttemptStatus;
+	resourceLeaseId?: string;
+	resourceName?: string;
+	pid?: number;
+	pgid?: number;
+	startedAt?: string;
+	endedAt?: string;
+	exitCode?: number;
+	outputs?: Record<string, ArtifactHandle>;
+	verdict?: VerdictRef;
+	error?: string;
+	errorCode?: string;
+	/** True when interruption left side effects or child liveness unconfirmed. */
+	effectUncertain?: boolean;
+	reconciledBy?: "human";
+	reconciledAt?: string;
+	reconcileNote?: string;
+}
+
+export type WorkflowCancellationReason = "operator_cancelled" | "timeout" | "upstream_failure" | "shutdown";
+
+export interface WorkflowCancellationState {
+	cancelled: boolean;
+	reason?: WorkflowCancellationReason;
+	requestedAt?: string;
+	requestedBy?: string;
+}
+
+export interface SkippedNodeRecord {
+	reason: "verdict_reject" | "verdict_pass" | "upstream_skipped";
+	sourceNodeId: string;
+	at: string;
+}
+
+/**
+ * Optional E5 metadata persisted alongside a v1 FlowCheckpoint.
+ * A checkpoint is NEVER trust authority: launch and resume must re-verify spec approval and local receipts.
+ */
+export interface WorkflowCheckpointMeta {
+	repoId?: string;
+	commitSha?: string;
+	bundleSha256?: string;
+	policySha256?: string;
+	/** Digest of the `ApprovalReceipt` that authorized this run (never trust authority on its own). */
+	receiptDigest?: string;
+	inputHashes?: Record<string, string>;
+	maxConcurrency?: number;
+	attempts?: Record<string, AttemptRecord>;
+	skippedNodes?: Record<string, SkippedNodeRecord>;
+	cancellation?: WorkflowCancellationState;
+}
+
 export interface FlowCheckpoint {
 	version: 1;
 	flowId: string;
@@ -404,6 +614,8 @@ export interface FlowCheckpoint {
 	createdAt: string;
 	updatedAt: string;
 	lastError?: string;
+	/** Optional E5 workflow execution metadata (never used as trust authority). */
+	workflowMeta?: WorkflowCheckpointMeta;
 }
 
 export interface ProjectStore {
