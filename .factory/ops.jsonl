@@ -141,3 +141,5 @@
 {"v":1,"opId":"c1e7ea4b-6c52-4c03-ae97-dbaf0d3e6118","lc":141,"ts":"2026-12-19T23:14:28.920Z","actor":"local","kind":"ticket_transition","payload":{"key":"E5-06","status":"review","expectedRev":3}}
 {"v":1,"opId":"165ec0ac-daa3-4c64-800d-9cc0d1461d80","lc":142,"ts":"2026-12-19T23:46:38.943Z","actor":"local","kind":"ticket_transition","payload":{"key":"E5-05","status":"done","expectedRev":4}}
 {"v":1,"opId":"327221b4-23b8-4fa6-8a48-2234a23b0b61","lc":143,"ts":"2026-12-19T23:46:39.110Z","actor":"local","kind":"ticket_transition","payload":{"key":"E5-06","status":"done","expectedRev":4}}
+{"v":1,"opId":"cf4ad431-583a-4dc1-b122-7b7b8ff79df7","lc":144,"ts":"2026-12-19T23:50:51.599Z","actor":"local","kind":"ticket_transition","payload":{"key":"E5-07","status":"ready","expectedRev":1}}
+{"v":1,"opId":"447255e2-5794-4524-83b4-00ec83540718","lc":145,"ts":"2026-12-19T23:50:51.766Z","actor":"local","kind":"ticket_transition","payload":{"key":"E5-07","status":"in_progress","expectedRev":2}}
