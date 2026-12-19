@@ -19,14 +19,17 @@ import {
 import { BUILTIN_SUBGRAPHS, BUILTIN_WORKFLOWS, deepFreeze, frozenMap } from "./presets.ts";
 import {
 	ARTIFACT_KINDS,
-	collectReachableSubgraphs,
 	ownPort,
 	parseEndpoint,
 	referencedSubgraphIds,
 	topologicalOrder,
-	validateSubGraphSpec,
 	validateWorkflowSpec,
 } from "./validator.ts";
+import {
+	MAX_CONCURRENCY_LIMIT,
+	isPositiveBoundedInt,
+	type GraphValidationOptions,
+} from "../workflow/contracts.ts";
 
 export type NodeStepOutcome =
 	| { status: "done"; outputs: Record<string, ArtifactHandle> }
@@ -61,6 +64,10 @@ export interface GraphExecutorOptions {
 	/** Built-in registries treated as pre-approved (by exact canonical hash). Defaults to the shipped presets. */
 	builtinWorkflows?: ReadonlyMap<string, WorkflowSpec>;
 	builtinSubgraphs?: ReadonlyMap<string, SubGraphSpec>;
+	/** Optional leaf-level concurrency cap (integer in [1, MAX_CONCURRENCY_LIMIT]). Defaults to 1 (sequential). */
+	maxConcurrency?: number;
+	/** Optional opt-in validator bounds; omitted by legacy callers so trusted caps never affect legacy runs. */
+	validationOptions?: GraphValidationOptions;
 	now?: () => string;
 }
 
@@ -135,6 +142,35 @@ interface StepResult {
 	error?: string;
 }
 
+interface Semaphore {
+	acquire(): Promise<void>;
+	release(): void;
+}
+
+function createSemaphore(limit: number): Semaphore {
+	let active = 0;
+	const waiters: Array<() => void> = [];
+	return {
+		acquire(): Promise<void> {
+			if (active < limit) {
+				active += 1;
+				return Promise.resolve();
+			}
+			return new Promise<void>((resolve) => {
+				waiters.push(() => {
+					active += 1;
+					resolve();
+				});
+			});
+		},
+		release(): void {
+			active -= 1;
+			const next = waiters.shift();
+			if (next) next();
+		},
+	};
+}
+
 /** Everything one `run()` invocation needs. Never stored on the executor, so overlapping runs cannot cross-wire. */
 interface RunScope {
 	/** Frozen copy of the caller's context captured at entry; caller mutations after entry are never observed. */
@@ -147,6 +183,8 @@ interface RunScope {
 	subgraphs: ReadonlyMap<string, SubGraphSpec>;
 	deepHashes: Map<string, string>;
 	persistChain: Promise<void>;
+	maxConcurrency: number;
+	leafSemaphore: Semaphore;
 }
 
 interface GraphShape {
@@ -282,6 +320,8 @@ export class GraphExecutor {
 	readonly handlers: NodeHandlers;
 	readonly builtinWorkflows: ReadonlyMap<string, WorkflowSpec>;
 	readonly builtinSubgraphs: ReadonlyMap<string, SubGraphSpec>;
+	private readonly maxConcurrency?: number;
+	private readonly validationOptions?: GraphValidationOptions;
 	private readonly now: () => string;
 
 	constructor(options: GraphExecutorOptions) {
@@ -289,6 +329,8 @@ export class GraphExecutor {
 		this.handlers = options.handlers;
 		this.builtinWorkflows = options.builtinWorkflows ?? BUILTIN_WORKFLOWS;
 		this.builtinSubgraphs = options.builtinSubgraphs ?? BUILTIN_SUBGRAPHS;
+		this.maxConcurrency = options.maxConcurrency;
+		this.validationOptions = options.validationOptions;
 		this.now = options.now ?? (() => new Date().toISOString());
 	}
 
@@ -357,6 +399,9 @@ export class GraphExecutor {
 		const cp = ctx.checkpoint;
 		const issues: GraphValidationIssue[] = [];
 		const snap = snapshotSpecs(this.workflow, ctx.subgraphs);
+		const requestedConcurrency = this.maxConcurrency ?? 1;
+		const validConcurrency = isPositiveBoundedInt(requestedConcurrency, MAX_CONCURRENCY_LIMIT);
+		const effectiveConcurrency = validConcurrency ? requestedConcurrency : 1;
 		const scope: RunScope = {
 			ctx,
 			handlerCtx: Object.freeze({ ...ctx, subgraphs: snap.subgraphs }),
@@ -364,17 +409,27 @@ export class GraphExecutor {
 			subgraphs: snap.subgraphs,
 			deepHashes: new Map(),
 			persistChain: Promise.resolve(),
+			maxConcurrency: effectiveConcurrency,
+			leafSemaphore: createSemaphore(effectiveConcurrency),
 		};
 
 		// 1. Static validation of the exact snapshot that will execute (fail closed).
+		// Note: `validateWorkflowSpec` already validates every reachable subgraph once with `subgraph '<id>': ...` prefixes.
 		issues.push(...snap.issues);
+		if (!validConcurrency) {
+			issues.push({
+				code: "unsafe_limit",
+				message: `maxConcurrency must be an integer in [1, ${MAX_CONCURRENCY_LIMIT}]`,
+			});
+		}
+		if (this.validationOptions?.allowConditionalEdges === true) {
+			issues.push({
+				code: "unsupported_edge_semantics",
+				message: "GraphExecutor does not support conditional/skip edge semantics; use WorkflowScheduler instead",
+			});
+		}
 		if (issues.length === 0) {
-			issues.push(...validateWorkflowSpec(snap.workflow, snap.subgraphs).issues);
-			for (const child of collectReachableSubgraphs(snap.workflow, snap.subgraphs)) {
-				for (const issue of validateSubGraphSpec(child, snap.subgraphs).issues) {
-					issues.push({ ...issue, message: `subgraph '${child.id}': ${issue.message}` });
-				}
-			}
+			issues.push(...validateWorkflowSpec(snap.workflow, snap.subgraphs, this.validationOptions).issues);
 		}
 		if (issues.length > 0) return this.settle(scope, "failed", {}, issues, `graph_invalid: ${issues.map((i) => i.code).join(", ")}`);
 		const workflow = snap.workflow;
@@ -602,56 +657,174 @@ export class GraphExecutor {
 		let needsYou: string | undefined;
 		let aborted = false;
 
-		for (const id of shape.order) {
-			const node = shape.byId.get(id)!;
-			const key = prefix + id;
-			const blockedBy = [...shape.upstream.get(id)!].filter((u) => settled.get(u) !== "done");
-			if (blockedBy.length > 0) {
-				// Blocked behind needs_you/failed/aborted: any previous result is stale relative to its producer.
-				if (this.invalidate(scope, [key], `upstream '${prefix + blockedBy[0]}' is not current`)) await this.persist(scope);
-				continue;
+		if (scope.maxConcurrency === 1) {
+			for (const id of shape.order) {
+				const node = shape.byId.get(id)!;
+				const key = prefix + id;
+				const blockedBy = [...shape.upstream.get(id)!].filter((u) => settled.get(u) !== "done");
+				if (blockedBy.length > 0) {
+					// Blocked behind needs_you/failed/aborted: any previous result is stale relative to its producer.
+					if (this.invalidate(scope, [key], `upstream '${prefix + blockedBy[0]}' is not current`)) await this.persist(scope);
+					continue;
+				}
+				if (failure) break; // fail closed: start nothing new after a failure
+				if (ctx.signal?.aborted) {
+					aborted = true;
+					break;
+				}
+
+				const inputs: Record<string, ArtifactHandle> = {};
+				for (const [from, port] of shape.incoming.get(id)!) {
+					const handle = resolve(from);
+					if (handle) setOwn(inputs, port, handle);
+				}
+				if (this.isCurrent(scope, node, key, inputs, binding)) {
+					settled.set(id, "done");
+					current.set(id, ownPort(cp.nodes, key)!.outputs ?? {});
+					continue;
+				}
+
+				// Re-running: persist invalidation of every transitive dependent in the same write as `running`.
+				this.invalidate(scope, transitiveDependents(shape, id).map((d) => prefix + d), `upstream '${key}' re-ran`);
+				const digest = this.fingerprint(scope, node, inputs, binding);
+				const startedAt = this.now();
+				setOwn(cp.nodes, key, { nodeId: key, status: "running", startedAt });
+				await this.persist(scope);
+
+				const step = await this.step(scope, node, key, inputs, binding);
+				const state: GraphNodeRunState = { nodeId: key, status: step.status === "aborted" ? "pending" : step.status, startedAt };
+				if (step.status !== "aborted") state.endedAt = this.now();
+				if (step.outputs && Object.keys(step.outputs).length > 0) state.outputs = step.outputs;
+				if (step.error) state.lastError = step.error;
+				if (step.status === "done") state.inputDigest = digest;
+				setOwn(cp.nodes, key, state);
+				await this.persist(scope);
+
+				if (step.status === "aborted") {
+					aborted = true;
+					break;
+				}
+				settled.set(id, step.status);
+				if (step.status === "done") current.set(id, step.outputs ?? {});
+				else if (step.status === "failed") failure = `node '${key}' failed: ${step.error ?? "unknown error"}`;
+				else if (!needsYou) needsYou = `node '${key}' needs you: ${step.error ?? ""}`.trim();
 			}
-			if (failure) break; // fail closed: start nothing new after a failure
-			if (ctx.signal?.aborted) {
-				aborted = true;
-				break;
+		} else {
+			// Bounded-concurrency DAG scheduler sharing `scope.leafSemaphore` across inline expansions.
+			const inFlight = new Map<string, Promise<void>>();
+			const launched = new Set<string>();
+			let persistError: unknown;
+			let hasPersistError = false;
+			let wake: (() => void) | undefined;
+			const notify = () => {
+				const fn = wake;
+				wake = undefined;
+				fn?.();
+			};
+			const waitChange = () =>
+				new Promise<void>((resolveWait) => {
+					wake = resolveWait;
+				});
+
+			const runNode = async (id: string, node: NodeSpec, key: string, inputs: Record<string, ArtifactHandle>) => {
+				const isContainer = node.kind === "loop" && node.over === "once";
+				let acquired = false;
+				try {
+					if (!isContainer) {
+						await scope.leafSemaphore.acquire();
+						acquired = true;
+						if (failure || hasPersistError) return;
+						if (ctx.signal?.aborted) {
+							aborted = true;
+							return;
+						}
+					}
+					this.invalidate(scope, transitiveDependents(shape, id).map((d) => prefix + d), `upstream '${key}' re-ran`);
+					const digest = this.fingerprint(scope, node, inputs, binding);
+					const startedAt = this.now();
+					setOwn(cp.nodes, key, { nodeId: key, status: "running", startedAt });
+					await this.persist(scope);
+
+					const step = await this.step(scope, node, key, inputs, binding, /* slotHeld */ acquired);
+					const state: GraphNodeRunState = { nodeId: key, status: step.status === "aborted" ? "pending" : step.status, startedAt };
+					if (step.status !== "aborted") state.endedAt = this.now();
+					if (step.outputs && Object.keys(step.outputs).length > 0) state.outputs = step.outputs;
+					if (step.error) state.lastError = step.error;
+					if (step.status === "done") state.inputDigest = digest;
+					setOwn(cp.nodes, key, state);
+					await this.persist(scope);
+
+					if (step.status === "aborted") {
+						aborted = true;
+					} else {
+						settled.set(id, step.status);
+						if (step.status === "done") current.set(id, step.outputs ?? {});
+						else if (step.status === "failed" && !failure) failure = `node '${key}' failed: ${step.error ?? "unknown error"}`;
+						else if (step.status === "needs_you" && !needsYou) needsYou = `node '${key}' needs you: ${step.error ?? ""}`.trim();
+					}
+				} catch (error) {
+					if (!hasPersistError) {
+						hasPersistError = true;
+						persistError = error;
+					}
+					if (!failure) failure = `node '${key}' failed: ${errorMessage(error)}`;
+				} finally {
+					if (acquired) scope.leafSemaphore.release();
+					inFlight.delete(id);
+					notify();
+				}
+			};
+
+			while (true) {
+				let progressed = false;
+				for (const id of shape.order) {
+					if (launched.has(id) || settled.has(id)) continue;
+					const ups = [...shape.upstream.get(id)!];
+					const blockedBy = ups.filter((u) => settled.has(u) && settled.get(u) !== "done");
+					if (blockedBy.length > 0) {
+						launched.add(id);
+						if (this.invalidate(scope, [prefix + id], `upstream '${prefix + blockedBy[0]}' is not current`)) {
+							await this.persist(scope);
+						}
+						progressed = true;
+						continue;
+					}
+					if (ups.some((u) => !settled.has(u))) continue;
+					if (failure || hasPersistError) break;
+					if (ctx.signal?.aborted) {
+						aborted = true;
+						break;
+					}
+
+					const node = shape.byId.get(id)!;
+					const key = prefix + id;
+					const inputs: Record<string, ArtifactHandle> = {};
+					for (const [from, port] of shape.incoming.get(id)!) {
+						const handle = resolve(from);
+						if (handle) setOwn(inputs, port, handle);
+					}
+					if (this.isCurrent(scope, node, key, inputs, binding)) {
+						launched.add(id);
+						settled.set(id, "done");
+						current.set(id, ownPort(cp.nodes, key)!.outputs ?? {});
+						progressed = true;
+						continue;
+					}
+					launched.add(id);
+					progressed = true;
+					const p = runNode(id, node, key, inputs);
+					inFlight.set(id, p);
+				}
+
+				if (inFlight.size === 0) {
+					if (!progressed || failure || aborted || hasPersistError) break;
+					continue;
+				}
+				await waitChange();
 			}
 
-			const inputs: Record<string, ArtifactHandle> = {};
-			for (const [from, port] of shape.incoming.get(id)!) {
-				const handle = resolve(from);
-				if (handle) setOwn(inputs, port, handle);
-			}
-			if (this.isCurrent(scope, node, key, inputs, binding)) {
-				settled.set(id, "done");
-				current.set(id, ownPort(cp.nodes, key)!.outputs ?? {});
-				continue;
-			}
-
-			// Re-running: persist invalidation of every transitive dependent in the same write as `running`.
-			this.invalidate(scope, transitiveDependents(shape, id).map((d) => prefix + d), `upstream '${key}' re-ran`);
-			const digest = this.fingerprint(scope, node, inputs, binding);
-			const startedAt = this.now();
-			setOwn(cp.nodes, key, { nodeId: key, status: "running", startedAt });
-			await this.persist(scope);
-
-			const step = await this.step(scope, node, key, inputs, binding);
-			const state: GraphNodeRunState = { nodeId: key, status: step.status === "aborted" ? "pending" : step.status, startedAt };
-			if (step.status !== "aborted") state.endedAt = this.now();
-			if (step.outputs && Object.keys(step.outputs).length > 0) state.outputs = step.outputs;
-			if (step.error) state.lastError = step.error;
-			if (step.status === "done") state.inputDigest = digest;
-			setOwn(cp.nodes, key, state);
-			await this.persist(scope);
-
-			if (step.status === "aborted") {
-				aborted = true;
-				break;
-			}
-			settled.set(id, step.status);
-			if (step.status === "done") current.set(id, step.outputs ?? {});
-			else if (step.status === "failed") failure = `node '${key}' failed: ${step.error ?? "unknown error"}`;
-			else if (!needsYou) needsYou = `node '${key}' needs you: ${step.error ?? ""}`.trim();
+			if (inFlight.size > 0) await Promise.allSettled([...inFlight.values()]);
+			if (hasPersistError) throw persistError;
 		}
 
 		const outputs: Record<string, ArtifactHandle> = {};
@@ -668,7 +841,14 @@ export class GraphExecutor {
 		return { status: "done", outputs };
 	}
 
-	private async step(scope: RunScope, node: NodeSpec, key: string, inputs: Record<string, ArtifactHandle>, binding: string): Promise<StepResult> {
+	private async step(
+		scope: RunScope,
+		node: NodeSpec,
+		key: string,
+		inputs: Record<string, ArtifactHandle>,
+		binding: string,
+		slotHeld = false,
+	): Promise<StepResult> {
 		if (node.kind === "loop" && node.over === "once") {
 			const child = scope.subgraphs.get(node.subgraph);
 			if (!child) return { status: "failed", error: `unknown subgraph '${node.subgraph}'` };
@@ -687,11 +867,19 @@ export class GraphExecutor {
 
 		const handler = this.handlers[node.kind];
 		if (!handler) return { status: "failed", error: `no handler registered for node kind '${node.kind}'` };
+		let acquired = false;
+		if (scope.maxConcurrency > 1 && !slotHeld) {
+			await scope.leafSemaphore.acquire();
+			acquired = true;
+		}
 		let outcome: NodeStepOutcome;
 		try {
+			if (scope.ctx.signal?.aborted) return { status: "aborted", error: "aborted" };
 			outcome = await handler(node, jsonClone(inputs), scope.handlerCtx);
 		} catch (error) {
 			return { status: "failed", error: `handler threw: ${errorMessage(error)}` };
+		} finally {
+			if (acquired) scope.leafSemaphore.release();
 		}
 		if (!outcome || typeof outcome !== "object") return { status: "failed", error: "handler returned no outcome" };
 		try {
