@@ -1109,7 +1109,7 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 	const COMMAND_COMPLETIONS = ["launch", "review", "build", "council", "lanes", "inspect", "resume", "runners", "prune", "status", "clear", "abort", ...SURFACE_MODES.map((m) => `surface ${m}`), ...V2_SUBCOMMANDS];
 
 	pi.registerCommand("factory", {
-		description: "pi-factory: launch | review [notes] | build [notes] | council [question] | lanes | inspect | resume [notes] | runners [status|sync|metrics|note] | prune [--dry-run] | status | surface <mode> | clear | abort  (--track <dir> opts into repo tracker sync)",
+		description: "pi-factory: launch | review [notes] | build [notes] | council [question] | lanes | inspect | resume [notes] | runners [status|sync|metrics|note] | prune [--dry-run] | workflow [list|preview|approve|run|status|cancel|resume|reconcile] | status | surface <mode> | clear | abort  (--track <dir> opts into repo tracker sync)",
 		getArgumentCompletions: (prefix) => {
 			const hits = COMMAND_COMPLETIONS.filter((o) => o.startsWith(prefix.trim()));
 			return hits.length ? hits.map((v) => ({ value: v, label: v })) : null;

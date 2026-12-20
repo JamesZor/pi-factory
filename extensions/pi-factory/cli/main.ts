@@ -24,6 +24,7 @@ import {
 import { executePruneCommand, executeRunnersCommand } from "./cmd-ops.ts";
 import { executeRunCommand, writeOutputFileAtomic } from "./cmd-run.ts";
 import { executeTrackerCommand } from "./cmd-tracker.ts";
+import { executeWorkflowCommand } from "./cmd-workflow.ts";
 import { inspectRun, resolveInspectRoot } from "./inspect.ts";
 import { acquireRepoLease, getCrossProcessActiveProtection } from "./lease.ts";
 import {
@@ -346,6 +347,23 @@ export async function runCli(
 
 		if (cmd.kind === "tracker") {
 			const res = await executeTrackerCommand(cmd);
+			const output =
+				cmd.format === "json" ? formatJson(res.json) : `${res.ascii}\n`;
+			return emitFinalOutput({
+				stdout,
+				stderr,
+				output,
+				commandExitCode: res.exitCode,
+				outPath: cmd.outPath,
+				writeOutFile: io?.writeOutFile,
+			});
+		}
+
+		if (cmd.kind === "workflow") {
+			const res = await executeWorkflowCommand(cmd, {
+				env: io?.env,
+				installSignals: io?.installSignals,
+			});
 			const output =
 				cmd.format === "json" ? formatJson(res.json) : `${res.ascii}\n`;
 			return emitFinalOutput({

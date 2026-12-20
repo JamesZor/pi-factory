@@ -440,10 +440,409 @@ export type ParsedTrackerCommand =
 	| ParsedTrackerTicketCommand
 	| ParsedTrackerDecisionCommand;
 
+// --- Workflow commands (E5-08) --------------------------------------------------------
+
+export type WorkflowCancelReason = "operator_cancelled" | "timeout" | "upstream_failure" | "shutdown";
+export type WorkflowReconcileAction = "mark_failed_safe_to_retry" | "mark_aborted_safe" | "keep_blocked";
+
+interface ParsedWorkflowBase {
+	kind: "workflow";
+	cwd: string;
+	format: OutputFormat;
+	outPath?: string;
+}
+
+export interface ParsedWorkflowListCommand extends ParsedWorkflowBase {
+	action: "list";
+	rev?: string;
+}
+
+export interface ParsedWorkflowPreviewCommand extends ParsedWorkflowBase {
+	action: "preview";
+	workflowId: string;
+	rev?: string;
+}
+
+export interface ParsedWorkflowApproveCommand extends ParsedWorkflowBase {
+	action: "approve";
+	workflowId: string;
+	rev?: string;
+}
+
+export interface ParsedWorkflowRunCommand extends ParsedWorkflowBase {
+	action: "run";
+	workflowId: string;
+	flowId?: string;
+	rev?: string;
+	inputFiles?: Record<string, string>;
+	expectedBundleSha256?: string;
+	expectedPolicySha256?: string;
+	maxConcurrency?: number;
+}
+
+export interface ParsedWorkflowResumeCommand extends ParsedWorkflowBase {
+	action: "resume";
+	flowId: string;
+	workflowId?: string;
+	rev?: string;
+	inputFiles?: Record<string, string>;
+	expectedBundleSha256?: string;
+	expectedPolicySha256?: string;
+	maxConcurrency?: number;
+}
+
+export interface ParsedWorkflowStatusCommand extends ParsedWorkflowBase {
+	action: "status";
+	flowId?: string;
+}
+
+export interface ParsedWorkflowCancelCommand extends ParsedWorkflowBase {
+	action: "cancel";
+	flowId: string;
+	reason?: WorkflowCancelReason;
+}
+
+export interface ParsedWorkflowReconcileCommand extends ParsedWorkflowBase {
+	action: "reconcile";
+	flowId: string;
+	nodeKey: string;
+	attemptId: string;
+	reconcileAction: WorkflowReconcileAction;
+	note: string;
+}
+
+export type ParsedWorkflowCommand =
+	| ParsedWorkflowListCommand
+	| ParsedWorkflowPreviewCommand
+	| ParsedWorkflowApproveCommand
+	| ParsedWorkflowRunCommand
+	| ParsedWorkflowResumeCommand
+	| ParsedWorkflowStatusCommand
+	| ParsedWorkflowCancelCommand
+	| ParsedWorkflowReconcileCommand;
+
+// Pure scalar workflow view models for ASCII rendering (keeps ascii.ts free of v2 imports).
+
+export interface WorkflowListItemView {
+	id: string;
+	relPath: string;
+	source: "committed" | "working_tree_only";
+	dirty: boolean;
+	valid: boolean;
+	isolation?: string;
+	label?: string;
+	error?: string;
+}
+
+export interface WorkflowFlowSummaryView {
+	flowId: string;
+	workflowId: string;
+	recordedStatus: string;
+	effectiveStatus: string;
+	ownershipState: string;
+	artifactsState: string;
+	retainedLeases: number;
+	uncertainAttempts: number;
+	cancelRequested: boolean;
+	teardownState: string;
+	updatedAt: string;
+}
+
+export interface WorkflowListView {
+	repoRoot: string;
+	repoId: string;
+	rev: string;
+	commitSha?: string;
+	storeInitialized: boolean;
+	workflows: WorkflowListItemView[];
+	flows: WorkflowFlowSummaryView[];
+}
+
+export interface WorkflowGraphNodeView {
+	id: string;
+	kind: string;
+	detail?: string;
+}
+
+export interface WorkflowGraphEdgeView {
+	from: string;
+	to: string;
+	when?: string;
+	onSkipped?: string;
+}
+
+export interface WorkflowSubgraphView {
+	id: string;
+	label: string;
+	inputs: Record<string, string>;
+	outputs: Record<string, string>;
+	nodes: WorkflowGraphNodeView[];
+	edges: WorkflowGraphEdgeView[];
+	repeatSummary?: string[];
+}
+
+export interface WorkflowSpecApprovalView {
+	kind: string;
+	id: string;
+	relPath: string;
+	sha256: string;
+	approved: boolean;
+}
+
+export interface WorkflowFileEntryView {
+	role: string;
+	relPath: string;
+	bytes: number;
+	mode: string;
+	sha256: string;
+}
+
+export interface WorkflowAdapterView {
+	id: string;
+	kind: string;
+	specSha256: string;
+	executableOrRole: string;
+	resource?: string;
+	capacity?: number;
+	timeoutMs: number;
+	maxOutputBytes: number;
+	maxPromptBytes?: number;
+	replayPolicy: string;
+	runtimeId?: string;
+	scriptRelPath?: string;
+	scriptSha256?: string;
+	args?: string[];
+	rejectExitCodes?: number[];
+	maxStdioBytes?: number;
+	inputs?: Record<string, string>;
+	outputs?: Record<string, string>;
+	role?: string;
+	runner?: string;
+	model?: string;
+	binaryPath?: string;
+	promptRelPath?: string;
+	promptSha256?: string;
+	envAllowlist?: string[];
+}
+
+export interface WorkflowPreviewView {
+	repoId: string;
+	repoRoot: string;
+	workflowId: string;
+	requestedRev: string;
+	commitSha: string;
+	isolation: string;
+	policyPath: string;
+	policySha256: string;
+	workflowSha256: string;
+	bundleSha256: string;
+	authorization: {
+		ok: boolean;
+		code?: string;
+		message?: string;
+		receiptId?: string;
+		receiptDigest?: string;
+		approvedAt?: string;
+		expiresAt?: string;
+	};
+	pinningNote: string;
+	reapprovalTriggers: string[];
+	inputs: Record<string, string>;
+	outputs: Record<string, string>;
+	graph: {
+		nodes: WorkflowGraphNodeView[];
+		edges: WorkflowGraphEdgeView[];
+		subgraphs: WorkflowSubgraphView[];
+	};
+	requiredSpecApprovals: WorkflowSpecApprovalView[];
+	files: WorkflowFileEntryView[];
+	adapters: WorkflowAdapterView[];
+	pinnedAgentBinaries: Record<string, string>;
+	effectiveLimits: {
+		maxConcurrency?: number;
+		maxTotalExpansions?: number;
+		maxDepth?: number;
+		maxArtifactBytes?: number;
+	};
+}
+
+export interface WorkflowArtifactHandleView {
+	port: string;
+	kind: string;
+	path: string;
+	sha256: string;
+	bytes?: number;
+	summary?: string;
+}
+
+export interface WorkflowRetainedLeaseView {
+	leaseId: string;
+	resourceName: string;
+	slotIndex: number;
+	capacity: number;
+	attemptId: string;
+	ownerPid: number;
+	ownerHost: string;
+	spawnState?: string;
+	childPid?: number;
+	childPgid?: number;
+	uncertain: boolean;
+	reason?: string;
+	liveness: string;
+	terminalAttempt: boolean;
+}
+
+export interface WorkflowProcessIdentityView {
+	source: string;
+	attemptId: string;
+	nodeKey?: string;
+	leaseId?: string;
+	resourceName?: string;
+	spawnState?: string;
+	pid?: number;
+	pgid?: number;
+	ownerHost?: string;
+	liveness: string;
+	reason?: string;
+}
+
+export interface WorkflowAttemptView {
+	attemptId: string;
+	nodeKey: string;
+	status: string;
+	spawnState?: string;
+	pid?: number;
+	pgid?: number;
+	effectUncertain?: boolean;
+	errorCode?: string;
+	resourceLeaseId?: string;
+}
+
+export interface WorkflowStatusView {
+	flowId: string;
+	repoId: string;
+	workflowId: string;
+	recordedStatus: string;
+	effectiveStatus: string;
+	commitSha?: string;
+	bundleSha256?: string;
+	policySha256?: string;
+	receiptDigest?: string;
+	ownership: {
+		state: string;
+		lockPath: string;
+		isCurrentProcess: boolean;
+		pid?: number;
+		host?: string;
+		createdAt?: string;
+		reason?: string;
+	};
+	teardown: {
+		requested: boolean;
+		state: string;
+		reason?: string;
+		requestedAt?: string;
+		requestedBy?: string;
+		unconfirmedReasons: string[];
+	};
+	artifacts: {
+		state: string;
+		checkedInputs: number;
+		verifiedInputs: number;
+		checkedOutputs: number;
+		verifiedOutputs: number;
+		issues: Array<{ scope: string; name: string; code: string; message: string }>;
+		unverifiedReasons: string[];
+	};
+	retainedCapacity: {
+		count: number;
+		resources: string[];
+		uncertainCount: number;
+		unresolvedCount: number;
+		liveCount: number;
+		exitedTerminalCount: number;
+		leases: WorkflowRetainedLeaseView[];
+	};
+	processIdentity: {
+		unresolvedCount: number;
+		liveCount: number;
+		unknownCount: number;
+		exitedCount: number;
+		entries: WorkflowProcessIdentityView[];
+	};
+	inputs: WorkflowArtifactHandleView[];
+	outputs: Array<WorkflowArtifactHandleView & { nodeId: string }>;
+	openAttempts: WorkflowAttemptView[];
+	uncertainAttempts: WorkflowAttemptView[];
+	artifactsDir: string;
+	checkpointPath: string;
+	updatedAt: string;
+}
+
+export interface WorkflowRunView {
+	ok: boolean;
+	exitCode: ExitCode;
+	flowId: string;
+	repoId: string;
+	workflowId: string;
+	commitSha: string;
+	bundleSha256: string;
+	policySha256: string;
+	receiptDigest: string;
+	status: string;
+	error?: string;
+	issues: Array<{ code: string; message: string; nodeId?: string }>;
+	outputs: WorkflowArtifactHandleView[];
+	artifactsDir: string;
+	checkpointPath: string;
+}
+
+export interface WorkflowApproveView {
+	ok: boolean;
+	workflowId: string;
+	repoId: string;
+	commitSha: string;
+	workflowSha256: string;
+	bundleSha256: string;
+	policySha256: string;
+	approvedSpecs: Array<{ kind: string; id: string; sha256: string; newlyApproved: boolean }>;
+	receiptId: string;
+	receiptDigest: string;
+	receiptReused: boolean;
+	approvedAt: string;
+	expiresAt?: string;
+	receiptsDir: string;
+}
+
+export interface WorkflowCancelView {
+	ok: boolean;
+	flowId: string;
+	repoId: string;
+	alreadyCancelled: boolean;
+	activeOwnerDetected: boolean;
+	cancelled: boolean;
+	reason?: string;
+	requestedAt?: string;
+	requestedBy?: string;
+}
+
+export interface WorkflowReconcileView {
+	ok: boolean;
+	flowId: string;
+	nodeKey: string;
+	attemptId: string;
+	action: WorkflowReconcileAction;
+	attemptStatus: string;
+	flowStatus: string;
+	reconciledLeaseIds: string[];
+	note: string;
+}
+
 export type ParsedCliCommand =
 	| ParsedHelpCommand
 	| ParsedRunCommand
 	| ParsedInspectCommand
 	| ParsedRunnersCommand
 	| ParsedPruneCommand
-	| ParsedTrackerCommand;
+	| ParsedTrackerCommand
+	| ParsedWorkflowCommand;

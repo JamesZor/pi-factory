@@ -22,6 +22,17 @@ import type {
 	ProgressProjection,
 	ProgressSeatSnapshot,
 	RunMode,
+	WorkflowApproveView,
+	WorkflowCancelView,
+	WorkflowGraphEdgeView,
+	WorkflowGraphNodeView,
+	WorkflowListView,
+	WorkflowPreviewView,
+	WorkflowReconcileAction,
+	WorkflowReconcileView,
+	WorkflowRetainedLeaseView,
+	WorkflowRunView,
+	WorkflowStatusView,
 } from "./types.ts";
 
 export const ASCII_WIDTH = 78;
@@ -481,6 +492,7 @@ export function renderProgressFrame(
 	return out.join("\n");
 }
 
+
 // --- Append-only live progress renderer -----------------------------------------------
 
 export interface LiveProgressRendererOptions {
@@ -651,6 +663,7 @@ export function renderPlanPreviewAscii(preview: PlanPreview, opts?: { width?: nu
 	return out.join("\n");
 }
 
+
 // --- Final run output renderer --------------------------------------------------------
 
 export function renderRunOutputAscii(output: CliRunOutput, opts?: { width?: number }): string {
@@ -704,6 +717,7 @@ export function renderRunOutputAscii(output: CliRunOutput, opts?: { width?: numb
 	out.push(hRule(width, "="));
 	return out.join("\n");
 }
+
 
 // --- Inspect result renderer ----------------------------------------------------------
 
@@ -790,6 +804,7 @@ export function renderInspectAscii(result: InspectResult, opts?: { width?: numbe
 	return out.join("\n");
 }
 
+
 // --- Error envelope renderer ----------------------------------------------------------
 
 export function renderErrorAscii(err: CliErrorEnvelope, opts?: { width?: number }): string {
@@ -803,6 +818,574 @@ export function renderErrorAscii(err: CliErrorEnvelope, opts?: { width?: number 
 	if (err.detail) {
 		pushKv(out, "detail", err.detail, width);
 	}
+	out.push(hRule(width, "="));
+	return out.join("\n");
+}
+
+// --- Workflow ASCII renderers (E5-08) -------------------------------------------------
+
+function formatPortMap(ports: Record<string, string>): string {
+	const entries = Object.keys(ports)
+		.sort()
+		.map((k) => `${sanitizeAscii(k)}:${sanitizeAscii(ports[k]!)}`);
+	return entries.length > 0 ? entries.join(", ") : "(none)";
+}
+
+function pushGraphLines(
+	out: string[],
+	nodes: readonly WorkflowGraphNodeView[],
+	edges: readonly WorkflowGraphEdgeView[],
+	width: number,
+	indent = "",
+): void {
+	if (nodes.length === 0) {
+		out.push(boxLine(`${indent}(no nodes)`, width));
+	} else {
+		for (const n of nodes) {
+			const detail = n.detail ? ` (${sanitizeAscii(n.detail)})` : "";
+			pushWrapped(out, `[${sanitizeAscii(n.id)}] ${sanitizeAscii(n.kind)}${detail}`, width, indent, `${indent}  `);
+		}
+	}
+	if (edges.length > 0) {
+		out.push(boxLine(`${indent}edges:`, width));
+		for (const e of edges) {
+			const opts: string[] = [];
+			if (e.when && e.when !== "always") opts.push(`when=${sanitizeAscii(e.when)}`);
+			if (e.onSkipped && e.onSkipped !== "skip") opts.push(`onSkipped=${sanitizeAscii(e.onSkipped)}`);
+			const suffix = opts.length > 0 ? ` [${opts.join(", ")}]` : "";
+			pushWrapped(out, `${sanitizeAscii(e.from)} -> ${sanitizeAscii(e.to)}${suffix}`, width, `${indent}  `, `${indent}    `);
+		}
+	}
+}
+
+export function renderWorkflowListAscii(view: WorkflowListView, opts?: { width?: number }): string {
+	const width = resolveWidth(opts?.width);
+	const out: string[] = [];
+
+	out.push(hRule(width, "="));
+	out.push(boxLine("PI-FACTORY WORKFLOW LIST", width));
+	out.push(hRule(width, "-"));
+	pushKv(out, "repo", view.repoRoot, width);
+	pushKv(out, "repoId", view.repoId, width);
+	pushKv(out, "rev", view.commitSha ? `${view.rev} (${view.commitSha.slice(0, 12)})` : view.rev, width);
+	pushKv(out, "store", view.storeInitialized ? "initialized" : "not initialized (run init before approve)", width);
+
+	out.push(sectionRule(width, `WORKFLOWS (${view.workflows.length})`));
+	if (view.workflows.length === 0) {
+		out.push(boxLine("(no project workflows found in .factory/workflows/)", width));
+	} else {
+		for (const wf of view.workflows) {
+			const flags: string[] = [wf.source === "committed" ? "committed" : "untracked"];
+			if (wf.dirty) flags.push("dirty");
+			if (!wf.valid) flags.push("invalid");
+			if (wf.isolation) flags.push(wf.isolation);
+			pushWrapped(out, `${wf.id} [${flags.join(", ")}]`, width, "- ", "  ");
+			if (wf.label) pushWrapped(out, wf.label, width, "  ", "  ");
+			if (wf.error) pushWrapped(out, `error: ${wf.error}`, width, "  ", "  ");
+		}
+	}
+
+	out.push(sectionRule(width, `RECORDED FLOWS (${view.flows.length})`));
+	if (view.flows.length === 0) {
+		out.push(boxLine("(no recorded workflow flows)", width));
+	} else {
+		for (const f of view.flows) {
+			const parts = [
+				f.flowId,
+				f.workflowId,
+				`eff=${f.effectiveStatus}`,
+				`rec=${f.recordedStatus}`,
+				`art=${f.artifactsState}`,
+				`own=${f.ownershipState}`,
+			];
+			if (f.retainedLeases > 0) parts.push(`leases=${f.retainedLeases}`);
+			if (f.uncertainAttempts > 0) parts.push(`uncertain=${f.uncertainAttempts}`);
+			if (f.cancelRequested) parts.push(`cancel=${f.teardownState}`);
+			pushWrapped(out, parts.join(" | "), width, "- ", "  ");
+		}
+	}
+
+	out.push(boxLine("Note: listing is read-only and never authorizes execution.", width));
+	out.push(hRule(width, "="));
+	return out.join("\n");
+}
+
+export function renderWorkflowPreviewAscii(view: WorkflowPreviewView, opts?: { width?: number }): string {
+	const width = resolveWidth(opts?.width);
+	const out: string[] = [];
+
+	out.push(hRule(width, "="));
+	out.push(boxLine(`WORKFLOW PREVIEW: ${sanitizeAscii(view.workflowId)}`, width));
+	out.push(hRule(width, "-"));
+	pushKv(out, "repo", view.repoRoot, width);
+	pushKv(out, "repoId", view.repoId, width);
+	pushKv(out, "rev", view.requestedRev, width);
+	pushKv(out, "commit", view.commitSha, width);
+	pushKv(out, "isol", view.isolation, width);
+	pushKv(out, "bundle", view.bundleSha256, width);
+	pushKv(out, "wf", view.workflowSha256, width);
+	pushKv(out, "policy", view.policySha256, width);
+	pushKv(out, "polPath", view.policyPath, width);
+
+	const authLabel = view.authorization.ok
+		? `AUTHORIZED (receipt ${view.authorization.receiptId ?? "?"})`
+		: `NOT AUTHORIZED (${view.authorization.code ?? "unapproved"}: ${view.authorization.message ?? "approval required"})`;
+	pushKv(out, "auth", authLabel, width);
+
+	out.push(sectionRule(width, "PINNING & REAPPROVAL"));
+	pushWrapped(out, view.pinningNote, width, "", "");
+	if (view.reapprovalTriggers.length > 0) {
+		pushWrapped(out, `Reapproval triggers: ${view.reapprovalTriggers.join("; ")}`, width, "", "  ");
+	}
+
+	out.push(sectionRule(width, "GRAPH"));
+	pushKv(out, "inputs", formatPortMap(view.inputs), width);
+	pushKv(out, "outputs", formatPortMap(view.outputs), width);
+	pushGraphLines(out, view.graph.nodes, view.graph.edges, width);
+	for (const sg of view.graph.subgraphs) {
+		pushWrapped(out, `subgraph ${sg.id}: ${sg.label}`, width, "  ", "    ");
+		pushWrapped(out, `in: ${formatPortMap(sg.inputs)} | out: ${formatPortMap(sg.outputs)}`, width, "    ", "    ");
+		if (sg.repeatSummary) {
+			for (const line of sg.repeatSummary) {
+				pushWrapped(out, line, width, "    ", "      ");
+			}
+		}
+		pushGraphLines(out, sg.nodes, sg.edges, width, "    ");
+	}
+
+	out.push(sectionRule(width, `REACHABLE SPECS (${view.requiredSpecApprovals.length})`));
+	for (const spec of view.requiredSpecApprovals) {
+		const mark = spec.approved ? "[approved]" : "[needs-approval]";
+		pushWrapped(out, `${mark} ${spec.kind} ${spec.id} (${spec.relPath})`, width, "", "  ");
+		pushWrapped(out, `sha256: ${spec.sha256}`, width, "  ", "  ");
+	}
+
+	out.push(sectionRule(width, `REACHABLE FILES (${view.files.length})`));
+	for (const f of view.files) {
+		pushWrapped(out, `[${f.role}] ${f.relPath} (${f.bytes}B, mode=${f.mode})`, width, "", "  ");
+		pushWrapped(out, `sha256: ${f.sha256}`, width, "  ", "  ");
+	}
+
+	out.push(sectionRule(width, `ADAPTERS & ROLES (${view.adapters.length})`));
+	if (view.adapters.length === 0) {
+		out.push(boxLine("(no declarative adapters)", width));
+	} else {
+		for (const a of view.adapters) {
+			const res = a.resource ? `${a.resource}(cap=${a.capacity ?? 1})` : "none";
+			const prompt = a.maxPromptBytes !== undefined ? ` maxPrompt=${a.maxPromptBytes}B` : "";
+			const stdio = a.maxStdioBytes !== undefined ? ` maxStdio=${a.maxStdioBytes}B` : "";
+			pushWrapped(
+				out,
+				`${a.id} [${a.kind}] target=${a.executableOrRole} res=${res} timeout=${a.timeoutMs}ms maxOut=${a.maxOutputBytes}B${prompt}${stdio} replay=${a.replayPolicy}`,
+				width,
+				"- ",
+				"  ",
+			);
+			if (a.kind === "command") {
+				if (a.scriptRelPath) {
+					pushWrapped(
+						out,
+						`script=${a.scriptRelPath} runtime=${a.runtimeId ?? "node"}`,
+						width,
+						"  ",
+						"    ",
+					);
+				}
+				const argvStr = a.args && a.args.length > 0
+					? a.args.map((arg) => JSON.stringify(sanitizeAscii(arg))).join(" ")
+					: "(none)";
+				pushWrapped(out, `args: ${argvStr}`, width, "  ", "    ");
+				if (a.rejectExitCodes && a.rejectExitCodes.length > 0) {
+					pushWrapped(out, `reject=[${a.rejectExitCodes.join(",")}]`, width, "  ", "    ");
+				}
+			} else if (a.kind === "agent") {
+				const roleParts: string[] = [];
+				if (a.role) roleParts.push(`role=${a.role}`);
+				if (a.runner) roleParts.push(`runner=${a.runner}`);
+				if (a.model) roleParts.push(`model=${a.model}`);
+				if (roleParts.length > 0) {
+					pushWrapped(out, roleParts.join(" "), width, "  ", "    ");
+				}
+				if (a.promptRelPath) {
+					pushWrapped(out, `prompt=${a.promptRelPath}`, width, "  ", "    ");
+				}
+				if (a.envAllowlist && a.envAllowlist.length > 0) {
+					pushWrapped(out, `envAllow=[${a.envAllowlist.join(",")}]`, width, "  ", "    ");
+				}
+			}
+			if (a.inputs || a.outputs) {
+				pushWrapped(
+					out,
+					`in: ${formatPortMap(a.inputs ?? {})} | out: ${formatPortMap(a.outputs ?? {})}`,
+					width,
+					"  ",
+					"    ",
+				);
+			}
+			pushWrapped(out, `specSha: ${a.specSha256}`, width, "  ", "  ");
+		}
+	}
+	const pinnedRoles = Object.keys(view.pinnedAgentBinaries).sort();
+	if (pinnedRoles.length > 0) {
+		out.push(boxLine("pinned agent binaries:", width));
+		for (const role of pinnedRoles) {
+			pushKv(out, `  ${role}`, view.pinnedAgentBinaries[role]!, width);
+		}
+	}
+
+	out.push(sectionRule(width, "EFFECTIVE LIMITS"));
+	const lim = view.effectiveLimits;
+	pushWrapped(
+		out,
+		`maxConcurrency=${lim.maxConcurrency ?? "?"} maxTotalExpansions=${lim.maxTotalExpansions ?? "?"} maxDepth=${lim.maxDepth ?? "?"} maxArtifactBytes=${lim.maxArtifactBytes ?? "?"}`,
+		width,
+		"",
+		"  ",
+	);
+
+	out.push(hRule(width, "="));
+	return out.join("\n");
+}
+
+export function renderWorkflowApproveAscii(view: WorkflowApproveView, opts?: { width?: number }): string {
+	const width = resolveWidth(opts?.width);
+	const out: string[] = [];
+
+	out.push(hRule(width, "="));
+	out.push(boxLine(`WORKFLOW APPROVED: ${sanitizeAscii(view.workflowId)}`, width));
+	out.push(hRule(width, "-"));
+	pushKv(out, "repoId", view.repoId, width);
+	pushKv(out, "commit", view.commitSha, width);
+	pushKv(out, "bundle", view.bundleSha256, width);
+	pushKv(out, "wf", view.workflowSha256, width);
+	pushKv(out, "policy", view.policySha256, width);
+	pushKv(out, "rcptId", view.receiptId, width);
+	pushKv(out, "rcptMode", view.receiptReused ? "reused existing valid receipt" : "issued new receipt", width);
+	pushKv(out, "rcpt", view.receiptDigest, width);
+	pushKv(out, "at", view.approvedAt, width);
+	if (view.expiresAt) pushKv(out, "expires", view.expiresAt, width);
+	pushKv(out, "rcptDir", view.receiptsDir, width);
+	out.push(sectionRule(width, `TRACKED SPECS (${view.approvedSpecs.length})`));
+	for (const s of view.approvedSpecs) {
+		const status = s.newlyApproved ? "approved now" : "already approved";
+		pushWrapped(out, `${s.kind} ${s.id} [${status}]`, width, "- ", "  ");
+	}
+	out.push(boxLine("No git commit or branch change was performed.", width));
+	out.push(hRule(width, "="));
+	return out.join("\n");
+}
+
+export function renderWorkflowRunAscii(view: WorkflowRunView, opts?: { width?: number }): string {
+	const width = resolveWidth(opts?.width);
+	const out: string[] = [];
+
+	out.push(hRule(width, "="));
+	out.push(boxLine(`WORKFLOW RUN: ${sanitizeAscii(view.workflowId)}  status:${sanitizeAscii(view.status)}`, width));
+	out.push(hRule(width, "-"));
+	pushKv(out, "flowId", view.flowId, width);
+	pushKv(out, "exit", String(view.exitCode), width);
+	pushKv(out, "commit", view.commitSha, width);
+	pushKv(out, "bundle", view.bundleSha256, width);
+	pushKv(out, "policy", view.policySha256, width);
+	pushKv(out, "rcpt", view.receiptDigest, width);
+	pushKv(out, "artDir", view.artifactsDir, width);
+	pushKv(out, "ckpt", view.checkpointPath, width);
+	if (view.error) {
+		pushKv(out, "error", view.error, width);
+	}
+	if (view.issues.length > 0) {
+		out.push(sectionRule(width, `ISSUES (${view.issues.length})`));
+		for (const issue of view.issues) {
+			const node = issue.nodeId ? ` [${issue.nodeId}]` : "";
+			pushWrapped(out, `${issue.code}${node}: ${issue.message}`, width, "- ", "  ");
+		}
+	}
+	out.push(sectionRule(width, `OUTPUTS (${view.outputs.length})`));
+	if (view.outputs.length === 0) {
+		out.push(boxLine("(no outputs)", width));
+	} else {
+		for (const o of view.outputs) {
+			const size = o.bytes !== undefined ? ` (${o.bytes}B)` : "";
+			pushWrapped(out, `${o.port}: ${o.kind}${size} ${o.path}`, width, "- ", "  ");
+			pushWrapped(out, `sha256: ${o.sha256}`, width, "  ", "  ");
+			if (o.summary) pushWrapped(out, `summary: ${o.summary}`, width, "  ", "  ");
+		}
+	}
+	out.push(hRule(width, "="));
+	return out.join("\n");
+}
+
+function pushLeaseSummaryLines(out: string[], leases: readonly WorkflowRetainedLeaseView[], width: number): void {
+	for (const l of leases) {
+		const pidInfo = l.childPid !== undefined || l.childPgid !== undefined
+			? `pid=${l.childPid ?? "?"}/pgid=${l.childPgid ?? "?"}`
+			: "pid=unknown";
+		const flags: string[] = [`live=${l.liveness}`];
+		if (l.uncertain) flags.push("uncertain");
+		if (l.terminalAttempt) flags.push("terminal-attempt");
+		if (l.spawnState) flags.push(`spawn=${l.spawnState}`);
+		pushWrapped(
+			out,
+			`${l.resourceName}[${l.slotIndex}/${l.capacity}] lease=${l.leaseId} attempt=${l.attemptId} ${pidInfo} ${flags.join(" ")}`,
+			width,
+			"- ",
+			"  ",
+		);
+		if (l.reason) pushWrapped(out, `reason: ${l.reason}`, width, "  ", "  ");
+	}
+}
+
+export function renderWorkflowStatusAscii(view: WorkflowStatusView, opts?: { width?: number }): string {
+	const width = resolveWidth(opts?.width);
+	const out: string[] = [];
+
+	out.push(hRule(width, "="));
+	out.push(boxLine(`WORKFLOW STATUS: ${sanitizeAscii(view.flowId)}`, width));
+	out.push(hRule(width, "-"));
+	pushKv(out, "wfId", view.workflowId, width);
+	pushKv(out, "eff", view.effectiveStatus, width);
+	pushKv(out, "rec", view.recordedStatus, width);
+	if (view.effectiveStatus === "completed_corrupt") {
+		out.push(boxLine("! WARNING: RECORDED COMPLETED BUT ARTIFACT/EVIDENCE CHECK FAILED", width));
+	} else if (view.effectiveStatus === "completed_unverified") {
+		out.push(boxLine("! NOTICE: RECORDED COMPLETED BUT NOT FULLY VERIFIED", width));
+	} else if (view.effectiveStatus === "orphaned") {
+		out.push(boxLine("! WARNING: ORPHANED FLOW (OWNER DEAD, NOT A HEALTHY RUNNING FLOW)", width));
+	} else if (view.effectiveStatus === "ownership_unknown") {
+		out.push(boxLine("! WARNING: FLOW OWNERSHIP LIVENESS UNKNOWN", width));
+	}
+	if (view.commitSha) pushKv(out, "commit", view.commitSha, width);
+	if (view.bundleSha256) pushKv(out, "bundle", view.bundleSha256, width);
+	if (view.policySha256) pushKv(out, "policy", view.policySha256, width);
+	if (view.receiptDigest) pushKv(out, "rcpt", view.receiptDigest, width);
+	pushKv(out, "updated", view.updatedAt, width);
+	pushKv(out, "artDir", view.artifactsDir, width);
+	pushKv(out, "ckpt", view.checkpointPath, width);
+
+	out.push(sectionRule(width, "OWNERSHIP & TEARDOWN"));
+	const ownParts = [`state=${view.ownership.state}`];
+	if (view.ownership.pid !== undefined) ownParts.push(`pid=${view.ownership.pid}`);
+	if (view.ownership.host) ownParts.push(`host=${view.ownership.host}`);
+	if (view.ownership.isCurrentProcess) ownParts.push("self");
+	if (view.ownership.reason) ownParts.push(`reason=${view.ownership.reason}`);
+	pushKv(out, "owner", ownParts.join(" "), width);
+
+	const tdParts = [`requested=${view.teardown.requested}`, `state=${view.teardown.state}`];
+	if (view.teardown.reason) tdParts.push(`reason=${view.teardown.reason}`);
+	if (view.teardown.requestedBy) tdParts.push(`by=${view.teardown.requestedBy}`);
+	pushKv(out, "cancel", tdParts.join(" "), width);
+	if (view.teardown.unconfirmedReasons.length > 0) {
+		pushKv(out, "pending", view.teardown.unconfirmedReasons.join(", "), width);
+	}
+
+	out.push(sectionRule(width, "ARTIFACT INTEGRITY"));
+	pushKv(
+		out,
+		"state",
+		`${view.artifacts.state} (inputs ${view.artifacts.verifiedInputs}/${view.artifacts.checkedInputs}, outputs ${view.artifacts.verifiedOutputs}/${view.artifacts.checkedOutputs})`,
+		width,
+	);
+	for (const r of view.artifacts.unverifiedReasons) {
+		pushWrapped(out, `unverified: ${r}`, width, "- ", "  ");
+	}
+	for (const issue of view.artifacts.issues) {
+		pushWrapped(out, `[${issue.scope}] ${issue.name} (${issue.code}): ${issue.message}`, width, "! ", "  ");
+	}
+
+	out.push(sectionRule(width, `RETAINED CAPACITY (${view.retainedCapacity.count})`));
+	if (view.retainedCapacity.count === 0) {
+		out.push(boxLine("(no retained resource slot leases)", width));
+	} else {
+		pushWrapped(
+			out,
+			`resources=[${view.retainedCapacity.resources.join(",")}] uncertain=${view.retainedCapacity.uncertainCount} unresolved=${view.retainedCapacity.unresolvedCount} live=${view.retainedCapacity.liveCount} exitedTerminal=${view.retainedCapacity.exitedTerminalCount}`,
+			width,
+			"",
+			"  ",
+		);
+		pushLeaseSummaryLines(out, view.retainedCapacity.leases, width);
+	}
+
+	if (view.processIdentity.entries.length > 0) {
+		out.push(sectionRule(width, `PROCESS IDENTITY (${view.processIdentity.entries.length})`));
+		pushWrapped(
+			out,
+			`live=${view.processIdentity.liveCount} unknown=${view.processIdentity.unknownCount} unresolved=${view.processIdentity.unresolvedCount} exited=${view.processIdentity.exitedCount}`,
+			width,
+			"",
+			"  ",
+		);
+		for (const e of view.processIdentity.entries) {
+			const pidStr = e.pid !== undefined || e.pgid !== undefined ? `pid=${e.pid ?? "?"}/pgid=${e.pgid ?? "?"}` : "pid=none";
+			pushWrapped(
+				out,
+				`[${e.source}] node=${e.nodeKey ?? "?"} attempt=${e.attemptId} live=${e.liveness} spawn=${e.spawnState ?? "unknown"} ${pidStr}`,
+				width,
+				"- ",
+				"  ",
+			);
+			if (e.reason) pushWrapped(out, `reason: ${e.reason}`, width, "  ", "  ");
+		}
+	}
+
+	if (view.openAttempts.length > 0 || view.uncertainAttempts.length > 0) {
+		out.push(sectionRule(width, `ATTEMPTS (open=${view.openAttempts.length}, uncertain=${view.uncertainAttempts.length})`));
+		const seen = new Set<string>();
+		for (const a of [...view.uncertainAttempts, ...view.openAttempts]) {
+			if (seen.has(a.attemptId)) continue;
+			seen.add(a.attemptId);
+			const flags = [a.status];
+			if (a.effectUncertain) flags.push("effect_uncertain");
+			if (a.spawnState) flags.push(`spawn=${a.spawnState}`);
+			if (a.pid !== undefined) flags.push(`pid=${a.pid}`);
+			if (a.errorCode) flags.push(`err=${a.errorCode}`);
+			pushWrapped(out, `node=${a.nodeKey} attempt=${a.attemptId} [${flags.join(" ")}]`, width, "- ", "  ");
+		}
+	}
+
+	if (view.inputs.length > 0) {
+		out.push(sectionRule(width, `INPUTS (${view.inputs.length})`));
+		for (const inp of view.inputs) {
+			const size = inp.bytes !== undefined ? ` (${inp.bytes}B)` : "";
+			pushWrapped(out, `${inp.port}: ${inp.kind}${size} ${inp.path}`, width, "- ", "  ");
+			pushWrapped(out, `sha256: ${inp.sha256}`, width, "  ", "  ");
+		}
+	}
+
+	if (view.outputs.length > 0) {
+		out.push(sectionRule(width, `OUTPUTS (${view.outputs.length})`));
+		for (const o of view.outputs) {
+			const size = o.bytes !== undefined ? ` (${o.bytes}B)` : "";
+			pushWrapped(out, `${o.nodeId}.${o.port}: ${o.kind}${size} ${o.path}`, width, "- ", "  ");
+			pushWrapped(out, `sha256: ${o.sha256}`, width, "  ", "  ");
+			if (o.summary) pushWrapped(out, `summary: ${o.summary}`, width, "  ", "  ");
+		}
+	}
+
+	out.push(boxLine("Note: status is read-only and NOT execution authorization.", width));
+	out.push(hRule(width, "="));
+	return out.join("\n");
+}
+
+export function renderWorkflowStatusListAscii(views: readonly WorkflowStatusView[], opts?: { width?: number }): string {
+	const width = resolveWidth(opts?.width);
+	const out: string[] = [];
+
+	out.push(hRule(width, "="));
+	out.push(boxLine(`WORKFLOW FLOWS (${views.length})`, width));
+	out.push(hRule(width, "-"));
+	if (views.length === 0) {
+		out.push(boxLine("(no recorded workflow flows)", width));
+	} else {
+		for (const v of views) {
+			const parts = [
+				v.flowId,
+				v.workflowId,
+				`eff=${v.effectiveStatus}`,
+				`rec=${v.recordedStatus}`,
+				`art=${v.artifacts.state}`,
+				`own=${v.ownership.state}`,
+			];
+			if (v.retainedCapacity.count > 0) parts.push(`leases=${v.retainedCapacity.count}`);
+			if (v.uncertainAttempts.length > 0) parts.push(`uncertain=${v.uncertainAttempts.length}`);
+			if (v.teardown.requested) parts.push(`cancel=${v.teardown.state}`);
+			pushWrapped(out, parts.join(" | "), width, "- ", "  ");
+		}
+	}
+	out.push(boxLine("Note: status is read-only and NOT execution authorization.", width));
+	out.push(hRule(width, "="));
+	return out.join("\n");
+}
+
+export function renderWorkflowCancelAscii(view: WorkflowCancelView, opts?: { width?: number }): string {
+	const width = resolveWidth(opts?.width);
+	const out: string[] = [];
+
+	out.push(hRule(width, "="));
+	out.push(boxLine(`WORKFLOW CANCEL: ${sanitizeAscii(view.flowId)}`, width));
+	out.push(hRule(width, "-"));
+	pushKv(out, "cancelled", String(view.cancelled), width);
+	pushKv(out, "already", String(view.alreadyCancelled), width);
+	pushKv(out, "owner", view.activeOwnerDetected ? "active (cancellation requested; awaiting teardown)" : "none detected", width);
+	if (view.reason) pushKv(out, "reason", view.reason, width);
+	if (view.requestedAt) pushKv(out, "at", view.requestedAt, width);
+	if (view.requestedBy) pushKv(out, "by", view.requestedBy, width);
+	out.push(hRule(width, "="));
+	return out.join("\n");
+}
+
+export function renderWorkflowReconcilePromptAscii(
+	args: {
+		flowId: string;
+		workflowId: string;
+		effectiveStatus: string;
+		recordedStatus: string;
+		ownershipState: string;
+		nodeKey: string;
+		attemptId: string;
+		attemptStatus: string;
+		spawnState?: string;
+		pid?: number;
+		pgid?: number;
+		effectUncertain?: boolean;
+		errorCode?: string;
+		action: WorkflowReconcileAction;
+		note: string;
+		matchedLeases: readonly WorkflowRetainedLeaseView[];
+		confirmPhrase: string;
+	},
+	opts?: { width?: number },
+): string {
+	const width = resolveWidth(opts?.width);
+	const out: string[] = [];
+
+	out.push(hRule(width, "="));
+	out.push(boxLine("HUMAN RECONCILIATION CONFIRMATION", width));
+	out.push(hRule(width, "-"));
+	pushKv(out, "flowId", args.flowId, width);
+	pushKv(out, "wfId", args.workflowId, width);
+	pushKv(out, "status", `eff=${args.effectiveStatus} rec=${args.recordedStatus} own=${args.ownershipState}`, width);
+	pushKv(out, "node", args.nodeKey, width);
+	pushKv(out, "attempt", args.attemptId, width);
+	pushKv(out, "attStat", `${args.attemptStatus}${args.effectUncertain ? " (effect_uncertain)" : ""}`, width);
+	pushKv(out, "spawn", `${args.spawnState ?? "unknown"} pid=${args.pid ?? "?"} pgid=${args.pgid ?? "?"}`, width);
+	if (args.errorCode) pushKv(out, "errCode", args.errorCode, width);
+	pushKv(out, "action", args.action, width);
+	pushKv(out, "note", args.note, width);
+	out.push(sectionRule(width, `MATCHED LEASES (${args.matchedLeases.length})`));
+	if (args.matchedLeases.length === 0) {
+		out.push(boxLine("(no retained leases matched this attempt)", width));
+	} else {
+		pushLeaseSummaryLines(out, args.matchedLeases, width);
+	}
+	out.push(sectionRule(width, "SAFETY"));
+	pushWrapped(
+		out,
+		"No force release or automatic replay. Manager refuses release while any child is alive or child liveness is unknown.",
+		width,
+		"",
+		"",
+	);
+	pushWrapped(out, `To confirm, type exactly: ${args.confirmPhrase}`, width, "", "");
+	out.push(hRule(width, "="));
+	return out.join("\n");
+}
+
+export function renderWorkflowReconcileAscii(view: WorkflowReconcileView, opts?: { width?: number }): string {
+	const width = resolveWidth(opts?.width);
+	const out: string[] = [];
+
+	out.push(hRule(width, "="));
+	out.push(boxLine(`WORKFLOW RECONCILED: ${sanitizeAscii(view.flowId)}`, width));
+	out.push(hRule(width, "-"));
+	pushKv(out, "node", view.nodeKey, width);
+	pushKv(out, "attempt", view.attemptId, width);
+	pushKv(out, "action", view.action, width);
+	pushKv(out, "attStat", view.attemptStatus, width);
+	pushKv(out, "flowStat", view.flowStatus, width);
+	pushKv(out, "leases", view.reconciledLeaseIds.length > 0 ? view.reconciledLeaseIds.join(", ") : "(none)", width);
+	pushKv(out, "note", view.note, width);
+	out.push(boxLine("No automatic replay was performed.", width));
 	out.push(hRule(width, "="));
 	return out.join("\n");
 }

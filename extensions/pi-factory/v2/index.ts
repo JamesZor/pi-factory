@@ -10,8 +10,9 @@ import { openBoard } from "./ui/board.ts";
 import { openFlowView } from "./ui/flow-view.ts";
 import { openLedger } from "./ui/ledger.ts";
 import { readCachedReadyCard, renderReadyCardLines } from "./ui/ready-card.ts";
+import { openWorkflowControl } from "./ui/workflow.ts";
 
-export const V2_SUBCOMMANDS = ["init", "board", "add-ticket", "manager", "memory", "mockup", "land", "import"] as const;
+export const V2_SUBCOMMANDS = ["init", "board", "add-ticket", "manager", "memory", "mockup", "land", "import", "workflow"] as const;
 export const V2_WIDGET_KEY = "pi-factory-v2";
 type V2Subcommand = typeof V2_SUBCOMMANDS[number];
 
@@ -87,6 +88,10 @@ export function createV2Controller({ openManager = cwd => new FlowManager(cwd) }
 			if (!disposed && sessionEpoch === callEpoch) refreshCardWidget(ctx);
 		};
 		try {
+			if (sub === "workflow") {
+				await openWorkflowControl(rest, ctx);
+				return;
+			}
 			if (sub === "init") {
 				const requested = /^--preset(?:=|\s+)(\S+)$/.exec(args)?.[1];
 				if (args && !isStorePreset(requested)) throw new Error("Usage: /factory init [--preset git-hybrid|sqlite-git|trackercheck]");

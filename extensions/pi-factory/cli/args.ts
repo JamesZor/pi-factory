@@ -21,6 +21,7 @@ import {
 	type ParsedRunCommand,
 	type ParsedRunnersCommand,
 	type ParsedTrackerCommand,
+	type ParsedWorkflowCommand,
 	type RunMode,
 	type RunSpecLane,
 	type RunSpecV1,
@@ -30,6 +31,8 @@ import {
 	type TrackerSprintStatus,
 	type TrackerTicketKind,
 	type TrackerTicketStatus,
+	type WorkflowCancelReason,
+	type WorkflowReconcileAction,
 } from "./types.ts";
 
 // --- Constants ------------------------------------------------------------------------
@@ -50,6 +53,33 @@ const TICKET_STATUSES: ReadonlySet<TrackerTicketStatus> = new Set([
 ]);
 const SPRINT_STATUSES: ReadonlySet<TrackerSprintStatus> = new Set(["planned", "active", "completed"]);
 const DECISION_STATUSES: ReadonlySet<TrackerDecisionStatus> = new Set(["provisional", "settled", "rejected"]);
+const WORKFLOW_CANCEL_REASONS: ReadonlySet<WorkflowCancelReason> = new Set([
+	"operator_cancelled",
+	"timeout",
+	"upstream_failure",
+	"shutdown",
+]);
+const WORKFLOW_RECONCILE_ACTIONS: ReadonlySet<WorkflowReconcileAction> = new Set([
+	"mark_failed_safe_to_retry",
+	"mark_aborted_safe",
+	"keep_blocked",
+]);
+const WORKFLOW_INPUT_PORT_RE = /^[A-Za-z][A-Za-z0-9_-]{0,127}$/;
+const WORKFLOW_SPEC_ID_RE = /^[A-Za-z0-9_-][A-Za-z0-9_.-]*$/;
+const WORKFLOW_FLOW_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const WORKFLOW_MAX_CONCURRENCY = 16;
+const FORBIDDEN_UNATTENDED_FLAGS: ReadonlySet<string> = new Set([
+	"-y",
+	"--yes",
+	"--force",
+	"--approve",
+	"--non-interactive",
+	"--noninteractive",
+	"--auto-approve",
+	"--skip-confirm",
+	"--bypass",
+	"--digest",
+]);
 
 const FORBIDDEN_OBJECT_KEYS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
 
@@ -1955,6 +1985,462 @@ function parseTrackerDecision(
 	);
 }
 
+// --- Workflow command parser (E5-08) --------------------------------------------------
+
+function checkForbiddenUnattendedFlags(argv: readonly string[], action: string): void {
+	for (const tok of argv) {
+		if (tok === "--") break;
+		const flag = tok.includes("=") ? tok.slice(0, tok.indexOf("=")) : tok;
+		if (FORBIDDEN_UNATTENDED_FLAGS.has(flag)) {
+			throw new CliError(
+				EXIT_CODE.REFUSED,
+				"UNATTENDED_APPROVAL_FORBIDDEN",
+				`Refused: flag ${JSON.stringify(flag)} is not supported on 'workflow ${action}'. Approval and reconciliation require explicit interactive human confirmation.`,
+			);
+		}
+	}
+}
+
+function parseWorkflowSpecId(raw: string, label: string): string {
+	if (raw.length === 0 || !WORKFLOW_SPEC_ID_RE.test(raw) || raw.includes("..")) {
+		throw new CliError(EXIT_CODE.USAGE, "INVALID_WORKFLOW_ID", `Invalid ${label}: ${JSON.stringify(raw)}.`);
+	}
+	return raw;
+}
+
+function parseWorkflowFlowId(raw: string, label = "flowId"): string {
+	if (raw.length === 0 || !WORKFLOW_FLOW_ID_RE.test(raw) || raw.includes("..")) {
+		throw new CliError(EXIT_CODE.USAGE, "INVALID_FLOW_ID", `Invalid ${label}: ${JSON.stringify(raw)}.`);
+	}
+	return raw;
+}
+
+function parseWorkflowRev(raw: string): string {
+	if (raw.trim().length === 0 || raw.includes("\0") || CONTROL_CHAR_RE.test(raw) || raw.startsWith("-")) {
+		throw new CliError(EXIT_CODE.USAGE, "INVALID_REVISION", `Invalid --rev ${JSON.stringify(raw)}.`);
+	}
+	return raw;
+}
+
+function parseWorkflowSha256(raw: string, flagName: string): string {
+	if (!SHA256_HEX_RE.test(raw)) {
+		throw new CliError(
+			EXIT_CODE.USAGE,
+			"INVALID_SHA256",
+			`Invalid ${flagName} ${JSON.stringify(raw)} (expected 64-character hex SHA-256).`,
+		);
+	}
+	return raw.toLowerCase();
+}
+
+function parseWorkflowInputs(rawList: readonly string[] | undefined, cwd: string): Record<string, string> | undefined {
+	if (!rawList || rawList.length === 0) return undefined;
+	const out: Record<string, string> = {};
+	const seen = new Set<string>();
+	for (const raw of rawList) {
+		const eqIdx = raw.indexOf("=");
+		if (eqIdx <= 0 || eqIdx >= raw.length - 1) {
+			throw new CliError(
+				EXIT_CODE.USAGE,
+				"INVALID_INPUT_FLAG",
+				`Invalid --input ${JSON.stringify(raw)} (expected 'port=file').`,
+			);
+		}
+		const port = raw.slice(0, eqIdx);
+		const fileRaw = raw.slice(eqIdx + 1);
+		if (!WORKFLOW_INPUT_PORT_RE.test(port) || FORBIDDEN_OBJECT_KEYS.has(port)) {
+			throw new CliError(
+				EXIT_CODE.USAGE,
+				"INVALID_INPUT_PORT",
+				`Invalid --input port name ${JSON.stringify(port)}.`,
+			);
+		}
+		if (seen.has(port)) {
+			throw new CliError(
+				EXIT_CODE.USAGE,
+				"DUPLICATE_INPUT",
+				`Duplicate --input for port ${JSON.stringify(port)}.`,
+			);
+		}
+		if (fileRaw.length === 0 || fileRaw.includes("\0") || CONTROL_CHAR_RE.test(fileRaw)) {
+			throw new CliError(
+				EXIT_CODE.USAGE,
+				"INVALID_INPUT_PATH",
+				`Invalid --input file path for port ${JSON.stringify(port)}.`,
+			);
+		}
+		// Reject traversal path segments BEFORE path.resolve() normalizes '..' away.
+		if (fileRaw.split(/[\\/]/).some((seg) => seg === "..")) {
+			throw new CliError(
+				EXIT_CODE.USAGE,
+				"INVALID_INPUT_PATH",
+				`Invalid --input file path for port ${JSON.stringify(port)}: path traversal ('..') is not allowed.`,
+			);
+		}
+		seen.add(port);
+		out[port] = path.resolve(cwd, fileRaw);
+	}
+	return out;
+}
+
+function resolveSingleTarget(
+	positionals: readonly string[],
+	flagValue: string | undefined,
+	label: string,
+	flagName: string,
+): string {
+	if (positionals.length > 1) {
+		throw new CliError(
+			EXIT_CODE.USAGE,
+			"TOO_MANY_ARGS",
+			`Unexpected extra argument ${JSON.stringify(positionals[1])} for workflow command.`,
+		);
+	}
+	const pos = positionals[0];
+	if (pos !== undefined && flagValue !== undefined) {
+		throw new CliError(
+			EXIT_CODE.USAGE,
+			"CONFLICTING_ARGS",
+			`Specify ${label} either positionally or via ${flagName}, not both.`,
+		);
+	}
+	const resolved = pos ?? flagValue;
+	if (resolved === undefined || resolved.length === 0) {
+		throw new CliError(
+			EXIT_CODE.USAGE,
+			"MISSING_ARG",
+			`Missing required ${label}. Run 'pi-factory help workflow' for syntax.`,
+		);
+	}
+	return resolved;
+}
+
+export function parseWorkflowCommand(
+	argv: readonly string[],
+	baseCwd: string,
+): ParsedWorkflowCommand | { kind: "help"; topic: "workflow" } {
+	if (argv.length === 0) {
+		return { kind: "help", topic: "workflow" };
+	}
+	const action = argv[0]!;
+	const rest = argv.slice(1);
+
+	if (action === "help" || action === "--help" || action === "-h") {
+		return { kind: "help", topic: "workflow" };
+	}
+
+	if (action === "list") {
+		const parsed = runParseArgs({
+			args: [...rest],
+			strict: true,
+			allowPositionals: true,
+			options: {
+				cwd: { type: "string" },
+				format: { type: "string" },
+				out: { type: "string" },
+				rev: { type: "string" },
+			},
+		});
+		if (parsed.positionals.length > 0) {
+			throw new CliError(
+				EXIT_CODE.USAGE,
+				"UNEXPECTED_POSITIONAL",
+				`Unexpected argument ${JSON.stringify(parsed.positionals[0])} for 'workflow list'.`,
+			);
+		}
+		const common = parseCommonFlags(parsed.values, baseCwd);
+		const cmd: ParsedWorkflowCommand = {
+			kind: "workflow",
+			action: "list",
+			...common,
+		};
+		if (parsed.values.rev !== undefined) cmd.rev = parseWorkflowRev(String(parsed.values.rev));
+		return cmd;
+	}
+
+	if (action === "preview" || action === "approve") {
+		if (action === "approve") {
+			checkForbiddenUnattendedFlags(rest, action);
+		}
+		const parsed = runParseArgs({
+			args: [...rest],
+			strict: true,
+			allowPositionals: true,
+			options: {
+				cwd: { type: "string" },
+				format: { type: "string" },
+				out: { type: "string" },
+				workflow: { type: "string" },
+				rev: { type: "string" },
+			},
+		});
+		const common = parseCommonFlags(parsed.values, baseCwd);
+		const rawWf = resolveSingleTarget(
+			parsed.positionals,
+			parsed.values.workflow !== undefined ? String(parsed.values.workflow) : undefined,
+			"workflowId",
+			"--workflow",
+		);
+		const workflowId = parseWorkflowSpecId(rawWf, "workflowId");
+		const cmd: ParsedWorkflowCommand =
+			action === "preview"
+				? { kind: "workflow", action: "preview", workflowId, ...common }
+				: { kind: "workflow", action: "approve", workflowId, ...common };
+		if (parsed.values.rev !== undefined) cmd.rev = parseWorkflowRev(String(parsed.values.rev));
+		return cmd;
+	}
+
+	if (action === "run") {
+		const parsed = runParseArgs({
+			args: [...rest],
+			strict: true,
+			allowPositionals: true,
+			options: {
+				cwd: { type: "string" },
+				format: { type: "string" },
+				out: { type: "string" },
+				workflow: { type: "string" },
+				flow: { type: "string" },
+				rev: { type: "string" },
+				input: { type: "string", multiple: true },
+				"expect-bundle": { type: "string" },
+				"expect-policy": { type: "string" },
+				"max-concurrency": { type: "string" },
+			},
+		});
+		const common = parseCommonFlags(parsed.values, baseCwd);
+		const rawWf = resolveSingleTarget(
+			parsed.positionals,
+			parsed.values.workflow !== undefined ? String(parsed.values.workflow) : undefined,
+			"workflowId",
+			"--workflow",
+		);
+		const workflowId = parseWorkflowSpecId(rawWf, "workflowId");
+		const cmd: ParsedWorkflowCommand = {
+			kind: "workflow",
+			action: "run",
+			workflowId,
+			...common,
+		};
+		if (parsed.values.flow !== undefined) cmd.flowId = parseWorkflowFlowId(String(parsed.values.flow));
+		if (parsed.values.rev !== undefined) cmd.rev = parseWorkflowRev(String(parsed.values.rev));
+		const inputFiles = parseWorkflowInputs(parsed.values.input as string[] | undefined, common.cwd);
+		if (inputFiles) cmd.inputFiles = inputFiles;
+		if (parsed.values["expect-bundle"] !== undefined) {
+			cmd.expectedBundleSha256 = parseWorkflowSha256(String(parsed.values["expect-bundle"]), "--expect-bundle");
+		}
+		if (parsed.values["expect-policy"] !== undefined) {
+			cmd.expectedPolicySha256 = parseWorkflowSha256(String(parsed.values["expect-policy"]), "--expect-policy");
+		}
+		if (parsed.values["max-concurrency"] !== undefined) {
+			cmd.maxConcurrency = parsePositiveIntArg(
+				String(parsed.values["max-concurrency"]),
+				"--max-concurrency",
+				WORKFLOW_MAX_CONCURRENCY,
+			);
+		}
+		return cmd;
+	}
+
+	if (action === "resume") {
+		const parsed = runParseArgs({
+			args: [...rest],
+			strict: true,
+			allowPositionals: true,
+			options: {
+				cwd: { type: "string" },
+				format: { type: "string" },
+				out: { type: "string" },
+				flow: { type: "string" },
+				workflow: { type: "string" },
+				rev: { type: "string" },
+				input: { type: "string", multiple: true },
+				"expect-bundle": { type: "string" },
+				"expect-policy": { type: "string" },
+				"max-concurrency": { type: "string" },
+			},
+		});
+		const common = parseCommonFlags(parsed.values, baseCwd);
+		const rawFlow = resolveSingleTarget(
+			parsed.positionals,
+			parsed.values.flow !== undefined ? String(parsed.values.flow) : undefined,
+			"flowId",
+			"--flow",
+		);
+		const flowId = parseWorkflowFlowId(rawFlow);
+		const cmd: ParsedWorkflowCommand = {
+			kind: "workflow",
+			action: "resume",
+			flowId,
+			...common,
+		};
+		if (parsed.values.workflow !== undefined) {
+			cmd.workflowId = parseWorkflowSpecId(String(parsed.values.workflow), "workflowId");
+		}
+		if (parsed.values.rev !== undefined) cmd.rev = parseWorkflowRev(String(parsed.values.rev));
+		const inputFiles = parseWorkflowInputs(parsed.values.input as string[] | undefined, common.cwd);
+		if (inputFiles) cmd.inputFiles = inputFiles;
+		if (parsed.values["expect-bundle"] !== undefined) {
+			cmd.expectedBundleSha256 = parseWorkflowSha256(String(parsed.values["expect-bundle"]), "--expect-bundle");
+		}
+		if (parsed.values["expect-policy"] !== undefined) {
+			cmd.expectedPolicySha256 = parseWorkflowSha256(String(parsed.values["expect-policy"]), "--expect-policy");
+		}
+		if (parsed.values["max-concurrency"] !== undefined) {
+			cmd.maxConcurrency = parsePositiveIntArg(
+				String(parsed.values["max-concurrency"]),
+				"--max-concurrency",
+				WORKFLOW_MAX_CONCURRENCY,
+			);
+		}
+		return cmd;
+	}
+
+	if (action === "status") {
+		const parsed = runParseArgs({
+			args: [...rest],
+			strict: true,
+			allowPositionals: true,
+			options: {
+				cwd: { type: "string" },
+				format: { type: "string" },
+				out: { type: "string" },
+				flow: { type: "string" },
+			},
+		});
+		const common = parseCommonFlags(parsed.values, baseCwd);
+		if (parsed.positionals.length > 1) {
+			throw new CliError(
+				EXIT_CODE.USAGE,
+				"TOO_MANY_ARGS",
+				`Unexpected extra argument ${JSON.stringify(parsed.positionals[1])} for 'workflow status'.`,
+			);
+		}
+		const pos = parsed.positionals[0];
+		const flagFlow = parsed.values.flow !== undefined ? String(parsed.values.flow) : undefined;
+		if (pos !== undefined && flagFlow !== undefined) {
+			throw new CliError(
+				EXIT_CODE.USAGE,
+				"CONFLICTING_ARGS",
+				"Specify flowId either positionally or via --flow, not both.",
+			);
+		}
+		const rawFlow = pos ?? flagFlow;
+		const cmd: ParsedWorkflowCommand = {
+			kind: "workflow",
+			action: "status",
+			...common,
+		};
+		if (rawFlow !== undefined) cmd.flowId = parseWorkflowFlowId(rawFlow);
+		return cmd;
+	}
+
+	if (action === "cancel") {
+		const parsed = runParseArgs({
+			args: [...rest],
+			strict: true,
+			allowPositionals: true,
+			options: {
+				cwd: { type: "string" },
+				format: { type: "string" },
+				out: { type: "string" },
+				flow: { type: "string" },
+				reason: { type: "string" },
+			},
+		});
+		const common = parseCommonFlags(parsed.values, baseCwd);
+		const rawFlow = resolveSingleTarget(
+			parsed.positionals,
+			parsed.values.flow !== undefined ? String(parsed.values.flow) : undefined,
+			"flowId",
+			"--flow",
+		);
+		const flowId = parseWorkflowFlowId(rawFlow);
+		const cmd: ParsedWorkflowCommand = {
+			kind: "workflow",
+			action: "cancel",
+			flowId,
+			...common,
+		};
+		if (parsed.values.reason !== undefined) {
+			const rawReason = String(parsed.values.reason) as WorkflowCancelReason;
+			if (!WORKFLOW_CANCEL_REASONS.has(rawReason)) {
+				throw new CliError(
+					EXIT_CODE.USAGE,
+					"INVALID_CANCEL_REASON",
+					`Invalid --reason ${JSON.stringify(rawReason)} (expected: operator_cancelled, timeout, upstream_failure, shutdown).`,
+				);
+			}
+			cmd.reason = rawReason;
+		}
+		return cmd;
+	}
+
+	if (action === "reconcile") {
+		checkForbiddenUnattendedFlags(rest, action);
+		const parsed = runParseArgs({
+			args: [...rest],
+			strict: true,
+			allowPositionals: true,
+			options: {
+				cwd: { type: "string" },
+				format: { type: "string" },
+				out: { type: "string" },
+				flow: { type: "string" },
+				node: { type: "string" },
+				attempt: { type: "string" },
+				action: { type: "string" },
+				note: { type: "string" },
+			},
+		});
+		const common = parseCommonFlags(parsed.values, baseCwd);
+		const rawFlow = resolveSingleTarget(
+			parsed.positionals,
+			parsed.values.flow !== undefined ? String(parsed.values.flow) : undefined,
+			"flowId",
+			"--flow",
+		);
+		const flowId = parseWorkflowFlowId(rawFlow);
+		const nodeKey = parsed.values.node !== undefined ? String(parsed.values.node) : "";
+		const attemptId = parsed.values.attempt !== undefined ? String(parsed.values.attempt) : "";
+		const rawAction = parsed.values.action !== undefined ? String(parsed.values.action) : "";
+		const note = parsed.values.note !== undefined ? String(parsed.values.note) : "";
+
+		if (nodeKey.length === 0 || CONTROL_CHAR_RE.test(nodeKey)) {
+			throw new CliError(EXIT_CODE.USAGE, "INVALID_NODE_KEY", "Missing or invalid required --node <nodeKey>.");
+		}
+		if (attemptId.length === 0 || CONTROL_CHAR_RE.test(attemptId)) {
+			throw new CliError(EXIT_CODE.USAGE, "INVALID_ATTEMPT_ID", "Missing or invalid required --attempt <attemptId>.");
+		}
+		if (!WORKFLOW_RECONCILE_ACTIONS.has(rawAction as WorkflowReconcileAction)) {
+			throw new CliError(
+				EXIT_CODE.USAGE,
+				"INVALID_RECONCILE_ACTION",
+				`Invalid --action ${JSON.stringify(rawAction)} (expected: mark_failed_safe_to_retry, mark_aborted_safe, keep_blocked).`,
+			);
+		}
+		if (note.trim().length === 0 || CONTROL_CHAR_RE.test(note)) {
+			throw new CliError(EXIT_CODE.USAGE, "INVALID_NOTE", "Missing or invalid required non-empty --note <text>.");
+		}
+		return {
+			kind: "workflow",
+			action: "reconcile",
+			flowId,
+			nodeKey,
+			attemptId,
+			reconcileAction: rawAction as WorkflowReconcileAction,
+			note: note.trim(),
+			...common,
+		};
+	}
+
+	throw new CliError(
+		EXIT_CODE.USAGE,
+		"UNKNOWN_SUBCOMMAND",
+		`Unknown workflow action ${JSON.stringify(action)} (expected: list, preview, approve, run, status, cancel, resume, reconcile).`,
+	);
+}
+
 // --- Top-level CLI entrypoint parser --------------------------------------------------
 
 export function parseCliArgv(
@@ -2004,6 +2490,9 @@ export function parseCliArgv(
 	if (cmd === "decision") {
 		return parseTrackerDecision(rest, baseCwd);
 	}
+	if (cmd === "workflow") {
+		return parseWorkflowCommand(rest, baseCwd);
+	}
 
 	throw new CliError(
 		EXIT_CODE.USAGE,
@@ -2038,6 +2527,11 @@ const HELP_GENERAL = [
 	"  sprint <action>          list | upsert | close <id> (sets status=completed)",
 	"  ticket <action>          list | show <key> | upsert | move <key> --status <s>",
 	"  decision <action>        list | propose (settlement is human-only)",
+	"",
+	"Project-local workflows (E5):",
+	"  workflow <action>        list | preview | approve | run | status |",
+	"                           cancel | resume | reconcile",
+	"                           (run 'pi-factory help workflow' for examples)",
 	"",
 	"Common flags:",
 	"  --cwd <dir>              Working directory (default: current directory)",
@@ -2162,6 +2656,37 @@ const HELP_TOPICS: Readonly<Record<string, string>> = {
 		"  propose --title <t> --text <body> [--proposed-by <who>] [--ticket <k>] [--flow <f>]",
 		"",
 		"Note: 'decision settle' and 'decision reject' are human-only and refused (exit 7).",
+	].join("\n"),
+	workflow: [
+		"pi-factory workflow <action> [options]",
+		"",
+		"Actions:",
+		"  list [--rev <rev>]",
+		"    List available project workflows and recorded flow IDs.",
+		"  preview <workflowId> [--rev <rev>]",
+		"    Show sanitized graph, reachable files, roles, limits, and digest.",
+		"  approve <workflowId> [--rev <rev>]",
+		"    Interactive human-only approval by exact bundle SHA-256 digest.",
+		"    No --yes/--force/--approve flag; refuses non-TTY or nested depth.",
+		"  run <workflowId> [--flow <id>] [--rev <rev>] [--input port=file]",
+		"      [--expect-bundle <sha>] [--expect-policy <sha>] [--max-concurrency <n>]",
+		"  resume <flowId> [--workflow <id>] [--rev <rev>] [--input port=file]",
+		"      [--expect-bundle <sha>] [--expect-policy <sha>] [--max-concurrency <n>]",
+		"  status [flowId]",
+		"    Read-only inspection of effective vs recorded status, liveness,",
+		"    retained capacity, teardown, and artifact integrity.",
+		"  cancel <flowId> [--reason <operator_cancelled|timeout|upstream_failure|shutdown>]",
+		"  reconcile <flowId> --node <k> --attempt <id> --action <a> --note <text>",
+		"    Interactive human-only reconciliation (no force release).",
+		"    Actions: mark_failed_safe_to_retry | mark_aborted_safe | keep_blocked",
+		"",
+		"Examples:",
+		"  pi-factory workflow list --format json",
+		"  pi-factory workflow preview my-wf --rev HEAD",
+		"  pi-factory workflow approve my-wf",
+		"  pi-factory workflow run my-wf --input \"brief=docs/my brief.md\"",
+		"  pi-factory workflow status <flowId>",
+		"  pi-factory workflow resume <flowId>",
 	].join("\n"),
 };
 
