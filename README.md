@@ -113,10 +113,149 @@ Every builder seat, reviewer lens, and council seat accepts:
 
 ---
 
+## Project-Local Workflows (`read_research`, E5)
+
+For artifact-only declarative graphs (no checkout writes, no branch commits — distinct from `branch_build` ticket publishing to `refs/heads/factory/<flow>` and `/factory land`), use `pi-factory workflow` from the headless CLI or `/factory workflow` inside Pi. Both share the same parser, `WorkflowManager`, and interactive confirmation rules. **Approval is not a sandbox:** it binds exact committed bytes and pinned executables, but approved code still runs as your OS user.
+
+> **Scope note:** E5 is verified offline on Linux only (base `f1831a8`, E5-09 at `151f30d`, 9/9 black-box CLI acceptance, 990 tests). It is **not merged**, has no live downstream integration, and makes no merge or live-readiness claim. See [`ARCHITECTURE-V2.md`](ARCHITECTURE-V2.md) for the trust model, E5-09 evidence, recovery/exit-code tables, and known limitations.
+
+### Offline Walkthrough (`tests/fixtures/e5-mock/`, modeled on `createMockProject`)
+
+Start in the root of the pi-factory checkout. Run these blocks in order in a **fresh Bash session** (the example changes `HOME` and the file creation mask). The disposable project uses local fake proposers and one verifier slot. No provider, credentials, or network are needed.
+
+```bash
+umask 077
+FACTORY_REPO="$PWD"
+WORK="$(mktemp -d /tmp/e5-walkthrough-XXXXXX)"
+REPO="$WORK/repo"
+HOME_DIR="$WORK/home"
+STATE_DIR="$WORK/state"
+BIN_DIR="$WORK/bin"
+POLICY_PATH="$HOME_DIR/.config/pi-factory/workflow-policy.json"
+
+mkdir -p "$REPO" "$HOME_DIR" "$STATE_DIR" "$BIN_DIR"
+chmod 0700 "$HOME_DIR" "$STATE_DIR" "$BIN_DIR"
+
+# Copy hidden .factory specs, scripts/, and prompts/ (skip fake-proposer.mjs and README.md)
+cp -a "$FACTORY_REPO/tests/fixtures/e5-mock/.factory" "$REPO/"
+cp -a "$FACTORY_REPO/tests/fixtures/e5-mock/scripts" "$REPO/"
+cp -a "$FACTORY_REPO/tests/fixtures/e5-mock/prompts" "$REPO/"
+
+# Install pinned fake proposer executables OUTSIDE the checkout (mode 0700).
+# The "-b" suffix lets fake-proposer.mjs identify branch b automatically.
+cp "$FACTORY_REPO/tests/fixtures/e5-mock/fake-proposer.mjs" "$BIN_DIR/fake-proposer-a.mjs"
+cp "$FACTORY_REPO/tests/fixtures/e5-mock/fake-proposer.mjs" "$BIN_DIR/fake-proposer-b.mjs"
+chmod 0700 "$BIN_DIR/fake-proposer-a.mjs" "$BIN_DIR/fake-proposer-b.mjs"
+
+# Commit the workflow bytes (dirty referenced files are refused).
+env -i PATH="$PATH" HOME="$HOME_DIR" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+  GIT_AUTHOR_NAME="Mock Operator" GIT_AUTHOR_EMAIL="operator@example.invalid" \
+  GIT_COMMITTER_NAME="Mock Operator" GIT_COMMITTER_EMAIL="operator@example.invalid" \
+  bash -ec "git -C '$REPO' init -q -b main && git -C '$REPO' add -A && git -C '$REPO' commit -q -m 'initial mock project'"
+
+# Export private isolated workflow environment
+export HOME="$HOME_DIR"
+export XDG_CONFIG_HOME="$HOME_DIR/.config"
+export XDG_STATE_HOME="$HOME_DIR/.local/state"
+export PI_FACTORY_WORKFLOW_STATE_DIR="$STATE_DIR"
+export PI_FACTORY_WORKFLOW_POLICY_PATH="$POLICY_PATH"
+mkdir -p "$(dirname "$POLICY_PATH")"
+```
+
+Write the trusted policy outside the project. The shell expands `$BIN_DIR` to the absolute paths of the fake executables:
+
+```bash
+cat > "$POLICY_PATH" <<EOF
+{
+  "version": 1,
+  "allowNodeRuntime": true,
+  "runtimes": {},
+  "roles": {
+    "researcher_a": {
+      "role": "researcher_a",
+      "runner": "cli:agy",
+      "model": "cli:agy/gemini-helium-high",
+      "binaryPath": "$BIN_DIR/fake-proposer-a.mjs",
+      "timeoutMs": 15000,
+      "maxPromptBytes": 65536,
+      "maxOutputBytes": 65536
+    },
+    "researcher_b": {
+      "role": "researcher_b",
+      "runner": "cli:agy",
+      "model": "cli:agy/gemini-helium-high",
+      "binaryPath": "$BIN_DIR/fake-proposer-b.mjs",
+      "timeoutMs": 15000,
+      "maxPromptBytes": 65536,
+      "maxOutputBytes": 65536
+    }
+  },
+  "resources": { "verifier": 1 },
+  "limits": {
+    "maxConcurrency": 2,
+    "maxTotalExpansions": 64,
+    "maxDepth": 8,
+    "maxArtifactBytes": 65536,
+    "maxPromptBytes": 65536,
+    "maxAdapterTimeoutMs": 60000,
+    "maxStdioBytes": 65536
+  }
+}
+EOF
+chmod 0600 "$POLICY_PATH"
+```
+
+Write a brief that rejects branch A at smoke and verifies branch B:
+
+```bash
+cat > "$WORK/brief.json" <<EOF
+{
+  "tag": "stable-matrix",
+  "rejectA": true,
+  "rejectB": false,
+  "eventsLog": "$WORK/events.jsonl"
+}
+EOF
+```
+
+Initialize `.factory/`, inspect the graph, approve interactively as a human, run, inspect status, and resume from a fresh process after deleting the brief:
+
+```bash
+# 1. Initialize project tracker (required before approval records tracked spec approvals)
+node "$FACTORY_REPO/bin/pi-factory.mjs" init --preset git-hybrid --cwd "$REPO" --format json
+
+# 2. Discover workflows & preview sanitized graph, reachable files, roles, limits, and bundleSha256
+node "$FACTORY_REPO/bin/pi-factory.mjs" workflow list --cwd "$REPO" --format json
+node "$FACTORY_REPO/bin/pi-factory.mjs" workflow preview mock-research --rev HEAD --cwd "$REPO" --format json
+
+# 3. Genuine human approval (interactive TTY only — do NOT automate outside isolated test PTYs).
+#    Inspect executable inputs first; with --format json, preview and "bundleSha256> " go to stderr.
+#    Stdout receives JSON only. No automatic git commit is made.
+node "$FACTORY_REPO/bin/pi-factory.mjs" workflow approve mock-research --rev HEAD --cwd "$REPO" --format json
+
+# 4. Run with --input port=file (repeat --input for multiple ports)
+node "$FACTORY_REPO/bin/pi-factory.mjs" workflow run mock-research --flow demo-a --input brief="$WORK/brief.json" --cwd "$REPO" --format json
+
+# 5. Read-only status (not full execution authorization)
+node "$FACTORY_REPO/bin/pi-factory.mjs" workflow status demo-a --cwd "$REPO" --format json
+
+# 6. Delete the original brief and resume by flow ID alone in a fresh process (zero repeated work)
+rm "$WORK/brief.json"
+node "$FACTORY_REPO/bin/pi-factory.mjs" workflow resume demo-a --cwd "$REPO" --format json
+```
+
+**Expected report for this brief (`rejectA: true`, `rejectB: false`):** `run`/`resume` JSON includes `ok`, `exitCode`, `flowId`, `status` (`"completed"`), `outputs`, `artifactsDir`, `checkpointPath`, and `receiptDigest`. Find the entry in `outputs` with `port: "report"`, read `<artifactsDir>/<entry.path>`, and verify its SHA-256 matches `entry.sha256`. Each branch (`branches.a`, `branches.b`) contains `branch`, `proposal`, `smokeStatus` (`"reject"` / `"pass"`), `verifierState` (`"skipped"` / `"present"`), `skipReason` (`"upstream_skipped"` / `null`), `rejectingCode` (`"smoke_rejected_a"` / `null`), `rejectingReason` (`"threshold_a"` / `null`), and `score` (`null` / `0.87`). A passing A would score `0.91`. The fixture logs stage events in `$WORK/events.jsonl`. Close the temporary Bash session when finished to restore your usual environment.
+
+**Pi equivalents:** Inside Pi (opened in `$REPO` with the same environment), run `/factory workflow list`, `/factory workflow preview mock-research --rev HEAD`, `/factory workflow approve mock-research --rev HEAD`, `/factory workflow run mock-research --flow demo-a --input brief=<path>`, `/factory workflow status demo-a`, `/factory workflow resume demo-a`, `/factory workflow cancel <flowId> --reason operator_cancelled`, and (human-only, interactive UI) `/factory workflow reconcile <flowId> --node <k> --attempt <id> --action <mark_failed_safe_to_retry|mark_aborted_safe|keep_blocked> --note "<text>"`.
+
+Run `node bin/pi-factory.mjs help workflow` for exact syntax. Cancel requests teardown without force-releasing unconfirmed slots; stuck/uncertain attempts require interactive human `reconcile` (including `keep_blocked`).
+
+---
+
 ## Documentation Map
 
 - **`README.md`** *(this file)* — Operator quickstart, commands, shortcuts, model routing, and presets.
-- **`ARCHITECTURE-V2.md`** — V2 4-seat Council synthesis, 4-node Graph Kernel, `TmuxTicketRunner` sidecar IPC protocol, lazy rebase (`H0 → H1`) + `git update-ref` CAS contract, multi-process locking, and 3-tier memory rules.
+- **`ARCHITECTURE-V2.md`** — V2 4-seat Council synthesis, 4-node Graph Kernel, `TmuxTicketRunner` sidecar IPC protocol, lazy rebase (`H0 → H1`) + `git update-ref` CAS contract, multi-process locking, 3-tier memory rules, and E5 project-local workflow trust/recovery/evidence details.
 - **`ARCHITECTURE.md`** — V1 architecture (`review_only`, `build_review`, `council`, `parallel_lanes`, `ScratchWorktree`, `PiRpcRunner`, `ExternalCliRunner`).
 - **`docs/v2-design-brief.md` & `workbench/v2.html`** — `Q1–Q14` Grill decisions, User Stories `US-1..US-7`, and the interactive Pi `dark.json` HTML simulator for `V1–V7` (`workbench/index.html` for V1 `D1–D6`).
 - **`skills/factory/SKILL.md`** — Agent skill: 7-pattern coordination-tax decision flowchart + V1/V2 orchestration rules.

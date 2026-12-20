@@ -176,3 +176,70 @@ Run `/factory init --preset git-hybrid` inside `pi-factory`, import `E2`–`E4` 
 | **E3-03** | `tui-v3-inline-subgraph-and-v4-flow-tabs` | `E2-02, E3-02` | `extensions/pi-factory/v2/ui/flow-view.ts`, `tests/v2-ui-flow.test.ts` | Wave 4 (V2 `tmux`) |
 | **E3-04** | `tui-v6-dual-wizard-and-grill-ticket` | `E2-01` | `extensions/pi-factory/v2/ui/add-ticket.ts`, `prompts/factory-grill-ticket.md`, `tests/v2-ui-intake.test.ts` | Wave 3 (V2 `tmux` + `disjoint_parallel`) |
 | **E4-01** | `v2-chaos-acceptance-and-docs-land` | `E2-02..04, E3-01..04` | `extensions/pi-factory/v2/index.ts`, `skills/factory/SKILL.md`, `tests/v2-acceptance.test.ts` | Wave 5 → `/factory land` → `main` |
+
+---
+
+## 6. Project-Local Workflows (`read_research`, E5)
+
+E5 extends the existing graph kernel with an **artifact-only** workflow entrypoint (`pi-factory workflow` / `/factory workflow`) sharing one controller (`extensions/pi-factory/cli/cmd-workflow.ts`) and `WorkflowManager`. Both CLI and Pi surfaces accept the same actions (`list`, `preview`, `approve`, `run`, `resume`, `status`, `cancel`, `reconcile`). See [`README.md`](README.md) for the offline walkthrough.
+
+### 6.1 `read_research` Artifact-Only vs `branch_build` Ticket Publishing
+
+| Property | `read_research` (E5 workflows) | `branch_build` (ticket loops) |
+|---|---|---|
+| Checkout writes / Git commits | **None** (private snapshot & artifact outputs only) | Isolated worktrees, CAS publish to `refs/heads/factory/<flow>` |
+| Landing | Never publishes branches; outputs stay under flow `artifactsDir` | Explicit `/factory land [flowId]` fast-forwards target branch |
+| Code loaded into manager | **None** (pinned external executables & Node scripts via manifest) | Built-in runner/ticket adapters |
+
+### 6.2 Trust Model, Commit Binding & Why Approval Is Not a Sandbox
+
+1. **Dual approval requirement:** Adapter execution requires **both** tracked reachable spec approvals in the project store (`store.isSpecApproved` for every reachable workflow/subgraph spec) **and** a private local receipt outside version control (`$PI_FACTORY_WORKFLOW_RECEIPTS_DIR` if set, then `$PI_FACTORY_WORKFLOW_STATE_DIR/receipts`, then `$XDG_STATE_HOME/pi-factory/workflow-receipts` for an absolute XDG state path, otherwise `~/.local/state/pi-factory/workflow-receipts`).
+2. **Exact commit & input binding:** The receipt binds `repoId`, exact `commitSha`, `workflowSha256`, `bundleSha256` (all reachable specs, scripts, prompts, adapter declarations), and `policySha256` (roles, binary pins, runtimes, limits). Dirty referenced files, symlinks, submodules, and path traversal (`..` rejected before normalization) are refused before spawn. Input handles are copied into the flow's private `artifactsDir` after authorization, enabling fresh-process `resume <flowId>` after original source files are deleted.
+3. **Reuse across linked worktrees & replacement:** Re-approving an identical authorized bundle (same repo, commit, workflow, bundle, policy, unexpired receipt) preserves the existing `receiptId`, `receiptDigest`, and `expiresAt` (`receiptReused: true`) in both the main checkout and linked worktrees. Replacing a receipt can prevent earlier runs pinned to it from resuming. `approve` normally warns before replacement, but the warning can be absent if the receipt expires during confirmation or if missing tracked approval masks an unreadable receipt. Neither case authorizes reuse of an invalid receipt.
+4. **No automatic Git commit:** `pi-factory workflow approve` records tracked spec approvals in the store and writes the private receipt, but never runs `git commit` or changes branches.
+5. **Interactive human confirmation only:** `approve` and `reconcile` refuse non-TTY/non-UI execution (`NON_INTERACTIVE`), nested depth (`PI_FACTORY_DEPTH >= 1`), and unattended flags (`-y`, `--yes`, `--force`, `--approve`, `--non-interactive`, `--noninteractive`, `--auto-approve`, `--skip-confirm`, `--bypass`, `--digest`). In CLI `--format json` mode, previews and the `bundleSha256> ` / `confirm> ` prompts write to `stderr` while structured JSON writes to `stdout`.
+6. **Not a sandbox:** Approval verifies *which* committed bytes and pinned executables you consented to run. It does **not** sandbox approved scripts or binaries against hostile code, arbitrary filesystem/network side effects performed by approved code, or another process running as the same OS user.
+
+### 6.3 Typed Rejection, Process Failure & Bounded Repeat
+
+- **Scientific rejection ≠ process failure:** Command gates declare typed `rejectExitCodes` (e.g. `[10]` in `smoke.mjs`) which produce a structured `VerdictRef` (`status: "reject"`) and suppress conditional downstream `verify_*` nodes (`when: "verdict_pass"`). `report` receives skipped verifiers via `onSkipped: "pass_outcome"` (`m.inputOutcomes`, never staged in `m.inputs`). An unexpected exit code (e.g. `42`) is recorded as an infrastructure/process failure, never a scientific rejection.
+- **Bounded repeat (`mock-repeat`):** Loops with `over: "repeat"` carry typed outputs, stop early on `untilVerdict` pass (iteration 2), or stop at `repeat.maxIterations` (`4`; engine hard max `MAX_REPEAT_ITERATIONS = 8`) with `reject` / `code: "not_converged"`.
+
+### 6.4 Demonstrated E5-09 Evidence (Offline Linux, Base `f1831a8`, E5-09 `151f30d`)
+
+- **Gate & acceptance:** `990` passing tests across the full gate; `9/9` black-box CLI acceptance tests in `tests/v2-e5-mock-project.test.ts` (zero `extensions/` imports, real `node bin/pi-factory.mjs`, real Python PTY approval/reconciliation, Linux subreaper SIGKILL proof).
+- **Symmetric matrix (`mock-research`):** `none` / `A` / `B` / `both` rejected started `2 / 1 / 1 / 0` verifiers, with both proposals present in every report. Clean repeat run matched byte-for-byte. Deterministic A-rejected report SHA-256: `6ffb7049aa0a4b47fb649dbe987bf8472229bae42daef37725bd17bf77cd7d91`.
+- **Overlap & shared slot contention:** Real CLI proposers overlapped via filesystem barrier in distinct OS PIDs. Two competing CLI processes across linked worktrees sharing capacity-one resource `verifier` kept the second verifier pending unleased across three samples with maximum occupancy `1`.
+- **SIGKILL crash & recovery:** After manager `SIGKILL` with child PID persisted, live reconciliation refused `child_still_alive`. After orphan `SIGTERM` and reap, interactive PTY reconciliation allowed one explicit retry without repeating completed upstream work.
+
+### 6.5 CLI Exit Codes & Signal Handling
+
+| Code | Constant | Meaning & Workflow Behavior |
+|---:|---|---|
+| `0` | `OK` | Completed (`list`, `preview`, `approve`, `status`, `cancel`, `reconcile`, or `completed` run/resume) |
+| `1` | `ERROR` | Internal/runtime error or failed flow |
+| `2` | `USAGE` | Invalid syntax, unknown flag, traversal path, or spec/schema validation error |
+| `3` | `NEEDS_YOU` | Flow paused/blocked (`needs_you` or `paused`), e.g. unresolved attempt or uncertain effect |
+| `4` | `QUOTA_BLOCKED` | Quota or cooldown block (general CLI runner modes) |
+| `5` | `BUSY` | Active flow/repo lease conflict (`flow_busy`, `flow_exists`) |
+| `6` | `NOT_FOUND` | Missing `flowId`, `workflowId`, `subgraph`, `attemptId`, or uninitialized `.factory/` |
+| `7` | `REFUSED` | Auth/drift/policy refusal, `NON_INTERACTIVE`, `UNATTENDED_APPROVAL_FORBIDDEN`, `RECURSION_GUARD`, `child_still_alive`, `child_liveness_unknown`, unsafe path |
+| `130` | `SIGINT` | Interrupted during `run`/`resume`; requests cancellation (`operator_cancelled`) |
+| `143` | `SIGTERM` | Terminated during `run`/`resume`; requests cancellation (`shutdown`) |
+
+### 6.6 Status Semantics, Cancellation, Quarantine & Human-Only Reconciliation
+
+- **Recorded vs verified vs authorized:** `workflow status` is strictly read-only. It reports `recordedStatus` alongside derived `effectiveStatus` (`pending`, `running`, `orphaned`, `ownership_unknown`, `needs_you`, `cancelling`, `paused`, `completed_verified`, `completed_unverified`, `completed_corrupt`, `failed`, `aborted`), `ownership.state` (`none` | `live` | `orphaned` | `unknown`), and `artifacts.state` (`verified` | `unverified` | `failed`). **`status` is not full execution authorization** — live trust, policy, receipt, and bundle revalidation always runs on `run`/`resume`.
+- **Cancellation request vs confirmed teardown:** `pi-factory workflow cancel <flowId> --reason <operator_cancelled|timeout|upstream_failure|shutdown>` records cancellation intent. `teardown.state` moves to `confirmed_stopped` only after ownership, child liveness, attempts, and retained leases clear; otherwise it stays `unconfirmed` and retains capacity leases.
+- **No automatic retries:** Failed or uncertain attempts never auto-retry. Operators inspect `openAttempts`, `uncertainAttempts`, `processIdentity`, and `retainedCapacity` via `pi-factory workflow status <flowId>` first.
+- **Explicit human-only reconciliation:** `pi-factory workflow reconcile <flowId> --node <k> --attempt <id> --action <mark_failed_safe_to_retry|mark_aborted_safe|keep_blocked> --note "<text>"` requires typing `<flowId>/<nodeKey>/<attemptId>:<action>` interactively and re-checks snapshot drift before writing.
+  - `child_still_alive`: refused when the recorded PID/PGID may still be alive.
+  - `child_liveness_unknown` (missing-PID quarantine): if the manager died before persisting child PID (or spawn/cancel raced in the dispatch window), reconciliation refuses release and the slot can **quarantine indefinitely with no supported override**. Use `keep_blocked` to record the decision safely without releasing capacity.
+- **Never edit workflow state or leases by hand:** Do not manually modify, delete, or truncate `checkpoint.json`, receipts, slot files, or lockdirs.
+
+### 6.7 Known Limitations & Deferred Scope
+
+- **Group-writable snapshot roots** can make a valid completed flow appear corrupt during inspection and cause resume to refuse it.
+- **Nested spec checks on `status`:** read-only `status` checks nested spec IDs without verifying every nested spec hash; full bundle revalidation runs on `run`/`resume`.
+- **Linux / offline proof only:** E5-09 was exercised offline on Linux with fake executables and a Linux subreaper; no macOS/Windows proof, no general detached-descendant sandbox, and no live provider/network test.
+- **Deferred integration:** remote execution, SSH/cluster/queue integration, live downstream project edits, and branch-publishing E5 adapters remain out of scope and deferred. No merge to `main` or live downstream readiness is claimed.

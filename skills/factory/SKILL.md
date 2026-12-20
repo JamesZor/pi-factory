@@ -129,3 +129,23 @@ Also: `/factory import <path.jsonl>` bulk-loads tickets.
   not published.
 - Crashes are recoverable: a saved publish intent reconciles idempotently (`alreadyPublished`) without re-running
   the builder; dead-PID leases are reclaimed and live ones are never stolen.
+
+### Project-local workflows (`read_research`, E5)
+
+E5 workflows (`pi-factory workflow` / `/factory workflow`) are **artifact-only** (`read_research`: no checkout writes or
+branch commits — distinct from `branch_build` ticket publishing via `/factory land`).
+
+- **Safe read-only diagnosis for agents:** You may inspect state using `/factory workflow list`, `/factory workflow preview`, and
+  `/factory workflow status` (or the equivalent `pi-factory workflow` CLI commands; `status` is read-only and not
+  execution authorization). Surface `effectiveStatus`, `teardown.state`, `retainedCapacity`, `openAttempts`, and
+  `uncertainAttempts` to the human operator, and explain whether a failure is `child_still_alive`,
+  `child_liveness_unknown` (missing-PID quarantine with no override), or a typed rejection vs process failure.
+- **Strict human-only authority (hard rules):**
+  - **NEVER** perform or automate `workflow approve` or `workflow reconcile` (including `keep_blocked`). Defer both to
+    the human operator in an interactive terminal or Pi UI.
+  - **NEVER** create, copy, modify, or forge local approval receipts or tracked spec approvals.
+  - **NEVER** manipulate PTYs, pipe stdin, or script interactive confirmation prompts (`bundleSha256> `, `confirm> `).
+  - **NEVER** pass unattended flags (`-y`, `--yes`, `--force`, `--approve`, `--non-interactive`, `--noninteractive`,
+    `--auto-approve`, `--skip-confirm`, `--bypass`, `--digest`).
+  - **NEVER** bypass the recursion guard (`PI_FACTORY_DEPTH`).
+  - **NEVER** edit, delete, or truncate workflow state, `checkpoint.json`, receipts, slot files, or leases by hand.

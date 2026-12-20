@@ -96,6 +96,26 @@ pi-factory decision propose --title "<title>" --text "<proposal>" [--ticket <key
 
 - **Human-only settlement:** Never attempt `decision settle` or `decision reject` (refused with exit `7` / `HUMAN_ONLY_SETTLEMENT`). Present proposals to the user so the human settles them.
 
+## Project-Local Workflows (`read_research`, E5)
+
+E5 project-local workflows (`pi-factory workflow <action>`) are **artifact-only** (`read_research`: no checkout writes or branch publishing — distinct from `branch_build` ticket publishing via `/factory land`). Run `pi-factory help workflow` for exact syntax.
+
+```bash
+# Safe read-only diagnosis (allowed for agents)
+pi-factory workflow list --format json
+pi-factory workflow preview <workflowId> --rev HEAD --format json
+pi-factory workflow status [flowId] --format json
+```
+
+- **Human-only workflow operations (hard rules):**
+  - **NEVER** perform or automate `workflow approve` or `workflow reconcile` (including `keep_blocked`). Defer both to a human in an interactive TTY or Pi UI; approval is not a sandbox.
+  - **NEVER** create, copy, modify, or forge approval receipts or tracked spec approvals.
+  - **NEVER** manipulate PTYs, pipe stdin, or script `bundleSha256> ` / `confirm> ` prompts.
+  - **NEVER** pass unattended flags (`-y`, `--yes`, `--force`, `--approve`, `--non-interactive`, `--noninteractive`, `--auto-approve`, `--skip-confirm`, `--bypass`, `--digest`).
+  - **NEVER** bypass `PI_FACTORY_DEPTH` / recursion guards.
+  - **NEVER** edit, delete, or truncate workflow state, `checkpoint.json`, receipts, slot files, or leases by hand.
+- **Recovery diagnosis:** Report `effectiveStatus` vs `recordedStatus`, `teardown.state`, `retainedCapacity`, and whether an attempt is blocked on `child_still_alive` or `child_liveness_unknown` (missing-PID quarantine has no supported override). Remember: `status` is read-only and is **not** full execution authorization.
+
 ## Post-Run Hygiene
 
 ```bash
