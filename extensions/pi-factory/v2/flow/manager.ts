@@ -15,6 +15,8 @@ import { openPresetStore, readProjectConfig } from "../presets/index.ts";
 import { runTmuxTicket } from "../tmux/index.ts";
 import { sha256Hex } from "../types.ts";
 import type { FlowCheckpoint, LandFlowResult, LeaseManager, ProjectConfig, ProjectStore, RefIntegrator, StorePresetKind, UpsertTicketInput, WorkflowSpec } from "../types.ts";
+import { WorkflowManager } from "../workflow/manager.ts";
+import type { WorkflowLocationOptions } from "../workflow/manager.ts";
 
 export function openProjectStore(repoRoot: string, leases: LeaseManager): ProjectStore {
 	return openPresetStore(repoRoot, leases);
@@ -71,6 +73,11 @@ export class FlowManager {
 	readonly integrator: RefIntegrator;
 
 	get store(): ProjectStore { return this.projectStore; }
+
+	/** Opens a pure-Node `WorkflowManager` for artifact-only `read_research` workflows sharing `this.store` read-only. */
+	workflow(opts: WorkflowLocationOptions & { now?: () => string } = {}): WorkflowManager {
+		return new WorkflowManager(this.repoRoot, { ...opts, store: this.projectStore });
+	}
 
 	constructor(repoRoot: string, opts: FlowManagerOptions = {}) {
 		this.repoRoot = resolve(repoRoot);
