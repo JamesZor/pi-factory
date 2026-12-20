@@ -1,3 +1,4 @@
 # Findings
 
 - **2026-12-13** `215c79f7-3b82-4ac5-82db-db51f3ae7964` @ `0ddfd5e` (file_line: `extensions/pi-factory/v2/graph/executor.ts:331-345`) [`ticket:E1-02`] — Object spread on GraphExecutionContext drops prototype-defined callbacks; explicit field capture with .bind(callerCtx) preserves class-backed isSpecApproved and onCheckpoint methods.
+- **2026-12-20** `39225955-73d9-4fbf-8e05-2ffaf44d40ef` @ `ea08b25` (file_line: `extensions/pi-factory/v2/workflow/manager.ts:1797`) [`ticket:E5-07`] — Fault injection: delayed markChild in a temporary project after a capacity-one verifier spawned, then SIGKILLed the manager before PID persistence. Resume returned needs_you and blocked another holder, but simulated premature human mark_failed_safe_to_retry released the slot while the original child was still alive. With the PID recorded, the same probe correctly refused reconciliation (child_still_alive). The missing-PID case remains open before release.
