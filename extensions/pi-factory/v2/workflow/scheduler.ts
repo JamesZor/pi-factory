@@ -61,6 +61,7 @@ import {
 	type WorkflowSchedulerOptions,
 } from "./contracts.ts";
 import {
+	ADMISSION_STOPPED_CODE,
 	SUPERSEDED_BY_RETRY_CODE,
 	classifyNodeAttempts,
 	computeAttemptInputDigest,
@@ -68,6 +69,7 @@ import {
 	isOpenAttemptStatus,
 	validateAttemptRecord,
 } from "./attempts.ts";
+import { isProcessOrGroupAlive } from "./slots.ts";
 
 // Pure helpers & constructors -----------------------------------------------------------
 
@@ -571,13 +573,30 @@ interface NodeResolvedResult {
 	skipVerdict?: ArtifactHandle;
 }
 
-type GraphRunStatus = "done" | "needs_you" | "failed" | "aborted";
+type GraphRunStatus = "done" | "needs_you" | "failed" | "aborted" | "stopped";
 
 interface GraphRunResult {
 	status: GraphRunStatus;
 	outputs: Record<string, ArtifactHandle>;
 	verdicts: Record<string, VerdictRef>;
 	error?: string;
+}
+
+function createCombinedSignal(a: AbortSignal, b: AbortSignal): { signal: AbortSignal; dispose(): void } {
+	if (a.aborted || b.aborted) {
+		return { signal: AbortSignal.abort(), dispose: () => undefined };
+	}
+	const controller = new AbortController();
+	const onAbort = () => controller.abort();
+	a.addEventListener("abort", onAbort, { once: true });
+	b.addEventListener("abort", onAbort, { once: true });
+	return {
+		signal: controller.signal,
+		dispose: () => {
+			a.removeEventListener("abort", onAbort);
+			b.removeEventListener("abort", onAbort);
+		},
+	};
 }
 
 interface SchedulerScope {
@@ -590,6 +609,9 @@ interface SchedulerScope {
 	deepHashes: Map<string, string>;
 	effectiveMaxConcurrency: number;
 	leafSemaphore: Semaphore;
+	admissionStopController: AbortController;
+	admissionStopReason?: "needs_you" | "failed";
+	stopPendingAdmissions(reason: "needs_you" | "failed"): void;
 	persistChain: Promise<void>;
 	onCheckpoint?: (cp: FlowCheckpoint) => void | Promise<void>;
 	fallbackHandlers?: WorkflowFallbackHandlers;
@@ -628,6 +650,7 @@ export class WorkflowScheduler {
 		const cp = input.checkpoint;
 		const issues: GraphValidationIssue[] = [];
 
+		const admissionStopController = new AbortController();
 		const scope: SchedulerScope = {
 			flowId: input.flowId,
 			cp,
@@ -638,6 +661,13 @@ export class WorkflowScheduler {
 			deepHashes: new Map(),
 			effectiveMaxConcurrency: 1,
 			leafSemaphore: createSemaphore(1),
+			admissionStopController,
+			stopPendingAdmissions(reason: "needs_you" | "failed"): void {
+				if (!this.admissionStopReason) {
+					this.admissionStopReason = reason;
+					admissionStopController.abort();
+				}
+			},
 			persistChain: Promise.resolve(),
 			onCheckpoint: input.onCheckpoint,
 			fallbackHandlers: input.fallbackHandlers,
@@ -864,7 +894,14 @@ export class WorkflowScheduler {
 		if (opts.cancellation.signal.aborted) {
 			cp.workflowMeta!.cancellation = opts.cancellation.state();
 		}
-		const finalStatus: FlowStatus = run.status === "done" ? "completed" : run.status;
+		const finalStatus: FlowStatus =
+			run.status === "done"
+				? "completed"
+				: run.status === "stopped"
+					? scope.admissionStopReason === "needs_you"
+						? "needs_you"
+						: "failed"
+					: run.status;
 		return this.settle(scope, finalStatus, run.outputs, issues, run.error);
 	}
 
@@ -1030,7 +1067,7 @@ export class WorkflowScheduler {
 	): Promise<GraphRunResult> {
 		const shape = buildShape(spec);
 		const results = new Map<string, NodeResolvedResult>();
-		const settled = new Map<string, "done" | "skipped" | "needs_you" | "failed" | "aborted">();
+		const settled = new Map<string, "done" | "skipped" | "needs_you" | "failed" | "aborted" | "stopped">();
 		const launched = new Set<string>();
 		const inFlight = new Map<string, Promise<void>>();
 		let failure: string | undefined;
@@ -1145,10 +1182,17 @@ export class WorkflowScheduler {
 			const isContainer = node.kind === "loop" && (node.over === "once" || node.over === "repeat");
 			let slotHeld = false;
 			try {
+				if (failure || needsYou || hasPersistError || scope.admissionStopReason) {
+					settled.set(id, "stopped");
+					return;
+				}
 				if (!isContainer) {
 					await scope.leafSemaphore.acquire();
 					slotHeld = true;
-					if (failure || hasPersistError) return;
+					if (failure || needsYou || hasPersistError || scope.admissionStopReason) {
+						settled.set(id, "stopped");
+						return;
+					}
 					if (this.options.cancellation.signal.aborted) {
 						aborted = true;
 						return;
@@ -1184,9 +1228,15 @@ export class WorkflowScheduler {
 					);
 					if (childRun.status !== "done") {
 						settled.set(id, childRun.status);
-						if (childRun.status === "failed" && !failure) failure = childRun.error;
-						else if (childRun.status === "needs_you" && !needsYou) needsYou = childRun.error;
-						else if (childRun.status === "aborted") aborted = true;
+						if (childRun.status === "failed") {
+							if (!failure) failure = childRun.error;
+							scope.stopPendingAdmissions("failed");
+						} else if (childRun.status === "needs_you") {
+							if (!needsYou) needsYou = childRun.error;
+							scope.stopPendingAdmissions("needs_you");
+						} else if (childRun.status === "aborted") {
+							aborted = true;
+						}
 						return;
 					}
 					const verified = this.verifyNodeOutputs(spec, node, childRun.outputs, childRun.verdicts, false);
@@ -1219,14 +1269,20 @@ export class WorkflowScheduler {
 						settled.set(id, repRes.status);
 						setOwn(scope.cp.nodes, key, {
 							nodeId: key,
-							status: repRes.status === "aborted" ? "pending" : repRes.status,
-							endedAt: repRes.status === "aborted" ? undefined : this.now(),
+							status: repRes.status === "aborted" || repRes.status === "stopped" ? "pending" : repRes.status,
+							endedAt: repRes.status === "aborted" || repRes.status === "stopped" ? undefined : this.now(),
 							...(repRes.error ? { lastError: repRes.error } : {}),
 						});
 						await this.persist(scope);
-						if (repRes.status === "failed" && !failure) failure = repRes.error;
-						else if (repRes.status === "needs_you" && !needsYou) needsYou = repRes.error;
-						else if (repRes.status === "aborted") aborted = true;
+						if (repRes.status === "failed") {
+							if (!failure) failure = repRes.error;
+							scope.stopPendingAdmissions("failed");
+						} else if (repRes.status === "needs_you") {
+							if (!needsYou) needsYou = repRes.error;
+							scope.stopPendingAdmissions("needs_you");
+						} else if (repRes.status === "aborted") {
+							aborted = true;
+						}
 						return;
 					}
 					const verified = this.verifyNodeOutputs(spec, node, repRes.outputs, repRes.verdicts, false);
@@ -1246,10 +1302,12 @@ export class WorkflowScheduler {
 				settled.set(id, outcome.status);
 				if (outcome.status === "done") {
 					results.set(id, { state: "done", outputs: outcome.outputs, verdicts: outcome.verdicts });
-				} else if (outcome.status === "failed" && !failure) {
-					failure = outcome.error;
-				} else if (outcome.status === "needs_you" && !needsYou) {
-					needsYou = outcome.error;
+				} else if (outcome.status === "failed") {
+					if (!failure) failure = outcome.error;
+					scope.stopPendingAdmissions("failed");
+				} else if (outcome.status === "needs_you") {
+					if (!needsYou) needsYou = outcome.error;
+					scope.stopPendingAdmissions("needs_you");
 				} else if (outcome.status === "aborted") {
 					aborted = true;
 				}
@@ -1260,6 +1318,7 @@ export class WorkflowScheduler {
 				}
 				settled.set(id, "failed");
 				if (!failure) failure = `node '${key}' failed: ${errorMessage(error)}`;
+				scope.stopPendingAdmissions("failed");
 			} finally {
 				if (slotHeld) scope.leafSemaphore.release();
 				inFlight.delete(id);
@@ -1274,7 +1333,7 @@ export class WorkflowScheduler {
 				const ups = [...shape.upstream.get(id)!];
 				const badUp = ups.find((u) => {
 					const st = settled.get(u);
-					return st === "failed" || st === "needs_you" || st === "aborted";
+					return st === "failed" || st === "needs_you" || st === "aborted" || st === "stopped";
 				});
 				if (badUp) {
 					launched.add(id);
@@ -1285,7 +1344,7 @@ export class WorkflowScheduler {
 					continue;
 				}
 				if (ups.some((u) => !settled.has(u))) continue;
-				if (failure || hasPersistError) break;
+				if (failure || needsYou || hasPersistError || scope.admissionStopReason) break;
 				if (this.options.cancellation.signal.aborted) {
 					aborted = true;
 					break;
@@ -1298,6 +1357,7 @@ export class WorkflowScheduler {
 					launched.add(id);
 					settled.set(id, "failed");
 					failure = incomingEval.error;
+					scope.stopPendingAdmissions("failed");
 					progressed = true;
 					break;
 				}
@@ -1330,12 +1390,12 @@ export class WorkflowScheduler {
 				inFlight.set(id, p);
 				if (scope.effectiveMaxConcurrency === 1) {
 					await p;
-					if (failure || needsYou || aborted || hasPersistError) break;
+					if (failure || needsYou || aborted || hasPersistError || scope.admissionStopReason) break;
 				}
 			}
 
 			if (inFlight.size === 0) {
-				if (!progressed || failure || aborted || hasPersistError) break;
+				if (!progressed || failure || needsYou || aborted || hasPersistError || scope.admissionStopReason) break;
 				continue;
 			}
 			await waitChange();
@@ -1365,8 +1425,22 @@ export class WorkflowScheduler {
 		}
 
 		if (failure) return { status: "failed", outputs, verdicts, error: failure };
-		if (aborted) return { status: "aborted", outputs, verdicts, error: "aborted" };
 		if (needsYou) return { status: "needs_you", outputs, verdicts, error: needsYou };
+		if (aborted) return { status: "aborted", outputs, verdicts, error: "aborted" };
+		const incompleteForAdmissionStop =
+			scope.admissionStopReason !== undefined &&
+			shape.order.some((nodeId) => {
+				const st = settled.get(nodeId);
+				return st !== "done" && st !== "skipped";
+			});
+		if (incompleteForAdmissionStop) {
+			return {
+				status: "stopped",
+				outputs,
+				verdicts,
+				error: `pending admission stopped (${scope.admissionStopReason})`,
+			};
+		}
 		for (const port of Object.keys(spec.outputs)) {
 			if (!hasOwn(outputs, port)) {
 				return { status: "failed", outputs, verdicts, error: `graph '${spec.id}' did not produce declared output '$out.${port}'` };
@@ -1419,6 +1493,14 @@ export class WorkflowScheduler {
 		for (let iter = 1; iter <= repeat.maxIterations; iter += 1) {
 			if (this.options.cancellation.signal.aborted) {
 				return { status: "aborted", outputs: {}, verdicts: {}, error: "aborted" };
+			}
+			if (scope.admissionStopReason) {
+				return {
+					status: "stopped",
+					outputs: {},
+					verdicts: {},
+					error: `pending admission stopped (${scope.admissionStopReason})`,
+				};
 			}
 			const iterBinding = this.childBinding(scope, parentBinding, node, iter);
 			const iterRun = await this.runGraph(scope, child, `${key}#${iter}/`, currentInputs, currentVerdicts, iterBinding, iter);
@@ -1517,6 +1599,7 @@ export class WorkflowScheduler {
 		| { status: "needs_you"; error: string }
 		| { status: "failed"; error: string }
 		| { status: "aborted" }
+		| { status: "stopped" }
 	> {
 		const opts = this.options;
 		const manifest = opts.bundle.manifest;
@@ -1590,6 +1673,12 @@ export class WorkflowScheduler {
 			return { status: "needs_you", error: decision.reason };
 		}
 		if (decision.action === "reuse") {
+			if (decision.attempt.effectUncertain === true) {
+				const reason = `terminal attempt '${decision.attempt.identity.attemptId}' is flagged effectUncertain`;
+				setOwn(scope.cp.nodes, key, { nodeId: key, status: "needs_you", endedAt: this.now(), lastError: reason });
+				await this.persist(scope);
+				return { status: "needs_you", error: reason };
+			}
 			const verified = this.verifyNodeOutputs(
 				spec,
 				node,
@@ -1606,6 +1695,70 @@ export class WorkflowScheduler {
 				});
 				await this.persist(scope);
 				return { status: "failed", error: `${verified.code}: ${verified.error}` };
+			}
+			const firstVerifiedVerdict = Object.values(verified.verdicts)[0];
+			if (
+				decision.attempt.verdict !== undefined &&
+				(!firstVerifiedVerdict || canonicalJson(decision.attempt.verdict) !== canonicalJson(firstVerifiedVerdict))
+			) {
+				const errMsg = `tampered_or_invalid_artifact: invalid_verdict: node '${node.id}' persisted verdict does not match verified artifact`;
+				setOwn(scope.cp.nodes, key, { nodeId: key, status: "failed", endedAt: this.now(), lastError: errMsg });
+				await this.persist(scope);
+				return { status: "failed", error: errMsg };
+			}
+			// Recover any stranded matched terminal lease ONLY after result, identity, and child exit verify.
+			const mismatchedLease = leases.find(
+				(l) =>
+					decision.attempt.resourceLeaseId !== undefined &&
+					l.leaseId === decision.attempt.resourceLeaseId &&
+					(l.repoId !== manifest.repoId || l.flowId !== scope.flowId || l.attemptId !== decision.attempt.identity.attemptId),
+			);
+			if (mismatchedLease) {
+				const errMsg = `identity_mismatch: terminal attempt '${decision.attempt.identity.attemptId}' resourceLeaseId '${decision.attempt.resourceLeaseId}' does not match active lease owner`;
+				setOwn(scope.cp.nodes, key, { nodeId: key, status: "needs_you", endedAt: this.now(), lastError: errMsg });
+				await this.persist(scope);
+				return { status: "needs_you", error: errMsg };
+			}
+			const strandedLeases = leases.filter(
+				(l) => l.flowId === scope.flowId && l.attemptId === decision.attempt.identity.attemptId,
+			);
+			if (strandedLeases.length > 0) {
+				if (isProcessOrGroupAlive(decision.attempt.pid, decision.attempt.pgid)) {
+					const errMsg = `child_still_alive: cannot recover stranded lease for terminal attempt '${decision.attempt.identity.attemptId}' while recorded child ${decision.attempt.pid ?? "?"} (pgid ${decision.attempt.pgid ?? "?"}) may still be alive`;
+					setOwn(scope.cp.nodes, key, { nodeId: key, status: "needs_you", endedAt: this.now(), lastError: errMsg });
+					await this.persist(scope);
+					return { status: "needs_you", error: errMsg };
+				}
+				for (const stranded of strandedLeases) {
+					if (decision.attempt.resourceLeaseId !== undefined && stranded.leaseId !== decision.attempt.resourceLeaseId) {
+						const errMsg = `identity_mismatch: stranded lease '${stranded.leaseId}' does not match terminal attempt resourceLeaseId '${decision.attempt.resourceLeaseId}'`;
+						setOwn(scope.cp.nodes, key, { nodeId: key, status: "needs_you", endedAt: this.now(), lastError: errMsg });
+						await this.persist(scope);
+						return { status: "needs_you", error: errMsg };
+					}
+					if (!opts.slots.releaseExitedLease) {
+						const errMsg = `stranded_lease: slot manager does not support safe terminal lease recovery for lease '${stranded.leaseId}'`;
+						setOwn(scope.cp.nodes, key, { nodeId: key, status: "needs_you", endedAt: this.now(), lastError: errMsg });
+						await this.persist(scope);
+						return { status: "needs_you", error: errMsg };
+					}
+					try {
+						await opts.slots.releaseExitedLease({
+							leaseId: stranded.leaseId,
+							expectedRepoId: manifest.repoId,
+							expectedFlowId: scope.flowId,
+							expectedAttemptId: decision.attempt.identity.attemptId,
+							...(decision.attempt.resourceName !== undefined ? { expectedResourceName: decision.attempt.resourceName } : {}),
+							note: `recovered stranded lease for verified ${decision.attempt.status} attempt '${decision.attempt.identity.attemptId}'`,
+							at: this.now(),
+						});
+					} catch (error) {
+						const errMsg = `stranded_lease_recovery_failed: ${errorMessage(error)}`;
+						setOwn(scope.cp.nodes, key, { nodeId: key, status: "needs_you", endedAt: this.now(), lastError: errMsg });
+						await this.persist(scope);
+						return { status: "needs_you", error: errMsg };
+					}
+				}
 			}
 			this.mirrorAttempt(scope, decision.attempt);
 			const reusedState: GraphNodeRunState = {
@@ -1624,6 +1777,9 @@ export class WorkflowScheduler {
 		// Start a new attempt (`run_new` or `retry`).
 		if (opts.cancellation.signal.aborted) {
 			return { status: "aborted" };
+		}
+		if (scope.admissionStopReason) {
+			return { status: "stopped" };
 		}
 
 		// Close any superseded open attempt (already proven replay-safe with no active lease)
@@ -1658,6 +1814,7 @@ export class WorkflowScheduler {
 			...(adapter ? { adapterId: adapter.adapterId, adapterKind: adapter.kind } : {}),
 			replayPolicy: effectiveReplayPolicy,
 			status: "pending",
+			spawnState: "reserved",
 		};
 
 		// 1. Persist attempt intent BEFORE acquiring lease or dispatching.
@@ -1668,6 +1825,7 @@ export class WorkflowScheduler {
 		// 2. Acquire shared capacity slot if declared on the adapter.
 		let lease: ResourceSlotLease | undefined;
 		if (adapter?.resource) {
+			const combined = createCombinedSignal(opts.cancellation.signal, scope.admissionStopController.signal);
 			try {
 				lease = await opts.slots.acquire({
 					repoId: manifest.repoId,
@@ -1675,15 +1833,19 @@ export class WorkflowScheduler {
 					capacity: adapter.resource.capacity,
 					flowId: scope.flowId,
 					attemptId,
-					signal: opts.cancellation.signal,
+					signal: combined.signal,
 				});
 			} catch (error) {
 				const cancelled = opts.cancellation.signal.aborted;
+				const stoppedByAdmission = !cancelled && scope.admissionStopController.signal.aborted;
 				const updated = await opts.attempts.updateAttempt(attemptId, {
-					status: cancelled ? "aborted" : "failed",
+					status: cancelled || stoppedByAdmission ? "aborted" : "failed",
+					spawnState: "reserved",
 					effectUncertain: false,
-					errorCode: cancelled ? "cancelled" : "lease_error",
-					error: errorMessage(error),
+					errorCode: cancelled ? "cancelled" : stoppedByAdmission ? ADMISSION_STOPPED_CODE : "lease_error",
+					error: stoppedByAdmission
+						? `pending admission stopped before lease acquisition (${scope.admissionStopReason ?? "stopped"})`
+						: errorMessage(error),
 					endedAt: this.now(),
 				});
 				this.mirrorAttempt(scope, updated);
@@ -1692,9 +1854,16 @@ export class WorkflowScheduler {
 					await this.persist(scope);
 					return { status: "aborted" };
 				}
+				if (stoppedByAdmission) {
+					setOwn(scope.cp.nodes, key, { nodeId: key, status: "pending", lastError: "pending admission stopped before lease acquisition" });
+					await this.persist(scope);
+					return { status: "stopped" };
+				}
 				setOwn(scope.cp.nodes, key, { nodeId: key, status: "failed", endedAt: this.now(), lastError: errorMessage(error) });
 				await this.persist(scope);
 				return { status: "failed", error: errorMessage(error) };
+			} finally {
+				combined.dispose();
 			}
 			const admitted = await opts.attempts.updateAttempt(attemptId, {
 				status: "admitted",
@@ -1705,11 +1874,12 @@ export class WorkflowScheduler {
 			await this.persist(scope);
 		}
 
-		// Final cancellation check before dispatch (we can prove nothing was spawned).
+		// Final cancellation / admission-stop check before dispatch (guaranteed nothing spawned).
 		if (opts.cancellation.signal.aborted) {
 			await lease?.release("never_spawned");
 			const updated = await opts.attempts.updateAttempt(attemptId, {
 				status: "aborted",
+				spawnState: "reserved",
 				effectUncertain: false,
 				errorCode: "cancelled",
 				error: "aborted before dispatch",
@@ -1720,6 +1890,39 @@ export class WorkflowScheduler {
 			await this.persist(scope);
 			return { status: "aborted" };
 		}
+		if (scope.admissionStopReason) {
+			if (lease) {
+				try {
+					await lease.release("never_spawned");
+				} catch (error) {
+					const msg = `admission stop release failed: ${errorMessage(error)}`;
+					await lease.markUncertain(msg).catch(() => undefined);
+					const updated = await opts.attempts.updateAttempt(attemptId, {
+						status: "uncertain",
+						effectUncertain: true,
+						errorCode: "lease_error",
+						error: msg,
+						endedAt: this.now(),
+					});
+					this.mirrorAttempt(scope, updated);
+					setOwn(scope.cp.nodes, key, { nodeId: key, status: "needs_you", endedAt: this.now(), lastError: msg });
+					await this.persist(scope);
+					return { status: "needs_you", error: msg };
+				}
+			}
+			const updated = await opts.attempts.updateAttempt(attemptId, {
+				status: "aborted",
+				spawnState: "reserved",
+				effectUncertain: false,
+				errorCode: ADMISSION_STOPPED_CODE,
+				error: `pending admission stopped before dispatch (${scope.admissionStopReason})`,
+				endedAt: this.now(),
+			});
+			this.mirrorAttempt(scope, updated);
+			setOwn(scope.cp.nodes, key, { nodeId: key, status: "pending", lastError: "pending admission stopped before dispatch" });
+			await this.persist(scope);
+			return { status: "stopped" };
+		}
 
 		// 3. Persist running state BEFORE invoking the runner.
 		const startedAt = this.now();
@@ -1727,6 +1930,23 @@ export class WorkflowScheduler {
 		this.mirrorAttempt(scope, runningRecord);
 		setOwn(scope.cp.nodes, key, { nodeId: key, status: "running", startedAt });
 		await this.persist(scope);
+
+		let dispatchPossibleCalled = false;
+		let childSpawnedCalled = false;
+		const onDispatchPossible = async (): Promise<void> => {
+			const rec = await opts.attempts.updateAttempt(attemptId, { spawnState: "dispatch_possible" });
+			this.mirrorAttempt(scope, rec);
+			dispatchPossibleCalled = true;
+		};
+		const onChildSpawned = async (pid: number, pgid?: number): Promise<void> => {
+			const rec = await opts.attempts.updateAttempt(attemptId, {
+				spawnState: "child_registered",
+				pid,
+				...(pgid !== undefined ? { pgid } : {}),
+			});
+			this.mirrorAttempt(scope, rec);
+			childSpawnedCalled = true;
+		};
 
 		// 4. Dispatch runner (join handler receives BranchInputOutcome; adapter runners ONLY receive present handles).
 		let execResult: AdapterExecutionResult;
@@ -1767,6 +1987,8 @@ export class WorkflowScheduler {
 					lease,
 					signal: opts.cancellation.signal,
 					attemptDir: attemptDirRes.attemptDir,
+					onDispatchPossible,
+					onChildSpawned,
 				});
 			} else if (adapter?.kind === "agent") {
 				if (!opts.agentRunner) {
@@ -1796,6 +2018,8 @@ export class WorkflowScheduler {
 					lease,
 					signal: opts.cancellation.signal,
 					attemptDir: attemptDirRes.attemptDir,
+					onDispatchPossible,
+					onChildSpawned,
 				});
 			} else if (scope.fallbackHandlers?.node) {
 				const fb = await scope.fallbackHandlers.node(node, jsonClone(presentInputs), {
@@ -1837,6 +2061,13 @@ export class WorkflowScheduler {
 			return { status: "needs_you", error: msg };
 		}
 
+		const wasChildRegistered =
+			childSpawnedCalled ||
+			lease?.spawnState === "child_registered" ||
+			lease?.childPid !== undefined ||
+			lease?.childPgid !== undefined;
+		const wasDispatchPossible = dispatchPossibleCalled || lease?.spawnState === "dispatch_possible";
+
 		// 5. Verify results and persist attempt + checkpoint BEFORE releasing dependents.
 		const endedAt = this.now();
 		if (execResult.status === "done" || execResult.status === "rejected") {
@@ -1848,7 +2079,23 @@ export class WorkflowScheduler {
 				execResult.status === "rejected",
 			);
 			if (!verified.ok) {
-				await lease?.release("child_exited");
+				if (wasDispatchPossible && !wasChildRegistered) {
+					const msg = `${verified.error} (child liveness unconfirmed after dispatch_possible)`;
+					await lease?.markUncertain(msg);
+					const updated = await opts.attempts.updateAttempt(attemptId, {
+						status: "uncertain",
+						effectUncertain: true,
+						errorCode: verified.code,
+						error: msg,
+						exitCode: execResult.exitCode,
+						endedAt,
+					});
+					this.mirrorAttempt(scope, updated);
+					setOwn(scope.cp.nodes, key, { nodeId: key, status: "needs_you", startedAt, endedAt, lastError: msg });
+					await this.persist(scope);
+					return { status: "needs_you", error: msg };
+				}
+				await lease?.release(wasChildRegistered ? "child_exited" : "never_spawned");
 				const updated = await opts.attempts.updateAttempt(attemptId, {
 					status: "failed",
 					effectUncertain: false,
@@ -1872,7 +2119,16 @@ export class WorkflowScheduler {
 				endedAt,
 			});
 			this.mirrorAttempt(scope, updated);
-			await lease?.release("child_exited");
+			if (lease) {
+				try {
+					await lease.release("child_exited");
+				} catch (error) {
+					const msg = `lease_release_failed: ${errorMessage(error)}`;
+					setOwn(scope.cp.nodes, key, { nodeId: key, status: "needs_you", startedAt, endedAt, lastError: msg });
+					await this.persist(scope);
+					return { status: "needs_you", error: msg };
+				}
+			}
 			const doneState: GraphNodeRunState = {
 				nodeId: key,
 				status: "done",
@@ -1887,14 +2143,32 @@ export class WorkflowScheduler {
 		}
 
 		if (execResult.status === "needs_you") {
-			if (execResult.uncertainEffect) {
+			const mustKeepUncertain = execResult.uncertainEffect || (wasDispatchPossible && !wasChildRegistered);
+			if (mustKeepUncertain) {
 				await lease?.markUncertain(execResult.reason);
-			} else {
-				await lease?.release("child_exited");
+			} else if (lease) {
+				try {
+					await lease.release(wasChildRegistered ? "child_exited" : "never_spawned");
+				} catch (error) {
+					const msg = `${execResult.reason} (lease release failed: ${errorMessage(error)})`;
+					await lease.markUncertain(msg).catch(() => undefined);
+					const updated = await opts.attempts.updateAttempt(attemptId, {
+						status: "uncertain",
+						effectUncertain: true,
+						errorCode: execResult.code,
+						error: msg,
+						...(execResult.exitCode !== undefined ? { exitCode: execResult.exitCode } : {}),
+						endedAt,
+					});
+					this.mirrorAttempt(scope, updated);
+					setOwn(scope.cp.nodes, key, { nodeId: key, status: "needs_you", startedAt, endedAt, lastError: msg });
+					await this.persist(scope);
+					return { status: "needs_you", error: msg };
+				}
 			}
 			const updated = await opts.attempts.updateAttempt(attemptId, {
-				status: execResult.uncertainEffect ? "uncertain" : "failed",
-				effectUncertain: execResult.uncertainEffect,
+				status: mustKeepUncertain ? "uncertain" : "failed",
+				effectUncertain: mustKeepUncertain,
 				errorCode: execResult.code,
 				error: execResult.reason,
 				...(execResult.exitCode !== undefined ? { exitCode: execResult.exitCode } : {}),
@@ -1906,8 +2180,66 @@ export class WorkflowScheduler {
 			return { status: "needs_you", error: execResult.reason };
 		}
 
+		// Safe pre-spawn operator cancellation (distinct from hard failure and from auto-retry).
+		if (
+			!wasChildRegistered &&
+			!wasDispatchPossible &&
+			opts.cancellation.signal.aborted &&
+			(execResult.code === "cancelled" || execResult.code === "cancelled_before_spawn")
+		) {
+			await lease?.release("never_spawned");
+			const updated = await opts.attempts.updateAttempt(attemptId, {
+				status: "aborted",
+				spawnState: "reserved",
+				effectUncertain: false,
+				errorCode: "cancelled",
+				error: execResult.error,
+				endedAt,
+			});
+			this.mirrorAttempt(scope, updated);
+			setOwn(scope.cp.nodes, key, { nodeId: key, status: "pending", lastError: execResult.error });
+			await this.persist(scope);
+			return { status: "aborted" };
+		}
+
+		if (wasDispatchPossible && !wasChildRegistered) {
+			const msg = `${execResult.error} (child liveness unconfirmed after dispatch_possible)`;
+			await lease?.markUncertain(msg);
+			const updated = await opts.attempts.updateAttempt(attemptId, {
+				status: "uncertain",
+				effectUncertain: true,
+				errorCode: execResult.code,
+				error: msg,
+				...(execResult.exitCode !== undefined ? { exitCode: execResult.exitCode } : {}),
+				endedAt,
+			});
+			this.mirrorAttempt(scope, updated);
+			setOwn(scope.cp.nodes, key, { nodeId: key, status: "needs_you", startedAt, endedAt, lastError: msg });
+			await this.persist(scope);
+			return { status: "needs_you", error: msg };
+		}
+
 		// Hard execution failure (never converted into a rejection or skipped outcome).
-		await lease?.release("child_exited");
+		if (lease) {
+			try {
+				await lease.release(wasChildRegistered ? "child_exited" : "never_spawned");
+			} catch (error) {
+				const msg = `${execResult.error} (lease release failed: ${errorMessage(error)})`;
+				await lease.markUncertain(msg).catch(() => undefined);
+				const updated = await opts.attempts.updateAttempt(attemptId, {
+					status: "uncertain",
+					effectUncertain: true,
+					errorCode: execResult.code,
+					error: msg,
+					...(execResult.exitCode !== undefined ? { exitCode: execResult.exitCode } : {}),
+					endedAt,
+				});
+				this.mirrorAttempt(scope, updated);
+				setOwn(scope.cp.nodes, key, { nodeId: key, status: "needs_you", startedAt, endedAt, lastError: msg });
+				await this.persist(scope);
+				return { status: "needs_you", error: msg };
+			}
+		}
 		const updated = await opts.attempts.updateAttempt(attemptId, {
 			status: "failed",
 			effectUncertain: false,

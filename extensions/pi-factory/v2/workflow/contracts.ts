@@ -15,6 +15,7 @@ import {
 	type ArtifactTypeSpec,
 	type AttemptIdentity,
 	type AttemptRecord,
+	type AttemptSpawnState,
 	type AttemptStatus,
 	type CommandAdapterSpec,
 	type FlowCheckpoint,
@@ -39,6 +40,7 @@ export type {
 	ArtifactTypeSpec,
 	AttemptIdentity,
 	AttemptRecord,
+	AttemptSpawnState,
 	AttemptStatus,
 	CommandAdapterSpec,
 	GraphLimits,
@@ -451,6 +453,8 @@ export interface ResourceSlotLeaseInfo {
 	attemptId: string;
 	ownerPid: number;
 	ownerHost: string;
+	/** Durable spawn phase. Legacy records omit this field and are treated as ambiguous. */
+	spawnState?: AttemptSpawnState;
 	childPid?: number;
 	childPgid?: number;
 	uncertain?: boolean;
@@ -459,6 +463,8 @@ export interface ResourceSlotLeaseInfo {
 }
 
 export interface ResourceSlotLease extends ResourceSlotLeaseInfo {
+	/** Durably marks that dispatch is about to begin (irreversible back to `reserved`). */
+	markDispatchPossible?(): Promise<void>;
 	markChild(pid: number, pgid?: number): Promise<void>;
 	markUncertain(reason: string): Promise<void>;
 	release(confirmation: "child_exited" | "never_spawned" | "operator_reconciled"): Promise<void>;
@@ -486,6 +492,23 @@ export interface ResourceSlotManager {
 		by: "human";
 		note: string;
 		at: string;
+		expectedRepoId?: string;
+		expectedFlowId?: string;
+		expectedAttemptId?: string;
+	}): Promise<boolean>;
+	/**
+	 * Safely reclaims a matched non-uncertain terminal lease under the resource metadata lock
+	 * only when local ownership, exact identity, `child_registered`, and confirmed child exit hold.
+	 * Returns `true` if reclaimed, `false` if already absent (idempotent).
+	 */
+	releaseExitedLease?(input: {
+		leaseId: string;
+		expectedRepoId: string;
+		expectedFlowId: string;
+		expectedAttemptId: string;
+		expectedResourceName?: string;
+		note: string;
+		at: string;
 	}): Promise<boolean>;
 }
 
@@ -500,6 +523,10 @@ export interface CommandRunRequest {
 	lease?: ResourceSlotLease;
 	signal?: AbortSignal;
 	attemptDir: string;
+	/** Records `dispatch_possible` provenance on the durable attempt (including unleased runs). */
+	onDispatchPossible?: () => Promise<void>;
+	/** Records child PID/PGID provenance on the durable attempt (including unleased runs or failed lease registration). */
+	onChildSpawned?: (pid: number, pgid?: number) => Promise<void>;
 }
 
 export interface AgentRunRequest {
@@ -511,6 +538,10 @@ export interface AgentRunRequest {
 	lease?: ResourceSlotLease;
 	signal?: AbortSignal;
 	attemptDir: string;
+	/** Records `dispatch_possible` provenance on the durable attempt (including unleased runs). */
+	onDispatchPossible?: () => Promise<void>;
+	/** Records child PID/PGID provenance on the durable attempt (including unleased runs or failed lease registration). */
+	onChildSpawned?: (pid: number, pgid?: number) => Promise<void>;
 }
 
 export type AdapterExecutionResult =

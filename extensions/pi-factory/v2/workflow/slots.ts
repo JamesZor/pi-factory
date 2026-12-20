@@ -26,10 +26,13 @@ import {
 	MAX_RESOURCE_CAPACITY_LIMIT,
 	RESOURCE_NAME_PATTERN,
 	isPositiveBoundedInt,
+	type AttemptSpawnState,
 	type ResourceSlotLease,
 	type ResourceSlotLeaseInfo,
 	type ResourceSlotManager,
 } from "./contracts.ts";
+
+const VALID_SPAWN_STATES = new Set<AttemptSpawnState>(["reserved", "dispatch_possible", "child_registered"]);
 
 const CONTROL_CHAR_PATTERN = /[\x00-\x1f\x7f]/;
 const SLOT_FILE_PATTERN = /^slot-(\d+)\.json$/;
@@ -68,6 +71,7 @@ export interface FileResourceSlotManagerOptions {
 
 export interface SlotReconciliationRecord {
 	v: 1;
+	kind?: "human_reconcile" | "terminal_lease_recovery";
 	leaseId: string;
 	repoId: string;
 	resourceName: string;
@@ -76,11 +80,12 @@ export interface SlotReconciliationRecord {
 	attemptId: string;
 	ownerPid: number;
 	ownerHost: string;
+	spawnState?: AttemptSpawnState;
 	childPid?: number;
 	childPgid?: number;
 	uncertain?: boolean;
 	reason?: string;
-	by: "human";
+	by: "human" | "system";
 	note: string;
 	at: string;
 }
@@ -337,11 +342,28 @@ function isValidLeaseInfo(raw: unknown, expectedSlotIndex: number): raw is Resou
 	if (!isValidPid(raw.ownerPid)) return false;
 	if (typeof raw.ownerHost !== "string" || raw.ownerHost.length === 0) return false;
 	if (typeof raw.acquiredAt !== "string" || raw.acquiredAt.length === 0) return false;
+	if (raw.spawnState !== undefined && (typeof raw.spawnState !== "string" || !VALID_SPAWN_STATES.has(raw.spawnState as AttemptSpawnState))) return false;
 	if (raw.childPid !== undefined && !isValidPid(raw.childPid)) return false;
 	if (raw.childPgid !== undefined && !isValidPid(raw.childPgid)) return false;
 	if (raw.uncertain !== undefined && typeof raw.uncertain !== "boolean") return false;
 	if (raw.reason !== undefined && typeof raw.reason !== "string") return false;
 	return true;
+}
+
+/**
+ * Classifies durable spawn provenance conservatively:
+ * - Any recorded PID/PGID means `child_registered` (liveness must be verified).
+ * - Explicit `reserved` without PID/PGID proves no dispatch started.
+ * - `dispatch_possible`, `child_registered` without PID/PGID, or legacy missing `spawnState`
+ *   all resolve to unresolved liveness (`dispatch_possible` / `unknown`).
+ */
+function effectiveSpawnState(info: ResourceSlotLeaseInfo): AttemptSpawnState | "unknown" {
+	if (info.childPid !== undefined || info.childPgid !== undefined) {
+		return "child_registered";
+	}
+	if (info.spawnState === "reserved") return "reserved";
+	if (info.spawnState === "dispatch_possible") return "dispatch_possible";
+	return "unknown";
 }
 
 function makeCorruptEntry(
@@ -454,6 +476,7 @@ function cloneInfo(info: ResourceSlotLeaseInfo): ResourceSlotLeaseInfo {
 		attemptId: info.attemptId,
 		ownerPid: info.ownerPid,
 		ownerHost: info.ownerHost,
+		...(info.spawnState !== undefined ? { spawnState: info.spawnState } : {}),
 		...(info.childPid !== undefined ? { childPid: info.childPid } : {}),
 		...(info.childPgid !== undefined ? { childPgid: info.childPgid } : {}),
 		...(info.uncertain !== undefined ? { uncertain: info.uncertain } : {}),
@@ -560,6 +583,37 @@ export class FileResourceSlotManager implements ResourceSlotManager {
 		const lease: ResourceSlotLease = {
 			...cloneInfo(initial),
 
+			async markDispatchPossible(): Promise<void> {
+				if (released) {
+					throw new SlotError("lease_released", `cannot markDispatchPossible on released lease '${lease.leaseId}'`);
+				}
+				self.withResourceLock(resourceDir, false, () => {
+					const entries = readSlotEntries(resourceDir, repoHash, lease.resourceName);
+					const current = entries.find((e) => !e.corrupt && e.filePath === filePath && e.info.leaseId === lease.leaseId);
+					if (!current) {
+						throw new SlotError("lease_lost", `lease '${lease.leaseId}' is no longer active`);
+					}
+					if (
+						current.info.spawnState === "child_registered" ||
+						current.info.childPid !== undefined ||
+						current.info.childPgid !== undefined
+					) {
+						lease.spawnState = "child_registered";
+						return;
+					}
+					if (current.info.spawnState === "dispatch_possible") {
+						lease.spawnState = "dispatch_possible";
+						return;
+					}
+					const updated: ResourceSlotLeaseInfo = {
+						...cloneInfo(current.info),
+						spawnState: "dispatch_possible",
+					};
+					writeAtomicPrivateJson(filePath, updated);
+					lease.spawnState = "dispatch_possible";
+				});
+			},
+
 			async markChild(pid: number, pgid?: number): Promise<void> {
 				if (!isValidPid(pid)) {
 					throw new SlotError("invalid_pid", `child pid must be an integer in [1, ${MAX_PID}]`);
@@ -579,10 +633,12 @@ export class FileResourceSlotManager implements ResourceSlotManager {
 					}
 					const updated: ResourceSlotLeaseInfo = {
 						...cloneInfo(current.info),
+						spawnState: "child_registered",
 						childPid: pid,
 						childPgid: effectivePgid,
 					};
 					writeAtomicPrivateJson(filePath, updated);
+					lease.spawnState = "child_registered";
 					lease.childPid = pid;
 					lease.childPgid = effectivePgid;
 				});
@@ -623,29 +679,65 @@ export class FileResourceSlotManager implements ResourceSlotManager {
 						released = true;
 						return;
 					}
+					if (current.info.ownerHost !== self.host) {
+						throw new SlotError(
+							"child_still_alive",
+							`cannot release lease '${current.info.leaseId}' owned by remote host '${current.info.ownerHost}'`,
+						);
+					}
 					if (current.info.uncertain === true && confirmation !== "operator_reconciled") {
 						throw new SlotError(
 							"lease_uncertain",
 							`cannot release uncertain lease '${current.info.leaseId}' with confirmation '${confirmation}'; explicit human reconciliation required`,
 						);
 					}
-					if (
-						confirmation === "never_spawned" &&
-						(current.info.childPid !== undefined || current.info.childPgid !== undefined)
-					) {
-						throw new SlotError(
-							"child_registered",
-							`cannot release lease '${current.info.leaseId}' with confirmation 'never_spawned': child ${current.info.childPid ?? "?"} (pgid ${current.info.childPgid ?? "?"}) was already registered`,
-						);
-					}
-					if (
-						confirmation === "child_exited" &&
-						isProcessOrGroupAlive(current.info.childPid, current.info.childPgid, current.info.ownerHost, self.host)
-					) {
-						throw new SlotError(
-							"child_still_alive",
-							`cannot release lease '${current.info.leaseId}' with confirmation 'child_exited': child ${current.info.childPid ?? "?"} (pgid ${current.info.childPgid ?? "?"}) may still be alive`,
-						);
+					const spawnState = effectiveSpawnState(current.info);
+					if (confirmation === "never_spawned") {
+						if (spawnState === "child_registered") {
+							throw new SlotError(
+								"child_registered",
+								`cannot release lease '${current.info.leaseId}' with confirmation 'never_spawned': child ${current.info.childPid ?? "?"} (pgid ${current.info.childPgid ?? "?"}) was already registered`,
+							);
+						}
+						if (spawnState !== "reserved") {
+							throw new SlotError(
+								"child_liveness_unknown",
+								`cannot release lease '${current.info.leaseId}' with confirmation 'never_spawned': spawnState '${spawnState}' cannot prove no child was spawned`,
+							);
+						}
+					} else if (confirmation === "child_exited") {
+						if (spawnState === "reserved") {
+							throw new SlotError(
+								"child_not_registered",
+								`cannot release lease '${current.info.leaseId}' with confirmation 'child_exited': lease is still reserved without a registered child`,
+							);
+						}
+						if (spawnState !== "child_registered") {
+							throw new SlotError(
+								"child_liveness_unknown",
+								`cannot release lease '${current.info.leaseId}' with confirmation 'child_exited': spawnState '${spawnState}' has no recorded child identity`,
+							);
+						}
+						if (isProcessOrGroupAlive(current.info.childPid, current.info.childPgid, current.info.ownerHost, self.host)) {
+							throw new SlotError(
+								"child_still_alive",
+								`cannot release lease '${current.info.leaseId}' with confirmation 'child_exited': child ${current.info.childPid ?? "?"} (pgid ${current.info.childPgid ?? "?"}) may still be alive`,
+							);
+						}
+					} else if (confirmation === "operator_reconciled") {
+						if (spawnState === "child_registered") {
+							if (isProcessOrGroupAlive(current.info.childPid, current.info.childPgid, current.info.ownerHost, self.host)) {
+								throw new SlotError(
+									"child_still_alive",
+									`cannot release lease '${current.info.leaseId}' with confirmation 'operator_reconciled': child ${current.info.childPid ?? "?"} (pgid ${current.info.childPgid ?? "?"}) may still be alive`,
+								);
+							}
+						} else if (spawnState !== "reserved") {
+							throw new SlotError(
+								"child_liveness_unknown",
+								`cannot release lease '${current.info.leaseId}' with confirmation 'operator_reconciled': spawnState '${spawnState}' has unresolved child liveness`,
+							);
+						}
 					}
 					try {
 						fs.unlinkSync(filePath);
@@ -723,6 +815,7 @@ export class FileResourceSlotManager implements ResourceSlotManager {
 				attemptId,
 				ownerPid: this.ownerPid,
 				ownerHost: this.host,
+				spawnState: "reserved",
 				acquiredAt: this.now(),
 			};
 			writeAtomicPrivateJson(filePath, info);
@@ -802,6 +895,9 @@ export class FileResourceSlotManager implements ResourceSlotManager {
 		by: "human";
 		note: string;
 		at: string;
+		expectedRepoId?: string;
+		expectedFlowId?: string;
+		expectedAttemptId?: string;
 	}): Promise<boolean> {
 		if (input.by !== "human") {
 			throw new SlotError("reconciliation_unauthorized", "lease reconciliation must be performed by 'human'");
@@ -811,12 +907,17 @@ export class FileResourceSlotManager implements ResourceSlotManager {
 			throw new SlotError("invalid_reconciliation", "reconciliation note must be non-empty");
 		}
 		const at = validateNonEmptyField("at", input.at);
+		const expectedRepoId = input.expectedRepoId !== undefined ? validateNonEmptyField("expectedRepoId", input.expectedRepoId) : undefined;
+		const expectedFlowId = input.expectedFlowId !== undefined ? validateNonEmptyField("expectedFlowId", input.expectedFlowId) : undefined;
+		const expectedAttemptId = input.expectedAttemptId !== undefined ? validateNonEmptyField("expectedAttemptId", input.expectedAttemptId) : undefined;
+		const onlyRepoHash = expectedRepoId !== undefined ? sha256Hex(expectedRepoId) : undefined;
 
 		if (inspectExistingDir(this.slotsDir) === "missing") return false;
 
 		for (const repoEntry of fs.readdirSync(this.slotsDir, { withFileTypes: true })) {
 			if (repoEntry.isSymbolicLink() || !repoEntry.isDirectory()) continue;
 			const repoHash = repoEntry.name;
+			if (onlyRepoHash !== undefined && repoHash !== onlyRepoHash) continue;
 			const repoDirPath = path.join(this.slotsDir, repoHash);
 			if (inspectExistingDir(repoDirPath) === "missing") continue;
 
@@ -830,8 +931,45 @@ export class FileResourceSlotManager implements ResourceSlotManager {
 					const entries = readSlotEntries(resourceDir, repoHash, resourceName);
 					const target = entries.find((e) => e.info.leaseId === leaseId);
 					if (!target) return false;
+					if (target.corrupt) {
+						throw new SlotError(
+							"child_liveness_unknown",
+							`cannot reconcile corrupt slot lease '${target.info.leaseId}': liveness is unknown`,
+						);
+					}
+					if (
+						(expectedRepoId !== undefined && target.info.repoId !== expectedRepoId) ||
+						(expectedFlowId !== undefined && target.info.flowId !== expectedFlowId) ||
+						(expectedAttemptId !== undefined && target.info.attemptId !== expectedAttemptId)
+					) {
+						throw new SlotError(
+							"identity_mismatch",
+							`lease '${target.info.leaseId}' does not match expected identity`,
+						);
+					}
+					if (target.info.ownerHost !== this.host) {
+						throw new SlotError(
+							"child_still_alive",
+							`cannot reconcile lease '${target.info.leaseId}' owned by remote host '${target.info.ownerHost}'`,
+						);
+					}
+					const spawnState = effectiveSpawnState(target.info);
+					if (spawnState === "child_registered") {
+						if (isProcessOrGroupAlive(target.info.childPid, target.info.childPgid, target.info.ownerHost, this.host)) {
+							throw new SlotError(
+								"child_still_alive",
+								`cannot reconcile lease '${target.info.leaseId}': child ${target.info.childPid ?? "?"} (pgid ${target.info.childPgid ?? "?"}) may still be alive`,
+							);
+						}
+					} else if (spawnState !== "reserved") {
+						throw new SlotError(
+							"child_liveness_unknown",
+							`cannot reconcile lease '${target.info.leaseId}': spawnState '${spawnState}' has unresolved child liveness`,
+						);
+					}
 					const audit: SlotReconciliationRecord = {
 						v: 1,
+						kind: "human_reconcile",
 						leaseId: target.info.leaseId,
 						repoId: target.info.repoId,
 						resourceName: target.info.resourceName,
@@ -840,6 +978,7 @@ export class FileResourceSlotManager implements ResourceSlotManager {
 						attemptId: target.info.attemptId,
 						ownerPid: target.info.ownerPid,
 						ownerHost: target.info.ownerHost,
+						...(target.info.spawnState !== undefined ? { spawnState: target.info.spawnState } : {}),
 						...(target.info.childPid !== undefined ? { childPid: target.info.childPid } : {}),
 						...(target.info.childPgid !== undefined ? { childPgid: target.info.childPgid } : {}),
 						...(target.info.uncertain !== undefined ? { uncertain: target.info.uncertain } : {}),
@@ -859,6 +998,124 @@ export class FileResourceSlotManager implements ResourceSlotManager {
 				});
 				if (matched) return true;
 			}
+		}
+		return false;
+	}
+
+	async releaseExitedLease(input: {
+		leaseId: string;
+		expectedRepoId: string;
+		expectedFlowId: string;
+		expectedAttemptId: string;
+		expectedResourceName?: string;
+		note: string;
+		at: string;
+	}): Promise<boolean> {
+		const leaseId = validateNonEmptyField("leaseId", input.leaseId);
+		const expectedRepoId = validateNonEmptyField("expectedRepoId", input.expectedRepoId);
+		const expectedFlowId = validateNonEmptyField("expectedFlowId", input.expectedFlowId);
+		const expectedAttemptId = validateNonEmptyField("expectedAttemptId", input.expectedAttemptId);
+		const expectedResourceName =
+			input.expectedResourceName !== undefined ? validateResourceName(input.expectedResourceName) : undefined;
+		if (typeof input.note !== "string" || input.note.trim().length === 0) {
+			throw new SlotError("invalid_reconciliation", "recovery note must be non-empty");
+		}
+		const at = validateNonEmptyField("at", input.at);
+
+		const { repoHash, dirPath: repoDirPath } = this.repoDir(expectedRepoId);
+		if (inspectExistingDir(this.slotsDir) === "missing") return false;
+		if (inspectExistingDir(repoDirPath) === "missing") return false;
+
+		const resourceNames: string[] = [];
+		if (expectedResourceName !== undefined) {
+			resourceNames.push(expectedResourceName);
+		} else {
+			for (const resEntry of fs.readdirSync(repoDirPath, { withFileTypes: true })) {
+				if (resEntry.isSymbolicLink() || !resEntry.isDirectory()) continue;
+				if (!RESOURCE_NAME_PATTERN.test(resEntry.name)) continue;
+				resourceNames.push(resEntry.name);
+			}
+		}
+
+		for (const resourceName of resourceNames.sort()) {
+			const resourceDir = path.join(repoDirPath, resourceName);
+			if (inspectExistingDir(resourceDir) === "missing") continue;
+			const matched = this.withResourceLock(resourceDir, false, () => {
+				const entries = readSlotEntries(resourceDir, repoHash, resourceName);
+				const target = entries.find((e) => e.info.leaseId === leaseId);
+				if (!target) return false;
+				if (target.corrupt) {
+					throw new SlotError(
+						"child_liveness_unknown",
+						`cannot recover corrupt slot lease '${target.info.leaseId}': liveness is unknown`,
+					);
+				}
+				if (
+					target.info.repoId !== expectedRepoId ||
+					target.info.flowId !== expectedFlowId ||
+					target.info.attemptId !== expectedAttemptId ||
+					(expectedResourceName !== undefined && target.info.resourceName !== expectedResourceName)
+				) {
+					throw new SlotError(
+						"identity_mismatch",
+						`lease '${target.info.leaseId}' does not match expected terminal attempt identity`,
+					);
+				}
+				if (target.info.uncertain === true) {
+					throw new SlotError(
+						"lease_uncertain",
+						`cannot automatically recover uncertain lease '${target.info.leaseId}'; explicit human reconciliation required`,
+					);
+				}
+				if (target.info.ownerHost !== this.host) {
+					throw new SlotError(
+						"child_still_alive",
+						`cannot automatically recover lease '${target.info.leaseId}' owned by remote host '${target.info.ownerHost}'`,
+					);
+				}
+				const spawnState = effectiveSpawnState(target.info);
+				if (spawnState !== "child_registered") {
+					throw new SlotError(
+						"child_liveness_unknown",
+						`cannot automatically recover lease '${target.info.leaseId}': spawnState '${spawnState}' has no confirmed child exit`,
+					);
+				}
+				if (isProcessOrGroupAlive(target.info.childPid, target.info.childPgid, target.info.ownerHost, this.host)) {
+					throw new SlotError(
+						"child_still_alive",
+						`cannot automatically recover lease '${target.info.leaseId}': child ${target.info.childPid ?? "?"} (pgid ${target.info.childPgid ?? "?"}) may still be alive`,
+					);
+				}
+				const audit: SlotReconciliationRecord = {
+					v: 1,
+					kind: "terminal_lease_recovery",
+					leaseId: target.info.leaseId,
+					repoId: target.info.repoId,
+					resourceName: target.info.resourceName,
+					slotIndex: target.info.slotIndex,
+					flowId: target.info.flowId,
+					attemptId: target.info.attemptId,
+					ownerPid: target.info.ownerPid,
+					ownerHost: target.info.ownerHost,
+					...(target.info.spawnState !== undefined ? { spawnState: target.info.spawnState } : {}),
+					...(target.info.childPid !== undefined ? { childPid: target.info.childPid } : {}),
+					...(target.info.childPgid !== undefined ? { childPgid: target.info.childPgid } : {}),
+					...(target.info.uncertain !== undefined ? { uncertain: target.info.uncertain } : {}),
+					...(target.info.reason !== undefined ? { reason: target.info.reason } : {}),
+					by: "system",
+					note: input.note,
+					at,
+				};
+				appendAuditLine(resourceDir, audit);
+				try {
+					fs.unlinkSync(target.filePath);
+				} catch (error) {
+					if (errnoCode(error) !== "ENOENT") throw error;
+				}
+				fsyncDirBestEffort(resourceDir);
+				return true;
+			});
+			if (matched) return true;
 		}
 		return false;
 	}

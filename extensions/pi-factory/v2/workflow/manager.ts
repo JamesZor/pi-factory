@@ -278,6 +278,21 @@ function errnoCode(error: unknown): string | undefined {
 	return error && typeof error === "object" ? (error as NodeJS.ErrnoException).code : undefined;
 }
 
+function rethrowSlotError(error: unknown): never {
+	if (error instanceof WorkflowManagerError) throw error;
+	const code = (error as { code?: unknown })?.code;
+	if (
+		code === "child_still_alive" ||
+		code === "child_liveness_unknown" ||
+		code === "identity_mismatch" ||
+		code === "lease_uncertain" ||
+		code === "lease_still_active"
+	) {
+		throw new WorkflowManagerError(code, errorMessage(error));
+	}
+	throw error;
+}
+
 function hasOwn(obj: object, key: string): boolean {
 	return Object.prototype.hasOwnProperty.call(obj, key);
 }
@@ -1326,6 +1341,15 @@ export class WorkflowManager {
 			listOpenAttempts: (fId: string) => innerLedger.listOpenAttempts(fId),
 		};
 		const realSlots = this.openSlots();
+		const pendingTerminalReleases: Array<{
+			leaseId: string;
+			expectedRepoId: string;
+			expectedFlowId: string;
+			expectedAttemptId: string;
+			expectedResourceName?: string;
+			note: string;
+			at: string;
+		}> = [];
 		const readOnlySlots = {
 			tryAcquire: async () => {
 				throw new IncompleteCompletedFlowError("completed checkpoint attempted to acquire a resource slot");
@@ -1336,6 +1360,18 @@ export class WorkflowManager {
 			listLeases: (repoId: string, resourceName?: string) => realSlots.listLeases(repoId, resourceName),
 			reconcileLease: async () => {
 				throw new IncompleteCompletedFlowError("completed checkpoint attempted to reconcile a resource slot");
+			},
+			releaseExitedLease: async (req: {
+				leaseId: string;
+				expectedRepoId: string;
+				expectedFlowId: string;
+				expectedAttemptId: string;
+				expectedResourceName?: string;
+				note: string;
+				at: string;
+			}) => {
+				pendingTerminalReleases.push(req);
+				return true;
 			},
 		};
 		const refuseCommand = {
@@ -1371,6 +1407,34 @@ export class WorkflowManager {
 				inputHashes,
 				onCheckpoint: async () => undefined,
 			});
+			// Only reclaim stranded terminal leases AFTER the entire completed checkpoint verifies cleanly.
+			if (res.status === "completed" && pendingTerminalReleases.length > 0) {
+				for (const req of pendingTerminalReleases) {
+					try {
+						await realSlots.releaseExitedLease(req);
+					} catch (error) {
+						return {
+							kind: "other",
+							result: {
+								flowId,
+								repoId: bundle.manifest.repoId,
+								workflowId: bundle.manifest.workflowId,
+								commitSha: bundle.manifest.commitSha,
+								bundleSha256: bundle.manifest.bundleSha256,
+								policySha256: bundle.manifest.policySha256,
+								receiptDigest,
+								status: "needs_you",
+								checkpoint,
+								outputs: res.outputs,
+								issues: res.issues,
+								error: `stranded_lease_recovery_failed: ${errorMessage(error)}`,
+								artifactsDir: fp.artifactsDir,
+								checkpointPath: fp.checkpointPath,
+							},
+						};
+					}
+				}
+			}
 			const wrapped: WorkflowRunResult = {
 				flowId,
 				repoId: bundle.manifest.repoId,
@@ -1780,6 +1844,20 @@ export class WorkflowManager {
 			const reconciledLeaseIdSet = new Set<string>();
 
 			if (input.action !== "keep_blocked") {
+				// Check attempt's own recorded provenance first (covers unleased attempts and failed lease registration).
+				if (attempt.pid !== undefined || attempt.pgid !== undefined) {
+					if (isProcessOrGroupAlive(attempt.pid, attempt.pgid)) {
+						throw new WorkflowManagerError(
+							"child_still_alive",
+							`cannot reconcile attempt '${input.attemptId}' while recorded child ${attempt.pid ?? "?"} (pgid ${attempt.pgid ?? "?"}) may still be alive`,
+						);
+					}
+				} else if (attempt.spawnState !== "reserved") {
+					throw new WorkflowManagerError(
+						"child_liveness_unknown",
+						`cannot reconcile attempt '${input.attemptId}': spawnState '${attempt.spawnState ?? "unknown"}' has no confirmed child identity`,
+					);
+				}
 				const leasesBefore = await slots.listLeases(this.repoId);
 				const mismatched = leasesBefore.filter(
 					(item) =>
@@ -1796,8 +1874,8 @@ export class WorkflowManager {
 				const matching = leasesBefore.filter(
 					(item) => item.flowId === flowId && item.attemptId === input.attemptId,
 				);
-				// Preflight ALL matched leases and any recorded attempt child BEFORE any release
-				// or ledger/checkpoint mutation so reconciliation fails closed while live/remote.
+				// Preflight ALL matched leases BEFORE any release or ledger/checkpoint mutation so
+				// reconciliation fails closed while live, remote, or unresolved.
 				for (const item of matching) {
 					if (isProcessOrGroupAlive(item.childPid, item.childPgid, item.ownerHost)) {
 						throw new WorkflowManagerError(
@@ -1805,23 +1883,30 @@ export class WorkflowManager {
 							`cannot reconcile attempt '${input.attemptId}' while lease '${item.leaseId}' child ${item.childPid ?? "?"} (pgid ${item.childPgid ?? "?"}) on host '${item.ownerHost}' may still be alive`,
 						);
 					}
-				}
-				if (isProcessOrGroupAlive(attempt.pid, attempt.pgid)) {
-					throw new WorkflowManagerError(
-						"child_still_alive",
-						`cannot reconcile attempt '${input.attemptId}' while recorded child ${attempt.pid ?? "?"} (pgid ${attempt.pgid ?? "?"}) may still be alive`,
-					);
+					if (item.childPid === undefined && item.childPgid === undefined && item.spawnState !== "reserved") {
+						throw new WorkflowManagerError(
+							"child_liveness_unknown",
+							`cannot reconcile attempt '${input.attemptId}' while lease '${item.leaseId}' has unresolved spawnState '${item.spawnState ?? "unknown"}'`,
+						);
+					}
 				}
 				for (const item of matching) {
-					const ok = await slots.reconcileLease({
-						leaseId: item.leaseId,
-						by: "human",
-						note: input.note,
-						at,
-					});
-					if (ok) {
-						reconciledLeaseIds.push(item.leaseId);
-						reconciledLeaseIdSet.add(item.leaseId);
+					try {
+						const ok = await slots.reconcileLease({
+							leaseId: item.leaseId,
+							by: "human",
+							note: input.note,
+							at,
+							expectedRepoId: this.repoId,
+							expectedFlowId: flowId,
+							expectedAttemptId: input.attemptId,
+						});
+						if (ok) {
+							reconciledLeaseIds.push(item.leaseId);
+							reconciledLeaseIdSet.add(item.leaseId);
+						}
+					} catch (error) {
+						rethrowSlotError(error);
 					}
 				}
 				const leasesAfter = await slots.listLeases(this.repoId);
@@ -1849,33 +1934,34 @@ export class WorkflowManager {
 			}
 
 			// Guard reconcileAttempt's second lease lookup so it can never scan other repos
-			// or release a mismatched/live lease that raced in after preflight.
+			// or release a mismatched/live/unknown lease that raced in after preflight.
 			const guardedSlots = {
 				tryAcquire: slots.tryAcquire.bind(slots),
 				acquire: slots.acquire.bind(slots),
 				listLeases: (repoId: string, resourceName?: string) => slots.listLeases(repoId, resourceName),
-				reconcileLease: async (req: { leaseId: string; by: "human"; note: string; at: string }) => {
+				reconcileLease: async (req: {
+					leaseId: string;
+					by: "human";
+					note: string;
+					at: string;
+					expectedRepoId?: string;
+					expectedFlowId?: string;
+					expectedAttemptId?: string;
+				}) => {
 					if (reconciledLeaseIdSet.has(req.leaseId)) {
 						return false;
 					}
-					const liveLeases = await slots.listLeases(this.repoId);
-					const target = liveLeases.find((item) => item.leaseId === req.leaseId);
-					if (!target) {
-						return false;
+					let ok: boolean;
+					try {
+						ok = await slots.reconcileLease({
+							...req,
+							expectedRepoId: this.repoId,
+							expectedFlowId: flowId,
+							expectedAttemptId: input.attemptId,
+						});
+					} catch (error) {
+						rethrowSlotError(error);
 					}
-					if (target.flowId !== flowId || target.attemptId !== input.attemptId) {
-						throw new WorkflowManagerError(
-							"identity_mismatch",
-							`attempt '${input.attemptId}' resourceLeaseId '${req.leaseId}' does not belong to (${flowId}, ${input.attemptId})`,
-						);
-					}
-					if (isProcessOrGroupAlive(target.childPid, target.childPgid, target.ownerHost)) {
-						throw new WorkflowManagerError(
-							"child_still_alive",
-							`cannot reconcile attempt '${input.attemptId}' while lease '${target.leaseId}' child ${target.childPid ?? "?"} (pgid ${target.childPgid ?? "?"}) on host '${target.ownerHost}' may still be alive`,
-						);
-					}
-					const ok = await slots.reconcileLease(req);
 					if (ok) {
 						reconciledLeaseIds.push(req.leaseId);
 						reconciledLeaseIdSet.add(req.leaseId);

@@ -631,6 +631,34 @@ export function createCommandAdapterRunner(options: CommandAdapterRunnerOptions 
 			};
 			const argv = [scriptRes.scriptPath, ...argsRes.args];
 
+			// 8b. Durably persist dispatch_possible BEFORE spawn on attempt and lease.
+			if (req.onDispatchPossible) {
+				try {
+					await req.onDispatchPossible();
+				} catch (error) {
+					return {
+						status: "needs_you",
+						code: "effect_uncertain",
+						uncertainEffect: true,
+						reason: `failed to record dispatch_possible on attempt: ${(error as Error).message}`,
+						durationMs: elapsed(),
+					};
+				}
+			}
+			if (req.lease?.markDispatchPossible) {
+				try {
+					await req.lease.markDispatchPossible();
+				} catch (error) {
+					return {
+						status: "needs_you",
+						code: "effect_uncertain",
+						uncertainEffect: true,
+						reason: `failed to record dispatch_possible on lease: ${(error as Error).message}`,
+						durationMs: elapsed(),
+					};
+				}
+			}
+
 			// 9. Spawn in isolated process group and manage full lifecycle.
 			let child: ChildProcess;
 			try {
@@ -642,7 +670,13 @@ export function createCommandAdapterRunner(options: CommandAdapterRunnerOptions 
 					stdio: ["ignore", "pipe", "pipe"],
 				});
 			} catch (error) {
-				return { status: "failed", code: "spawn_error", error: `failed to spawn command: ${(error as Error).message}`, durationMs: elapsed() };
+				return {
+					status: "needs_you",
+					code: "effect_uncertain",
+					uncertainEffect: true,
+					reason: `failed to spawn command after marking dispatch_possible: ${(error as Error).message}`,
+					durationMs: elapsed(),
+				};
 			}
 
 			const pid = child.pid;
@@ -655,21 +689,40 @@ export function createCommandAdapterRunner(options: CommandAdapterRunnerOptions 
 					});
 				});
 				return {
-					status: "failed",
-					code: "spawn_error",
-					error: spawnErr ? `failed to spawn command: ${spawnErr.message}` : "spawned process returned no PID",
+					status: "needs_you",
+					code: "effect_uncertain",
+					uncertainEffect: true,
+					reason: spawnErr
+						? `failed to spawn command after marking dispatch_possible: ${spawnErr.message}`
+						: "spawned process returned no PID after marking dispatch_possible",
 					durationMs: elapsed(),
 				};
 			}
 			const pgid = pid;
 
-			// Track markChild promise immediately while attaching all stream/exit listeners synchronously.
+			// Track lease markChild -> attempt onChildSpawned immediately while attaching listeners synchronously.
+			// Running lease.markChild first preserves the worst-case crash window as dispatch_possible without
+			// PID, while still recording onChildSpawned provenance even if lease.markChild rejects.
 			let markChildError: Error | undefined;
-			const markChildPromise: Promise<void> = req.lease
-				? req.lease.markChild(pid, pgid).catch((err: unknown) => {
-						markChildError = err instanceof Error ? err : new Error(String(err));
-					})
-				: Promise.resolve();
+			const markChildPromise: Promise<void> = (async () => {
+				let leaseErr: Error | undefined;
+				if (req.lease) {
+					try {
+						await req.lease.markChild(pid, pgid);
+					} catch (err) {
+						leaseErr = err instanceof Error ? err : new Error(String(err));
+					}
+				}
+				let attemptErr: Error | undefined;
+				if (req.onChildSpawned) {
+					try {
+						await req.onChildSpawned(pid, pgid);
+					} catch (err) {
+						attemptErr = err instanceof Error ? err : new Error(String(err));
+					}
+				}
+				markChildError = leaseErr ?? attemptErr;
+			})();
 
 			let stdoutBytes = 0;
 			let stderrBytes = 0;

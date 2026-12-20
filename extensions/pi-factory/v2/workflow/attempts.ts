@@ -11,11 +11,13 @@ import {
 	type ArtifactHandle,
 	type AttemptIdentity,
 	type AttemptRecord,
+	type AttemptSpawnState,
 	type AttemptStatus,
 	type FlowCheckpoint,
 	type NodeSpec,
 	type ReplayPolicy,
 } from "../types.ts";
+import { isProcessOrGroupAlive } from "./slots.ts";
 import {
 	MAX_REPEAT_ITERATIONS,
 	isPositiveBoundedInt,
@@ -55,6 +57,13 @@ export const REPLAY_POLICIES: readonly ReplayPolicy[] = Object.freeze([
 export const RECONCILED_SAFE_TO_RETRY_CODE = "reconciled_safe_to_retry";
 export const RECONCILED_ABORTED_SAFE_CODE = "reconciled_aborted_safe";
 export const SUPERSEDED_BY_RETRY_CODE = "superseded_by_retry";
+export const ADMISSION_STOPPED_CODE = "admission_stopped";
+
+const VALID_SPAWN_STATES = new Set<AttemptSpawnState>([
+	"reserved",
+	"dispatch_possible",
+	"child_registered",
+]);
 
 const VALID_RECONCILIATION_ACTIONS = new Set<ReconciliationAction>([
 	"mark_failed_safe_to_retry",
@@ -104,6 +113,10 @@ export function isValidAttemptStatus(value: unknown): value is AttemptStatus {
 
 export function isValidReplayPolicy(value: unknown): value is ReplayPolicy {
 	return typeof value === "string" && (REPLAY_POLICIES as readonly string[]).includes(value);
+}
+
+export function isValidAttemptSpawnState(value: unknown): value is AttemptSpawnState {
+	return typeof value === "string" && VALID_SPAWN_STATES.has(value as AttemptSpawnState);
 }
 
 export function isOpenAttemptStatus(status: AttemptStatus): boolean {
@@ -214,6 +227,9 @@ export function validateAttemptRecord(value: unknown, expected?: AttemptExpected
 	}
 	if (value.resourceName !== undefined && !isNonEmptyString(value.resourceName)) {
 		return bad("attempt resourceName must be a non-empty string when present");
+	}
+	if (value.spawnState !== undefined && !isValidAttemptSpawnState(value.spawnState)) {
+		return bad("attempt spawnState must be 'reserved' | 'dispatch_possible' | 'child_registered' when present");
 	}
 	if (value.pid !== undefined && !isPositiveBoundedInt(value.pid, Number.MAX_SAFE_INTEGER)) {
 		return bad("attempt pid must be a positive integer when present");
@@ -588,6 +604,17 @@ export function classifyNodeAttempts(input: ClassifyNodeAttemptsInput): AttemptR
 		) {
 			return { action: "aborted", attempt: latest, reason: latest.reconcileNote ?? "human reconciled as aborted safe" };
 		}
+		if (
+			latest.status === "aborted" &&
+			latest.errorCode === ADMISSION_STOPPED_CODE &&
+			latest.spawnState === "reserved" &&
+			latest.pid === undefined &&
+			latest.pgid === undefined &&
+			latest.effectUncertain !== true &&
+			!input.activeLeaseAttemptIds.has(latest.identity.attemptId)
+		) {
+			return { action: "run_new", nextAttemptNumber };
+		}
 		if (latest.status === "pending" || latest.status === "admitted" || latest.status === "running") {
 			return {
 				action: "retry",
@@ -649,6 +676,17 @@ export function classifyNodeAttempts(input: ClassifyNodeAttemptsInput): AttemptR
 	) {
 		return { action: "aborted", attempt: latest, reason: latest.reconcileNote ?? "human reconciled as aborted safe" };
 	}
+	if (
+		latest.status === "aborted" &&
+		latest.errorCode === ADMISSION_STOPPED_CODE &&
+		latest.spawnState === "reserved" &&
+		latest.pid === undefined &&
+		latest.pgid === undefined &&
+		latest.effectUncertain !== true &&
+		!input.activeLeaseAttemptIds.has(latest.identity.attemptId)
+	) {
+		return { action: "run_new", nextAttemptNumber };
+	}
 	const strictPolicy = moreRestrictiveReplayPolicy(latest.replayPolicy, input.effectiveReplayPolicy);
 	if ((latest.status === "failed" || latest.status === "aborted") && strictPolicy === "idempotent_only" && !latest.effectUncertain) {
 		return { action: "run_new", nextAttemptNumber };
@@ -707,12 +745,27 @@ export async function reconcileAttempt(
 		});
 	}
 
+	if (attempt.pid !== undefined || attempt.pgid !== undefined) {
+		if (isProcessOrGroupAlive(attempt.pid, attempt.pgid)) {
+			throw new Error(
+				`child_still_alive: cannot reconcile attempt '${input.attemptId}' while recorded child ${attempt.pid ?? "?"} (pgid ${attempt.pgid ?? "?"}) may still be alive`,
+			);
+		}
+	} else if (attempt.spawnState === "dispatch_possible" || attempt.spawnState === "child_registered") {
+		throw new Error(
+			`child_liveness_unknown: cannot reconcile attempt '${input.attemptId}' with spawnState '${attempt.spawnState}' and no confirmed child identity`,
+		);
+	}
+
 	if (attempt.resourceLeaseId) {
 		const reconciled = await slots.reconcileLease({
 			leaseId: attempt.resourceLeaseId,
 			by: "human",
 			note: input.note,
 			at: input.at,
+			...(opts?.repoId !== undefined ? { expectedRepoId: opts.repoId } : {}),
+			expectedFlowId: input.flowId,
+			expectedAttemptId: input.attemptId,
 		});
 		if (!reconciled) {
 			if (!opts?.repoId) {

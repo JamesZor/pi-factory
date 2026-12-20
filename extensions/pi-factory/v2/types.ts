@@ -540,6 +540,8 @@ export interface AttemptIdentity {
 	iteration?: number;
 }
 
+export type AttemptSpawnState = "reserved" | "dispatch_possible" | "child_registered";
+
 export interface AttemptRecord {
 	identity: AttemptIdentity;
 	adapterId?: string;
@@ -548,6 +550,8 @@ export interface AttemptRecord {
 	status: AttemptStatus;
 	resourceLeaseId?: string;
 	resourceName?: string;
+	/** Durable spawn provenance: reserved (never dispatched), dispatch_possible, or child_registered. */
+	spawnState?: AttemptSpawnState;
 	pid?: number;
 	pgid?: number;
 	startedAt?: string;

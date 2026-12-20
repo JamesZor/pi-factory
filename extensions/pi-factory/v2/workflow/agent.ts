@@ -1073,13 +1073,32 @@ export class DefaultAgentAdapterRunner implements AgentAdapterRunnerInstance {
 		const onSpawnHandler = (child: ChildProcess) => {
 			spawnedChild = child;
 			if (typeof child.pid === "number" && child.pid > 0) {
-				spawnedPid = child.pid;
-				if (req.lease) {
-					const p = req.lease.markChild(child.pid, child.pid).catch((err) => {
-						markChildError = err instanceof Error ? err : new Error(String(err));
-					});
-					markPromises.push(p);
-				}
+				const pid = child.pid;
+				spawnedPid = pid;
+				// Run lease.markChild first, and always invoke onChildSpawned even if lease registration fails
+				// (covering both unleased runs and failed lease registration).
+				const p = (async () => {
+					let leaseErr: Error | undefined;
+					if (req.lease) {
+						try {
+							await req.lease.markChild(pid, pid);
+						} catch (err) {
+							leaseErr = err instanceof Error ? err : new Error(String(err));
+						}
+					}
+					let attemptErr: Error | undefined;
+					if (req.onChildSpawned) {
+						try {
+							await req.onChildSpawned(pid, pid);
+						} catch (err) {
+							attemptErr = err instanceof Error ? err : new Error(String(err));
+						}
+					}
+					if (leaseErr ?? attemptErr) {
+						markChildError = markChildError ?? leaseErr ?? attemptErr;
+					}
+				})();
+				markPromises.push(p);
 			}
 			try {
 				this.onSpawn?.(child);
@@ -1172,6 +1191,32 @@ export class DefaultAgentAdapterRunner implements AgentAdapterRunnerInstance {
 		// Final pre-spawn abort check.
 		if (req.signal?.aborted) {
 			return failed("cancelled_before_spawn", "agent invocation aborted before spawn", elapsed());
+		}
+
+		// 14b. Durably record dispatch_possible BEFORE invoking the runner.
+		if (req.onDispatchPossible) {
+			try {
+				await req.onDispatchPossible();
+			} catch (error) {
+				return needsYou(
+					"effect_uncertain",
+					`failed to record dispatch_possible on attempt: ${errorMessage(error)}`,
+					true,
+					elapsed(),
+				);
+			}
+		}
+		if (req.lease?.markDispatchPossible) {
+			try {
+				await req.lease.markDispatchPossible();
+			} catch (error) {
+				return needsYou(
+					"effect_uncertain",
+					`failed to record dispatch_possible on lease: ${errorMessage(error)}`,
+					true,
+					elapsed(),
+				);
+			}
 		}
 
 		// 15. Invoke E6 runner strictly ONCE (no blind retries).
@@ -1273,9 +1318,6 @@ export class DefaultAgentAdapterRunner implements AgentAdapterRunnerInstance {
 			);
 		}
 		if (runnerResult.status === "aborted") {
-			if (spawnedPid === undefined && !req.signal?.aborted) {
-				return failed("cancelled_before_spawn", runnerResult.error ?? "agent aborted before spawn", elapsed());
-			}
 			return needsYou(
 				"abort_uncertain",
 				runnerResult.error ?? "agent invocation aborted after dispatch",
@@ -1298,6 +1340,15 @@ export class DefaultAgentAdapterRunner implements AgentAdapterRunnerInstance {
 			return needsYou("quota_paused", detail, false, elapsed(), runnerResult.exitCode ?? undefined);
 		}
 		if (runnerResult.status !== "ok") {
+			if (spawnedPid === undefined) {
+				return needsYou(
+					"effect_uncertain",
+					"agent runner returned error without reporting a spawned child process (child liveness cannot be confirmed)",
+					true,
+					elapsed(),
+					runnerResult.exitCode ?? undefined,
+				);
+			}
 			const detail = runnerResult.error || runnerResult.stderrTail || "agent runner failed";
 			return failed("runner_error", detail, elapsed(), {
 				exitCode: runnerResult.exitCode ?? undefined,
