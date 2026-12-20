@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "id": "mock-output-guards",
+  "label": "E5-09 Output Guard Probe Workflow",
+  "isolation": "read_research",
+  "inputs": {
+    "mode": "x-mode"
+  },
+  "outputs": {
+    "artifact": "x-small"
+  },
+  "artifacts": {
+    "x-mode": { "maxBytes": 4096, "format": "json" },
+    "x-small": { "maxBytes": 256, "format": "text" }
+  },
+  "adapters": {
+    "bad_out_cmd": {
+      "id": "bad_out_cmd",
+      "kind": "command",
+      "script": "scripts/emit-bad-output.mjs",
+      "inputs": { "mode": "x-mode" },
+      "outputs": { "artifact": "x-small" },
+      "timeoutMs": 10000,
+      "maxOutputBytes": 4096,
+      "replayPolicy": "never"
+    }
+  },
+  "limits": {
+    "maxConcurrency": 1,
+    "maxTotalExpansions": 8,
+    "maxDepth": 2,
+    "maxArtifactBytes": 4096
+  },
+  "nodes": [
+    {
+      "id": "probe",
+      "kind": "gate",
+      "via": "cmd",
+      "adapter": "bad_out_cmd",
+      "inputs": { "mode": "x-mode" },
+      "outputs": { "artifact": "x-small" }
+    }
+  ],
+  "edges": [
+    ["$in.mode", "probe.mode"],
+    ["probe.artifact", "$out.artifact"]
+  ]
+}

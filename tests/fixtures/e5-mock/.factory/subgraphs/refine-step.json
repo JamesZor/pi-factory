@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "id": "refine-step",
+  "label": "Bounded Repeat Refinement Step",
+  "inputs": {
+    "draft": "x-draft"
+  },
+  "outputs": {
+    "draft": "x-draft",
+    "verdict": "VerdictRef"
+  },
+  "artifacts": {
+    "x-draft": { "maxBytes": 16384, "format": "json" }
+  },
+  "adapters": {
+    "refine_cmd": {
+      "id": "refine_cmd",
+      "kind": "command",
+      "script": "scripts/refine.mjs",
+      "inputs": { "draft": "x-draft" },
+      "outputs": { "draft": "x-draft", "verdict": "VerdictRef" },
+      "timeoutMs": 10000,
+      "maxOutputBytes": 16384,
+      "rejectExitCodes": [10],
+      "replayPolicy": "never"
+    }
+  },
+  "nodes": [
+    {
+      "id": "refine",
+      "kind": "gate",
+      "via": "cmd",
+      "adapter": "refine_cmd",
+      "inputs": { "draft": "x-draft" },
+      "outputs": { "draft": "x-draft", "verdict": "VerdictRef" }
+    }
+  ],
+  "edges": [
+    ["$in.draft", "refine.draft"],
+    ["refine.draft", "$out.draft"],
+    ["refine.verdict", "$out.verdict"]
+  ]
+}

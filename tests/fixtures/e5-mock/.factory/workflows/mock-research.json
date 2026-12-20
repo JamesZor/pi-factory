@@ -1,0 +1,204 @@
+{
+  "version": 1,
+  "id": "mock-research",
+  "label": "E5-09 Symmetric Mock Research Workflow",
+  "isolation": "read_research",
+  "inputs": {
+    "brief": "x-brief"
+  },
+  "outputs": {
+    "report": "x-report"
+  },
+  "artifacts": {
+    "x-brief": { "maxBytes": 16384, "format": "json" },
+    "x-proposal": { "maxBytes": 16384, "format": "json" },
+    "x-report": { "maxBytes": 32768, "format": "json" }
+  },
+  "adapters": {
+    "proposer_a": {
+      "id": "proposer_a",
+      "kind": "agent",
+      "role": "researcher_a",
+      "prompt": "prompts/propose.md",
+      "inputs": { "brief": "x-brief" },
+      "outputs": { "proposal": "x-proposal" },
+      "timeoutMs": 15000,
+      "maxPromptBytes": 8192,
+      "maxOutputBytes": 16384,
+      "readOnly": true,
+      "replayPolicy": "never"
+    },
+    "proposer_b": {
+      "id": "proposer_b",
+      "kind": "agent",
+      "role": "researcher_b",
+      "prompt": "prompts/propose.md",
+      "inputs": { "brief": "x-brief" },
+      "outputs": { "proposal": "x-proposal" },
+      "timeoutMs": 15000,
+      "maxPromptBytes": 8192,
+      "maxOutputBytes": 16384,
+      "readOnly": true,
+      "replayPolicy": "never"
+    },
+    "smoke_a_cmd": {
+      "id": "smoke_a_cmd",
+      "kind": "command",
+      "script": "scripts/smoke.mjs",
+      "args": ["a"],
+      "inputs": { "brief": "x-brief", "proposal": "x-proposal" },
+      "outputs": { "verdict": "VerdictRef" },
+      "timeoutMs": 10000,
+      "maxOutputBytes": 16384,
+      "rejectExitCodes": [10],
+      "replayPolicy": "never"
+    },
+    "smoke_b_cmd": {
+      "id": "smoke_b_cmd",
+      "kind": "command",
+      "script": "scripts/smoke.mjs",
+      "args": ["b"],
+      "inputs": { "brief": "x-brief", "proposal": "x-proposal" },
+      "outputs": { "verdict": "VerdictRef" },
+      "timeoutMs": 10000,
+      "maxOutputBytes": 16384,
+      "rejectExitCodes": [10],
+      "replayPolicy": "never"
+    },
+    "verify_a_cmd": {
+      "id": "verify_a_cmd",
+      "kind": "command",
+      "script": "scripts/verify.mjs",
+      "args": ["a"],
+      "inputs": { "brief": "x-brief", "proposal": "x-proposal", "verdict": "VerdictRef" },
+      "outputs": { "verdict": "VerdictRef" },
+      "resource": "verifier",
+      "timeoutMs": 20000,
+      "maxOutputBytes": 16384,
+      "replayPolicy": "never"
+    },
+    "verify_b_cmd": {
+      "id": "verify_b_cmd",
+      "kind": "command",
+      "script": "scripts/verify.mjs",
+      "args": ["b"],
+      "inputs": { "brief": "x-brief", "proposal": "x-proposal", "verdict": "VerdictRef" },
+      "outputs": { "verdict": "VerdictRef" },
+      "resource": "verifier",
+      "timeoutMs": 20000,
+      "maxOutputBytes": 16384,
+      "replayPolicy": "never"
+    },
+    "report_cmd": {
+      "id": "report_cmd",
+      "kind": "command",
+      "script": "scripts/report.mjs",
+      "inputs": {
+        "proposal_a": "x-proposal",
+        "proposal_b": "x-proposal",
+        "smoke_a": "VerdictRef",
+        "verify_a": "VerdictRef",
+        "smoke_b": "VerdictRef",
+        "verify_b": "VerdictRef"
+      },
+      "outputs": { "report": "x-report" },
+      "timeoutMs": 10000,
+      "maxOutputBytes": 32768,
+      "replayPolicy": "never"
+    }
+  },
+  "limits": {
+    "maxConcurrency": 2,
+    "maxTotalExpansions": 32,
+    "maxDepth": 4,
+    "maxArtifactBytes": 32768
+  },
+  "nodes": [
+    {
+      "id": "propose_a",
+      "kind": "agent",
+      "impl": "adapter",
+      "readOnly": true,
+      "adapter": "proposer_a",
+      "inputs": { "brief": "x-brief" },
+      "outputs": { "proposal": "x-proposal" }
+    },
+    {
+      "id": "propose_b",
+      "kind": "agent",
+      "impl": "adapter",
+      "readOnly": true,
+      "adapter": "proposer_b",
+      "inputs": { "brief": "x-brief" },
+      "outputs": { "proposal": "x-proposal" }
+    },
+    {
+      "id": "smoke_a",
+      "kind": "gate",
+      "via": "cmd",
+      "adapter": "smoke_a_cmd",
+      "inputs": { "brief": "x-brief", "proposal": "x-proposal" },
+      "outputs": { "verdict": "VerdictRef" }
+    },
+    {
+      "id": "smoke_b",
+      "kind": "gate",
+      "via": "cmd",
+      "adapter": "smoke_b_cmd",
+      "inputs": { "brief": "x-brief", "proposal": "x-proposal" },
+      "outputs": { "verdict": "VerdictRef" }
+    },
+    {
+      "id": "verify_a",
+      "kind": "gate",
+      "via": "cmd",
+      "adapter": "verify_a_cmd",
+      "inputs": { "brief": "x-brief", "proposal": "x-proposal", "verdict": "VerdictRef" },
+      "outputs": { "verdict": "VerdictRef" }
+    },
+    {
+      "id": "verify_b",
+      "kind": "gate",
+      "via": "cmd",
+      "adapter": "verify_b_cmd",
+      "inputs": { "brief": "x-brief", "proposal": "x-proposal", "verdict": "VerdictRef" },
+      "outputs": { "verdict": "VerdictRef" }
+    },
+    {
+      "id": "report",
+      "kind": "gate",
+      "via": "cmd",
+      "adapter": "report_cmd",
+      "inputs": {
+        "proposal_a": "x-proposal",
+        "proposal_b": "x-proposal",
+        "smoke_a": "VerdictRef",
+        "verify_a": "VerdictRef",
+        "smoke_b": "VerdictRef",
+        "verify_b": "VerdictRef"
+      },
+      "outputs": { "report": "x-report" }
+    }
+  ],
+  "edges": [
+    ["$in.brief", "propose_a.brief"],
+    ["$in.brief", "propose_b.brief"],
+    ["$in.brief", "smoke_a.brief"],
+    ["propose_a.proposal", "smoke_a.proposal"],
+    ["$in.brief", "smoke_b.brief"],
+    ["propose_b.proposal", "smoke_b.proposal"],
+    ["$in.brief", "verify_a.brief"],
+    ["propose_a.proposal", "verify_a.proposal"],
+    ["smoke_a.verdict", "verify_a.verdict", { "when": "verdict_pass" }],
+    ["$in.brief", "verify_b.brief"],
+    ["propose_b.proposal", "verify_b.proposal"],
+    ["smoke_b.verdict", "verify_b.verdict", { "when": "verdict_pass" }],
+    ["propose_a.proposal", "report.proposal_a"],
+    ["propose_b.proposal", "report.proposal_b"],
+    ["smoke_a.verdict", "report.smoke_a"],
+    ["smoke_b.verdict", "report.smoke_b"],
+    ["verify_a.verdict", "report.verify_a", { "onSkipped": "pass_outcome" }],
+    ["verify_b.verdict", "report.verify_b", { "onSkipped": "pass_outcome" }],
+    ["report.report", "$out.report"]
+  ]
+}

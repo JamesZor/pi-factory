@@ -1,0 +1,44 @@
+{
+  "version": 1,
+  "id": "mock-repeat",
+  "label": "E5-09 Bounded Repeat Workflow",
+  "isolation": "read_research",
+  "inputs": {
+    "seed": "x-draft"
+  },
+  "outputs": {
+    "finalDraft": "x-draft",
+    "finalVerdict": "VerdictRef"
+  },
+  "artifacts": {
+    "x-draft": { "maxBytes": 16384, "format": "json" }
+  },
+  "limits": {
+    "maxConcurrency": 1,
+    "maxTotalExpansions": 16,
+    "maxDepth": 4,
+    "maxArtifactBytes": 16384
+  },
+  "nodes": [
+    {
+      "id": "refine_loop",
+      "kind": "loop",
+      "over": "repeat",
+      "subgraph": "refine-step",
+      "inputs": { "seed": "x-draft" },
+      "outputs": { "finalDraft": "x-draft", "finalVerdict": "VerdictRef" },
+      "repeat": {
+        "maxIterations": 4,
+        "untilVerdict": "verdict",
+        "carry": { "draft": "draft" },
+        "initialInputs": { "seed": "draft" },
+        "finalOutputs": { "draft": "finalDraft", "verdict": "finalVerdict" }
+      }
+    }
+  ],
+  "edges": [
+    ["$in.seed", "refine_loop.seed"],
+    ["refine_loop.finalDraft", "$out.finalDraft"],
+    ["refine_loop.finalVerdict", "$out.finalVerdict"]
+  ]
+}
