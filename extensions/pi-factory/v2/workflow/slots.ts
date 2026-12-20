@@ -188,6 +188,37 @@ function signalZeroStatus(targetPid: number): "alive" | "dead" | "unknown" {
 	}
 }
 
+export type ProcessLivenessStatus = "alive" | "dead" | "unknown";
+
+/**
+ * Probes whether a child process or its process group is alive, confirmed dead (ESRCH),
+ * or unknown (remote host, EPERM, unexpected error, or no PID/PGID recorded).
+ * Strictly read-only; never infers exit from missing identity.
+ */
+export function probeProcessOrGroupLiveness(
+	pid?: number,
+	pgid?: number,
+	ownerHost?: string,
+	currentHost: string = hostname(),
+): ProcessLivenessStatus {
+	if (ownerHost !== undefined && ownerHost !== currentHost) return "unknown";
+	const hasPgid = isValidPid(pgid);
+	const hasPid = isValidPid(pid);
+	if (!hasPgid && !hasPid) return "unknown";
+	let sawUnknown = false;
+	if (hasPgid) {
+		const grp = signalZeroStatus(-pgid);
+		if (grp === "alive") return "alive";
+		if (grp === "unknown") sawUnknown = true;
+	}
+	if (hasPid) {
+		const proc = signalZeroStatus(pid);
+		if (proc === "alive") return "alive";
+		if (proc === "unknown") sawUnknown = true;
+	}
+	return sawUnknown ? "unknown" : "dead";
+}
+
 /**
  * Checks whether a child process or its process group may still be alive.
  * Fails closed (`true`) when owned by a different host, when either PID or PGID responds

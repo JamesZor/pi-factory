@@ -594,6 +594,8 @@ export interface WorkflowCheckpointMeta {
 	policySha256?: string;
 	/** Digest of the `ApprovalReceipt` that authorized this run (never trust authority on its own). */
 	receiptDigest?: string;
+	/** Verified flow-bound input artifact handles keyed by declared workflow input port. Never stores raw source paths or content. */
+	inputs?: Record<string, ArtifactHandle>;
 	inputHashes?: Record<string, string>;
 	maxConcurrency?: number;
 	attempts?: Record<string, AttemptRecord>;

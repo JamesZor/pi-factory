@@ -1486,3 +1486,187 @@ export class FileArtifactStore implements ArtifactStore {
 export function createFileArtifactStore(options: FileArtifactStoreOptions): FileArtifactStore {
 	return new FileArtifactStore(options);
 }
+
+export interface ReadBoundedExternalFileOptions {
+	/** Operator-supplied local file path (absolute or relative without '..' traversal). */
+	filePath: string;
+	/** Maximum allowed regular file size in bytes (bounded by MAX_ARTIFACT_BYTES_LIMIT). */
+	maxBytes: number;
+	/** Optional port label for diagnostics; raw file path and contents are omitted from messages. */
+	port?: string;
+	/** Optional forbidden absolute roots (e.g. stateDir, receiptsDir, policyPath, git metadata). */
+	forbiddenRoots?: readonly string[];
+	/** Base directory for relative paths (defaults to process.cwd()). */
+	cwd?: string;
+}
+
+/**
+ * Safely reads a bounded regular external file (for operator `--input port=file` ingestion).
+ * Rejects traversal (`..`), control chars, backslashes, symlinks in any walked directory
+ * component or leaf, FIFOs/sockets/devices/directories (using `O_NONBLOCK` to avoid FIFO hangs),
+ * hardlinks (`nlink !== 1`), `.git` segments, forbidden roots, and oversized files.
+ */
+export function readBoundedExternalFile(
+	options: ReadBoundedExternalFileOptions,
+): { ok: true; bytes: Uint8Array; total: number; sha256: string } | ArtifactValidationError {
+	const port = options.port;
+	const unsupported = checkConfinementPlatformSupport(port);
+	if (unsupported) return unsupported;
+
+	if (!isPositiveBoundedInt(options.maxBytes, MAX_ARTIFACT_BYTES_LIMIT)) {
+		return fail("size_exceeded", `maxBytes must be an integer in [1, ${MAX_ARTIFACT_BYTES_LIMIT}]`, port);
+	}
+	const raw = options.filePath;
+	if (typeof raw !== "string" || raw.length === 0) {
+		return fail("path_escape", "input file path must be a non-empty string", port);
+	}
+	if (CONTROL_CHAR_PATTERN.test(raw)) {
+		return fail("path_escape", "input file path must not contain control characters", port);
+	}
+	if (raw.includes("\\")) {
+		return fail("path_escape", "input file path must use POSIX '/' separators only", port);
+	}
+	if (raw.endsWith("/") || WINDOWS_DRIVE_PATTERN.test(raw)) {
+		return fail("path_escape", "input file path must refer to a regular file", port);
+	}
+
+	const isAbs = path.isAbsolute(raw);
+	const rawSegments = (isAbs ? raw.slice(1) : raw).split("/");
+	const walkSegments: string[] = [];
+	for (const seg of rawSegments) {
+		if (seg === ".") continue;
+		if (seg.length === 0) {
+			return fail("path_escape", "input file path must not contain empty segments", port);
+		}
+		if (seg === "..") {
+			return fail("path_escape", "input file path must not contain '..' traversal segments", port);
+		}
+		if (seg.toLowerCase() === ".git") {
+			return fail("path_escape", "input file path must not reference '.git'", port);
+		}
+		walkSegments.push(seg);
+	}
+	if (walkSegments.length === 0) {
+		return fail("not_regular_file", "input file path must refer to a regular file", port);
+	}
+
+	let startDir: string;
+	if (isAbs) {
+		startDir = "/";
+	} else {
+		const cwdBase = path.resolve(options.cwd ?? process.cwd());
+		const cwdCheck = checkBaseDir(cwdBase, false);
+		if (!cwdCheck.ok) return fail(cwdCheck.code === "missing_output" ? "missing_output" : cwdCheck.code, "base working directory unavailable for relative input path", port);
+		startDir = cwdCheck.realDir;
+	}
+
+	let current = startDir;
+	let expectedReal = startDir;
+	for (let i = 0; i < walkSegments.length - 1; i++) {
+		const seg = walkSegments[i]!;
+		current = path.join(current, seg);
+		expectedReal = path.join(expectedReal, seg);
+		let st: fs.Stats | undefined;
+		try {
+			st = fs.lstatSync(current, { throwIfNoEntry: false });
+		} catch (error) {
+			return fail("io_error", `failed to inspect input path component: ${errorMessage(error)}`, port);
+		}
+		if (!st) return fail("missing_output", "input file does not exist", port);
+		if (st.isSymbolicLink()) return fail("symlink", "input file path contains a symlinked directory", port);
+		if (!st.isDirectory()) return fail("not_regular_file", "input file path component is not a directory", port);
+		const dirFdRes = openConfinedDirFd(current, st.dev, st.ino, expectedReal, "missing_output", "input directory", port);
+		if (!dirFdRes.ok) return dirFdRes;
+		fs.closeSync(dirFdRes.fd);
+	}
+
+	const leaf = walkSegments[walkSegments.length - 1]!;
+	const filePath = path.join(current, leaf);
+	const expectedFileReal = path.join(expectedReal, leaf);
+	let lst: fs.Stats | undefined;
+	try {
+		lst = fs.lstatSync(filePath, { throwIfNoEntry: false });
+	} catch (error) {
+		return fail("io_error", `failed to inspect input file: ${errorMessage(error)}`, port);
+	}
+	if (!lst) return fail("missing_output", "input file does not exist", port);
+	if (lst.isSymbolicLink()) return fail("symlink", "input file must not be a symlink", port);
+	if (!lst.isFile()) return fail("not_regular_file", "input file must be a regular file", port);
+
+	let fd: number;
+	try {
+		fd = fs.openSync(filePath, OPEN_READ_FLAGS);
+	} catch (error) {
+		const code = errnoCode(error);
+		if (code === "ELOOP") return fail("symlink", "input file must not be a symlink", port);
+		if (code === "ENOENT") return fail("missing_output", "input file does not exist", port);
+		if (code === "EISDIR" || code === "ENXIO") return fail("not_regular_file", "input file must be a regular file", port);
+		return fail("io_error", `failed to open input file: ${errorMessage(error)}`, port);
+	}
+
+	try {
+		const fst = fs.fstatSync(fd);
+		if (!fst.isFile()) {
+			return fail("not_regular_file", "input file must be a regular file", port);
+		}
+		if (fst.dev !== lst.dev || fst.ino !== lst.ino) {
+			return fail("not_regular_file", "input file changed while opening", port);
+		}
+		if (fst.nlink !== 1) {
+			return fail("not_regular_file", `hard-linked input file rejected (nlink=${fst.nlink})`, port);
+		}
+		const fdPathRes = readFdPath(fd, port);
+		if (!fdPathRes.ok) return fdPathRes;
+		if (fdPathRes.fdPath !== expectedFileReal) {
+			return fail("path_escape", "opened input file descriptor resolved to an unexpected path", port);
+		}
+		if (fdPathRes.fdPath.split("/").some((seg) => seg.toLowerCase() === ".git")) {
+			return fail("path_escape", "input file must not reside inside '.git'", port);
+		}
+		if (options.forbiddenRoots && options.forbiddenRoots.length > 0) {
+			for (const root of options.forbiddenRoots) {
+				const canonRoot = resolveCanonicalPath(root);
+				const rootTarget = canonRoot.ok ? canonRoot.canonical : path.resolve(root);
+				if (pathsOverlap(fdPathRes.fdPath, rootTarget) || pathsOverlap(fdPathRes.fdPath, path.resolve(root))) {
+					return fail("path_escape", "input file must not reside inside a private or forbidden directory", port);
+				}
+			}
+		}
+		const read = readBoundedFd(fd, fst.size, options.maxBytes, true, port);
+		if (!read.ok) return read;
+		return { ok: true, bytes: read.bytes!, total: read.total, sha256: read.sha256 };
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+
+/**
+ * Validates raw artifact bytes against declared kind, size limit, optional format
+ * (`json` / `text` / `binary`), and strict `VerdictRef` schema without touching disk.
+ */
+export function validateArtifactPayload(input: {
+	bytes: Uint8Array;
+	kind: ArtifactKind;
+	artifactTypes?: Readonly<Record<string, ArtifactTypeSpec>>;
+	defaultMaxBytes: number;
+	port?: string;
+}): { ok: true; verdict?: VerdictRef } | ArtifactValidationError {
+	if (!isValidArtifactKind(input.kind)) {
+		return fail("bad_kind", `invalid artifact kind '${String(input.kind)}'`, input.port);
+	}
+	const resolved = resolveTypeSpec(input.kind, input.artifactTypes, input.defaultMaxBytes, MAX_ARTIFACT_BYTES_LIMIT, input.port);
+	if (!resolved.ok) return resolved;
+	if (input.bytes.byteLength > resolved.maxBytes) {
+		return fail("size_exceeded", `artifact size ${input.bytes.byteLength} exceeds limit ${resolved.maxBytes}`, input.port);
+	}
+	if (input.kind === "VerdictRef") {
+		const vRes = parseAndValidateVerdict(input.bytes, input.port);
+		if (!vRes.ok) return vRes;
+		return { ok: true, verdict: vRes.verdict };
+	}
+	if (resolved.format !== undefined && resolved.format !== "binary") {
+		const fmtErr = validateArtifactFormat(input.bytes, resolved.format, input.port);
+		if (fmtErr) return fmtErr;
+	}
+	return { ok: true };
+}

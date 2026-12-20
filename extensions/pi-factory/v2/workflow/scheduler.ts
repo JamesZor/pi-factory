@@ -503,6 +503,8 @@ export interface CreateWorkflowCheckpointInput {
 	flowId: string;
 	bundle: ExecutionBundle;
 	receiptDigest: string;
+	/** Optional verified flow-bound input handles persisted for resume by flow ID alone. */
+	inputs?: Readonly<Record<string, ArtifactHandle>>;
 	inputHashes: Readonly<Record<string, string>>;
 	maxConcurrency: number;
 	now?: string;
@@ -528,6 +530,7 @@ export function createWorkflowCheckpoint(input: CreateWorkflowCheckpointInput): 
 			bundleSha256: input.bundle.manifest.bundleSha256,
 			policySha256: input.bundle.manifest.policySha256,
 			receiptDigest: input.receiptDigest,
+			...(input.inputs !== undefined ? { inputs: jsonClone(input.inputs) } : {}),
 			inputHashes: jsonClone(input.inputHashes),
 			maxConcurrency: input.maxConcurrency,
 			attempts: {},
@@ -1019,6 +1022,7 @@ export class WorkflowScheduler {
 				bundleSha256: manifest.bundleSha256,
 				policySha256: manifest.policySha256,
 				receiptDigest: input.receiptDigest,
+				inputs: jsonClone(inputs),
 				inputHashes: jsonClone(expectedInputHashes),
 				maxConcurrency: scope.effectiveMaxConcurrency,
 				attempts: {},

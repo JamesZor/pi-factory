@@ -188,6 +188,8 @@ export interface AttemptExpectedBinding {
 	receiptDigest?: string;
 	/** When supplied, strictly requires `identity.attemptId === recordKey` (prevents key-swap forgery). */
 	recordKey?: string;
+	/** When true, strictly requires `identity.attemptId === createAttemptId(flowId, nodeKey, attemptNumber, inputDigest)`. */
+	verifyDeterministicId?: boolean;
 }
 
 export type AttemptValidationResult =
@@ -282,6 +284,15 @@ export function validateAttemptRecord(value: unknown, expected?: AttemptExpected
 			}
 			if (identity.receiptDigest !== expected.receiptDigest) {
 				return bad(`attempt '${identity.attemptId}' receiptDigest mismatch`, "identity_mismatch");
+			}
+		}
+		if (expected.verifyDeterministicId === true) {
+			const expectedId = createAttemptId(identity.flowId, identity.nodeKey, identity.attemptNumber, identity.inputDigest);
+			if (identity.attemptId !== expectedId) {
+				return bad(
+					`attempt '${identity.attemptId}' does not match deterministic identity for (${identity.flowId}, ${identity.nodeKey}, ${identity.attemptNumber}, inputDigest)`,
+					"identity_mismatch",
+				);
 			}
 		}
 	}
