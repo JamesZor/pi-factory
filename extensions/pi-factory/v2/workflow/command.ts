@@ -97,6 +97,7 @@ import {
 	type ExecutionBundle,
 } from "./contracts.ts";
 import { verifyAdapterInputOutcomes, type SanitizedInputOutcome } from "./attempts.ts";
+import { verifyDispatchedAdapterInputOutcomes } from "./scheduler.ts";
 import { isPathInside } from "./policy.ts";
 import { isProcessOrGroupAlive } from "./slots.ts";
 
@@ -560,10 +561,29 @@ export function createCommandAdapterRunner(options: CommandAdapterRunnerOptions 
 				return { status: "failed", code: scriptRes.code, error: scriptRes.message, durationMs: elapsed() };
 			}
 
-			// 4. Validate and prepare private, disjoint attemptDir.
+			// 4. Verify scheduler-issued dispatch binding BEFORE touching attemptDir, staging, or spawn.
+			const requestedAttemptDir = req.attemptDir;
+			const dispatchRes = verifyDispatchedAdapterInputOutcomes({
+				identity: req.identity,
+				adapterKind: "command",
+				adapterId: adapter.adapterId,
+				bundle: req.bundle,
+				artifacts: req.artifacts,
+				attemptDir: requestedAttemptDir,
+				inputs: req.inputs,
+				inputOutcomes: req.inputOutcomes,
+			});
+			if (!dispatchRes.ok) {
+				return { status: "failed", code: dispatchRes.code, error: dispatchRes.message, durationMs: elapsed() };
+			}
+			const verifiedIdentity = dispatchRes.identity;
+			const verifiedInputs = dispatchRes.inputs;
+			const verifiedInputOutcomes = dispatchRes.inputOutcomes;
+
+			// 5. Validate and prepare private, disjoint attemptDir.
 			let dirRes: ReturnType<typeof ensureAttemptDirTree>;
 			try {
-				dirRes = ensureAttemptDirTree(req.attemptDir, req.artifacts.rootDir, req.bundle.snapshotDir);
+				dirRes = ensureAttemptDirTree(requestedAttemptDir, req.artifacts.rootDir, req.bundle.snapshotDir);
 			} catch (error) {
 				return { status: "failed", code: "io_error", error: `failed to prepare attemptDir: ${(error as Error).message}`, durationMs: elapsed() };
 			}
@@ -572,7 +592,7 @@ export function createCommandAdapterRunner(options: CommandAdapterRunnerOptions 
 			}
 			const { attemptDir, outDir, tmpDir } = dirRes;
 
-			// 5. Verify optional BranchInputOutcome entries before staging ONLY genuinely present inputs.
+			// 6. Verify optional BranchInputOutcome entries before staging ONLY genuinely present inputs.
 			const artifactTypes = resolveArtifactTypesForAdapter(req.bundle, adapter.adapterId);
 			const inputMaxBytes = Math.min(
 				req.bundle.manifest.effectiveLimits.maxArtifactBytes ?? DEFAULT_MAX_ARTIFACT_BYTES,
@@ -583,12 +603,12 @@ export function createCommandAdapterRunner(options: CommandAdapterRunnerOptions 
 			const outcomesRes = await verifyAdapterInputOutcomes({
 				bundle: req.bundle,
 				artifacts: req.artifacts,
-				flowId: req.identity.flowId,
-				nodeKey: req.identity.nodeKey,
+				flowId: verifiedIdentity.flowId,
+				nodeKey: verifiedIdentity.nodeKey,
 				adapterId: adapter.adapterId,
 				adapterKind: "command",
-				inputs: req.inputs,
-				inputOutcomes: req.inputOutcomes,
+				inputs: verifiedInputs,
+				inputOutcomes: verifiedInputOutcomes,
 				declaredInputs,
 				artifactTypes,
 				defaultMaxBytes: inputMaxBytes,
@@ -598,7 +618,7 @@ export function createCommandAdapterRunner(options: CommandAdapterRunnerOptions 
 			}
 			const stagedRes = await req.artifacts.stageAttemptInputs({
 				attemptDir,
-				inputs: req.inputs,
+				inputs: verifiedInputs,
 				declaredInputs: outcomesRes.presentDeclaredInputs,
 				artifactTypes,
 				defaultMaxBytes: inputMaxBytes,
@@ -607,13 +627,13 @@ export function createCommandAdapterRunner(options: CommandAdapterRunnerOptions 
 				return { status: "failed", code: stagedRes.code, error: stagedRes.message, durationMs: elapsed() };
 			}
 
-			// 6. Write private input-manifest.json.
+			// 7. Write private input-manifest.json.
 			const inputManifestPath = path.join(attemptDir, INPUT_MANIFEST_NAME);
 			const outputManifestPath = path.join(outDir, OUTPUT_MANIFEST_NAME);
 			const inputDir = path.join(attemptDir, INPUTS_SUBDIR);
 			const manifestInputs: CommandInputManifest["inputs"] = {};
 			for (const [port, stagedPath] of Object.entries(stagedRes.stagedPaths)) {
-				const handle = req.inputs[port];
+				const handle = verifiedInputs[port];
 				manifestInputs[port] = {
 					path: stagedPath,
 					relPath: `${INPUTS_SUBDIR}/${path.basename(stagedPath)}`,
@@ -624,11 +644,11 @@ export function createCommandAdapterRunner(options: CommandAdapterRunnerOptions 
 			}
 			const inputManifest: CommandInputManifest = {
 				v: 1,
-				flowId: req.identity.flowId,
-				nodeKey: req.identity.nodeKey,
-				attemptId: req.identity.attemptId,
-				attemptNumber: req.identity.attemptNumber,
-				...(req.identity.iteration !== undefined ? { iteration: req.identity.iteration } : {}),
+				flowId: verifiedIdentity.flowId,
+				nodeKey: verifiedIdentity.nodeKey,
+				attemptId: verifiedIdentity.attemptId,
+				attemptNumber: verifiedIdentity.attemptNumber,
+				...(verifiedIdentity.iteration !== undefined ? { iteration: verifiedIdentity.iteration } : {}),
 				adapterId: adapter.adapterId,
 				inputs: manifestInputs,
 				...(outcomesRes.inputOutcomes !== undefined ? { inputOutcomes: outcomesRes.inputOutcomes } : {}),
@@ -643,12 +663,12 @@ export function createCommandAdapterRunner(options: CommandAdapterRunnerOptions 
 				return { status: "failed", code: "io_error", error: `failed to write input manifest: ${(error as Error).message}`, durationMs: elapsed() };
 			}
 
-			// 7. Final cancellation check immediately before spawn.
+			// 8. Final cancellation check immediately before spawn.
 			if (req.signal?.aborted) {
 				return { status: "failed", code: "cancelled", error: "aborted before spawn", durationMs: elapsed() };
 			}
 
-			// 8. Build minimal scrubbed environment and explicit literal argv (no shell expansion).
+			// 9. Build minimal scrubbed environment and explicit literal argv (no shell expansion).
 			const minimalEnv: NodeJS.ProcessEnv = {
 				PATH: basePath,
 				HOME: tmpDir,
@@ -656,9 +676,9 @@ export function createCommandAdapterRunner(options: CommandAdapterRunnerOptions 
 				LANG: "C.UTF-8",
 				LC_ALL: "C.UTF-8",
 				PI_FACTORY_CHILD: "1",
-				PI_FACTORY_FLOW_ID: req.identity.flowId,
-				PI_FACTORY_NODE_KEY: req.identity.nodeKey,
-				PI_FACTORY_ATTEMPT_ID: req.identity.attemptId,
+				PI_FACTORY_FLOW_ID: verifiedIdentity.flowId,
+				PI_FACTORY_NODE_KEY: verifiedIdentity.nodeKey,
+				PI_FACTORY_ATTEMPT_ID: verifiedIdentity.attemptId,
 				PI_FACTORY_ATTEMPT_DIR: attemptDir,
 				PI_FACTORY_INPUT_DIR: inputDir,
 				PI_FACTORY_INPUT_MANIFEST: inputManifestPath,

@@ -522,8 +522,9 @@ export interface CommandRunRequest {
 	/** Genuinely present staged input handles ONLY (skipped ports are omitted). */
 	inputs: Readonly<Record<string, ArtifactHandle>>;
 	/**
-	 * Optional scheduler-certified per-port branch outcomes (including explicit skipped inputs
-	 * for incoming edges declaring `onSkipped: "pass_outcome"`).
+	 * Optional per-port branch outcomes (including explicit skipped inputs for incoming edges
+	 * declaring `onSkipped: "pass_outcome"`). Adapter runners require an active scheduler-issued
+	 * dispatch binding matching the exact identity, inputs, and outcomes before staging or spawn.
 	 */
 	inputOutcomes?: Readonly<Record<string, BranchInputOutcome>>;
 	lease?: ResourceSlotLease;
@@ -543,8 +544,9 @@ export interface AgentRunRequest {
 	/** Genuinely present staged input handles ONLY (skipped ports are omitted). */
 	inputs: Readonly<Record<string, ArtifactHandle>>;
 	/**
-	 * Optional scheduler-certified per-port branch outcomes (including explicit skipped inputs
-	 * for incoming edges declaring `onSkipped: "pass_outcome"`).
+	 * Optional per-port branch outcomes (including explicit skipped inputs for incoming edges
+	 * declaring `onSkipped: "pass_outcome"`). Adapter runners require an active scheduler-issued
+	 * dispatch binding matching the exact identity, inputs, and outcomes before staging or spawn.
 	 */
 	inputOutcomes?: Readonly<Record<string, BranchInputOutcome>>;
 	lease?: ResourceSlotLease;

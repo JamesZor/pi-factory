@@ -51,6 +51,7 @@ import { RunnerRegistry, RunnerRegistryError, reservedNamespaceOf, sanitizeDiagn
 import type { RegisteredRunner, RunnerResult } from "../../types.ts";
 import { canonicalJson, type ArtifactFormat, type ArtifactTypeSpec, type SubGraphSpec } from "../types.ts";
 import { verifyAdapterInputOutcomes, type SanitizedInputOutcome } from "./attempts.ts";
+import { verifyDispatchedAdapterInputOutcomes } from "./scheduler.ts";
 import { verifySnapshotDir } from "./bundle.ts";
 import {
 	MAX_ARTIFACT_BYTES_LIMIT,
@@ -1034,9 +1035,28 @@ export class DefaultAgentAdapterRunner implements AgentAdapterRunnerInstance {
 		}
 		const effectiveModel = modelCheck.effectiveModel;
 
+		// 6b. Verify scheduler-issued dispatch binding BEFORE touching attemptDir, staging, or spawn.
+		const requestedAttemptDir = req.attemptDir;
+		const dispatchRes = verifyDispatchedAdapterInputOutcomes({
+			identity: req.identity,
+			adapterKind: "agent",
+			adapterId: fresh.adapterId,
+			bundle: req.bundle,
+			artifacts: req.artifacts,
+			attemptDir: requestedAttemptDir,
+			inputs: req.inputs,
+			inputOutcomes: req.inputOutcomes,
+		});
+		if (!dispatchRes.ok) {
+			return failed(dispatchRes.code, dispatchRes.message, elapsed());
+		}
+		const verifiedIdentity = dispatchRes.identity;
+		const verifiedInputs = dispatchRes.inputs;
+		const verifiedInputOutcomes = dispatchRes.inputOutcomes;
+
 		// 7. Verify attemptDir is private and disjoint from store/snapshot/repo.
 		const forbiddenAttemptRoots = [req.artifacts.rootDir, req.bundle.snapshotDir, ...(this.repoRoot ? [this.repoRoot] : [])];
-		const dirRes = preparePrivateAttemptDir(req.attemptDir, forbiddenAttemptRoots);
+		const dirRes = preparePrivateAttemptDir(requestedAttemptDir, forbiddenAttemptRoots);
 		if (!dirRes.ok) {
 			return failed(dirRes.code, dirRes.message, elapsed());
 		}
@@ -1178,12 +1198,12 @@ export class DefaultAgentAdapterRunner implements AgentAdapterRunnerInstance {
 		const outcomesRes = await verifyAdapterInputOutcomes({
 			bundle: req.bundle,
 			artifacts: req.artifacts,
-			flowId: req.identity.flowId,
-			nodeKey: req.identity.nodeKey,
+			flowId: verifiedIdentity.flowId,
+			nodeKey: verifiedIdentity.nodeKey,
 			adapterId: fresh.adapterId,
 			adapterKind: "agent",
-			inputs: req.inputs,
-			inputOutcomes: req.inputOutcomes,
+			inputs: verifiedInputs,
+			inputOutcomes: verifiedInputOutcomes,
 			declaredInputs: fresh.spec.inputs,
 			artifactTypes,
 			defaultMaxBytes: stageMaxBytes,
@@ -1193,7 +1213,7 @@ export class DefaultAgentAdapterRunner implements AgentAdapterRunnerInstance {
 		}
 		const staged = await req.artifacts.stageAttemptInputs({
 			attemptDir: dirRes.attemptDir,
-			inputs: req.inputs,
+			inputs: verifiedInputs,
 			declaredInputs: outcomesRes.presentDeclaredInputs,
 			artifactTypes,
 			defaultMaxBytes: stageMaxBytes,
@@ -1205,7 +1225,7 @@ export class DefaultAgentAdapterRunner implements AgentAdapterRunnerInstance {
 		// 14. Build framed prompt and enforce effectiveMaxPromptBytes on the exact payload sent to the runner.
 		const fullPrompt = buildFramedPrompt(
 			promptRead.text,
-			req.identity.attemptId,
+			verifiedIdentity.attemptId,
 			staged.stagedPaths,
 			fresh.spec.outputs,
 			outcomesRes.inputOutcomes,

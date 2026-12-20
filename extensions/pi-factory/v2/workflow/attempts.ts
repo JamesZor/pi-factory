@@ -1004,6 +1004,8 @@ function checkNodeMatchesAdapter(
  * - Skipped ports are permitted ONLY when `nodeKey` resolves in `bundle`, the graph edge declares
  *   `onSkipped: "pass_outcome"`, `source`/`port`/`reason` match, and the rejecting/passing
  *   `VerdictRef` evidence verifies through `ArtifactStore.readVerifiedBytes` for `flowId`.
+ * - Validates structure, graph topology, and artifact evidence. Authoritative scheduler dispatch
+ *   provenance is enforced separately by `verifyDispatchedAdapterInputOutcomes` in `scheduler.ts`.
  * - Output `SanitizedInputOutcome` strips all store/filesystem paths before reaching manifests or prompts.
  */
 export async function verifyAdapterInputOutcomes(

@@ -15,6 +15,7 @@ import {
 	sha256Hex,
 	type ArtifactHandle,
 	type ArtifactKind,
+	type AttemptIdentity,
 	type AttemptRecord,
 	type FlowCheckpoint,
 	type FlowStatus,
@@ -48,6 +49,7 @@ import {
 	isVerdictRef,
 	type AdapterExecutionResult,
 	type AgentAdapterRunner,
+	type ArtifactStore,
 	type BranchInputOutcome,
 	type CheckpointCompatibilityExpected,
 	type CheckpointCompatibilityResult,
@@ -83,6 +85,175 @@ function hasOwn(obj: object, key: string): boolean {
 
 function jsonClone<T>(value: T): T {
 	return JSON.parse(JSON.stringify(value)) as T;
+}
+
+// Module-private dispatch binding for scheduler-issued adapter inputOutcomes (E5-07b) ---
+// No issuance helper is exported: only WorkflowScheduler may bind an active dispatch.
+
+interface BoundDispatchInputOutcomes {
+	readonly identityJson: string;
+	readonly inputsJson: string;
+	readonly outcomesJson: string;
+	readonly identitySnapshot: unknown;
+	readonly inputsSnapshot: unknown;
+	readonly outcomesSnapshot: unknown;
+	readonly adapterKind: "command" | "agent";
+	readonly adapterId: string;
+	readonly bundle: ExecutionBundle;
+	readonly artifacts: ArtifactStore;
+	readonly attemptDir: string;
+	consumed: boolean;
+}
+
+const dispatchedInputBindings = new WeakMap<object, BoundDispatchInputOutcomes>();
+
+function strictJsonValueEqual(raw: unknown, snapshot: unknown): boolean {
+	if (snapshot === null || typeof snapshot === "boolean" || typeof snapshot === "string") {
+		return raw === snapshot;
+	}
+	if (typeof snapshot === "number") {
+		return typeof raw === "number" && Number.isFinite(raw) && raw === snapshot;
+	}
+	if (Array.isArray(snapshot)) {
+		if (!Array.isArray(raw) || raw.length !== snapshot.length) return false;
+		if (Object.getOwnPropertySymbols(raw).length !== 0) return false;
+		for (let i = 0; i < snapshot.length; i += 1) {
+			if (!hasOwn(raw, String(i)) || !strictJsonValueEqual(raw[i], snapshot[i])) return false;
+		}
+		return true;
+	}
+	if (!isPlainRecord(snapshot) || !isPlainRecord(raw)) return false;
+	const proto = Object.getPrototypeOf(raw);
+	if (proto !== Object.prototype && proto !== null) return false;
+	if (Object.getOwnPropertySymbols(raw).length !== 0) return false;
+	const rawKeys = Object.keys(raw);
+	const snapKeys = Object.keys(snapshot);
+	if (rawKeys.length !== snapKeys.length) return false;
+	for (const key of snapKeys) {
+		if (!hasOwn(raw, key)) return false;
+		if (!strictJsonValueEqual(raw[key], snapshot[key])) return false;
+	}
+	return true;
+}
+
+function bindDispatchedInputOutcomes(input: {
+	identity: AttemptIdentity;
+	adapterKind: "command" | "agent";
+	adapterId: string;
+	bundle: ExecutionBundle;
+	artifacts: ArtifactStore;
+	attemptDir: string;
+	inputs: Readonly<Record<string, ArtifactHandle>>;
+	inputOutcomes: Readonly<Record<string, BranchInputOutcome>>;
+}): () => void {
+	const identityJson = canonicalJson(input.identity);
+	const inputsJson = canonicalJson(input.inputs);
+	const outcomesJson = canonicalJson(input.inputOutcomes);
+	dispatchedInputBindings.set(input.identity, {
+		identityJson,
+		inputsJson,
+		outcomesJson,
+		identitySnapshot: JSON.parse(identityJson) as unknown,
+		inputsSnapshot: JSON.parse(inputsJson) as unknown,
+		outcomesSnapshot: JSON.parse(outcomesJson) as unknown,
+		adapterKind: input.adapterKind,
+		adapterId: input.adapterId,
+		bundle: input.bundle,
+		artifacts: input.artifacts,
+		attemptDir: input.attemptDir,
+		consumed: false,
+	});
+	return () => {
+		dispatchedInputBindings.delete(input.identity);
+	};
+}
+
+export interface VerifyDispatchedInputOutcomesRequest {
+	identity: AttemptIdentity;
+	adapterKind: "command" | "agent";
+	adapterId: string;
+	bundle: ExecutionBundle;
+	artifacts: ArtifactStore;
+	attemptDir: string;
+	inputs: Readonly<Record<string, ArtifactHandle>>;
+	inputOutcomes: Readonly<Record<string, BranchInputOutcome>> | undefined;
+}
+
+export type VerifyDispatchedInputOutcomesResult =
+	| {
+			ok: true;
+			identity: AttemptIdentity;
+			inputs: Readonly<Record<string, ArtifactHandle>>;
+			inputOutcomes: Readonly<Record<string, BranchInputOutcome>> | undefined;
+	  }
+	| {
+			ok: false;
+			code: "forged_skip";
+			message: string;
+	  };
+
+/**
+ * Verifies that any adapter `inputOutcomes` payload matches an active, unconsumed
+ * scheduler-issued dispatch binding for this exact identity, adapter, bundle, artifact
+ * store, attemptDir, present inputs, and outcomes.
+ *
+ * When `inputOutcomes` is `undefined` and no active binding exists for `identity`,
+ * non-skip callers pass through unchanged so existing staging rules continue to apply.
+ * Returns fresh JSON-parsed snapshots when bound to prevent getter/mutation TOCTOU.
+ */
+export function verifyDispatchedAdapterInputOutcomes(
+	req: VerifyDispatchedInputOutcomesRequest,
+): VerifyDispatchedInputOutcomesResult {
+	const fail = (message: string): VerifyDispatchedInputOutcomesResult => ({
+		ok: false,
+		code: "forged_skip",
+		message,
+	});
+	const bound = isPlainRecord(req.identity) ? dispatchedInputBindings.get(req.identity) : undefined;
+	if (!bound) {
+		if (req.inputOutcomes === undefined) {
+			return { ok: true, identity: req.identity, inputs: req.inputs, inputOutcomes: undefined };
+		}
+		return fail("inputOutcomes requires an active scheduler-issued dispatch binding");
+	}
+	if (bound.consumed) {
+		return fail("dispatch binding for inputOutcomes was already consumed");
+	}
+	if (req.adapterKind !== bound.adapterKind || req.adapterId !== bound.adapterId) {
+		return fail("inputOutcomes dispatch binding does not match adapter identity");
+	}
+	if (req.bundle !== bound.bundle) {
+		return fail("inputOutcomes dispatch binding does not match execution bundle");
+	}
+	if (req.artifacts !== bound.artifacts) {
+		return fail("inputOutcomes dispatch binding does not match artifact store");
+	}
+	if (req.attemptDir !== bound.attemptDir) {
+		return fail("inputOutcomes dispatch binding does not match attemptDir");
+	}
+	if (!isPlainRecord(req.inputOutcomes)) {
+		return fail("inputOutcomes must match the bound scheduler-issued plain object");
+	}
+	try {
+		if (!strictJsonValueEqual(req.identity, bound.identitySnapshot)) {
+			return fail("inputOutcomes dispatch binding does not match attempt identity");
+		}
+		if (!strictJsonValueEqual(req.inputs, bound.inputsSnapshot)) {
+			return fail("inputOutcomes dispatch binding does not match present inputs");
+		}
+		if (!strictJsonValueEqual(req.inputOutcomes, bound.outcomesSnapshot)) {
+			return fail("inputOutcomes does not match scheduler-bound branch outcomes");
+		}
+	} catch {
+		return fail("inputOutcomes dispatch binding verification threw during comparison");
+	}
+	bound.consumed = true;
+	return {
+		ok: true,
+		identity: JSON.parse(bound.identityJson) as AttemptIdentity,
+		inputs: JSON.parse(bound.inputsJson) as Record<string, ArtifactHandle>,
+		inputOutcomes: JSON.parse(bound.outcomesJson) as Record<string, BranchInputOutcome>,
+	};
 }
 
 function errorMessage(error: unknown): string {
@@ -1948,7 +2119,7 @@ export class WorkflowScheduler {
 			childSpawnedCalled = true;
 		};
 
-		// 4. Dispatch runner (join handler receives BranchInputOutcome; adapter runners ONLY receive present handles).
+		// 4. Dispatch runner (join handler receives BranchInputOutcome; adapter runners receive present handles in `inputs` plus dispatch-bound `inputOutcomes`).
 		let execResult: AdapterExecutionResult;
 		try {
 			if (hasSkipped && scope.fallbackHandlers?.join) {
@@ -1978,19 +2149,36 @@ export class WorkflowScheduler {
 				if (!attemptDirRes.ok) {
 					return await this.failBeforeDispatch(scope, key, attemptId, lease, attemptDirRes.code, attemptDirRes.message);
 				}
-				execResult = await opts.commandRunner.run({
-					identity,
-					adapter,
+				const dispatchIdentity = jsonClone(identity);
+				const dispatchInputs = jsonClone(presentInputs);
+				const dispatchOutcomes = jsonClone(outcomes);
+				const revokeBinding = bindDispatchedInputOutcomes({
+					identity: dispatchIdentity,
+					adapterKind: "command",
+					adapterId: adapter.adapterId,
 					bundle: opts.bundle,
 					artifacts: opts.artifacts,
-					inputs: jsonClone(presentInputs),
-					inputOutcomes: jsonClone(outcomes),
-					lease,
-					signal: opts.cancellation.signal,
 					attemptDir: attemptDirRes.attemptDir,
-					onDispatchPossible,
-					onChildSpawned,
+					inputs: dispatchInputs,
+					inputOutcomes: dispatchOutcomes,
 				});
+				try {
+					execResult = await opts.commandRunner.run({
+						identity: dispatchIdentity,
+						adapter,
+						bundle: opts.bundle,
+						artifacts: opts.artifacts,
+						inputs: dispatchInputs,
+						inputOutcomes: dispatchOutcomes,
+						lease,
+						signal: opts.cancellation.signal,
+						attemptDir: attemptDirRes.attemptDir,
+						onDispatchPossible,
+						onChildSpawned,
+					});
+				} finally {
+					revokeBinding();
+				}
 			} else if (adapter?.kind === "agent") {
 				if (!opts.agentRunner) {
 					await lease?.release("never_spawned");
@@ -2010,19 +2198,36 @@ export class WorkflowScheduler {
 				if (!attemptDirRes.ok) {
 					return await this.failBeforeDispatch(scope, key, attemptId, lease, attemptDirRes.code, attemptDirRes.message);
 				}
-				execResult = await opts.agentRunner.run({
-					identity,
-					adapter,
+				const dispatchIdentity = jsonClone(identity);
+				const dispatchInputs = jsonClone(presentInputs);
+				const dispatchOutcomes = jsonClone(outcomes);
+				const revokeBinding = bindDispatchedInputOutcomes({
+					identity: dispatchIdentity,
+					adapterKind: "agent",
+					adapterId: adapter.adapterId,
 					bundle: opts.bundle,
 					artifacts: opts.artifacts,
-					inputs: jsonClone(presentInputs),
-					inputOutcomes: jsonClone(outcomes),
-					lease,
-					signal: opts.cancellation.signal,
 					attemptDir: attemptDirRes.attemptDir,
-					onDispatchPossible,
-					onChildSpawned,
+					inputs: dispatchInputs,
+					inputOutcomes: dispatchOutcomes,
 				});
+				try {
+					execResult = await opts.agentRunner.run({
+						identity: dispatchIdentity,
+						adapter,
+						bundle: opts.bundle,
+						artifacts: opts.artifacts,
+						inputs: dispatchInputs,
+						inputOutcomes: dispatchOutcomes,
+						lease,
+						signal: opts.cancellation.signal,
+						attemptDir: attemptDirRes.attemptDir,
+						onDispatchPossible,
+						onChildSpawned,
+					});
+				} finally {
+					revokeBinding();
+				}
 			} else if (scope.fallbackHandlers?.node) {
 				const fb = await scope.fallbackHandlers.node(node, jsonClone(presentInputs), {
 					flowId: scope.flowId,
