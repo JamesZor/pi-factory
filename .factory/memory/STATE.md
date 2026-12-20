@@ -4,9 +4,9 @@
 
 - **Preset:** `git-hybrid`
 - **Default target branch:** `factory/v2-sprint`
-- **Lamport clock:** 182
+- **Lamport clock:** 187
 - **Approved specs:** 0
-- **Findings:** 11
+- **Findings:** 12
 - **Decisions:** 4 (settled: 4, provisional: 0, rejected: 0)
 
 ## Tickets
@@ -15,12 +15,12 @@ Total: **51**
 
 | Status | Count |
 | --- | ---: |
-| draft | 1 |
+| draft | 0 |
 | ready | 0 |
 | in_progress | 2 |
 | needs_you | 0 |
 | review | 0 |
-| done | 48 |
+| done | 49 |
 
 ## Sprints
 
