@@ -210,7 +210,7 @@ E5 extends the existing graph kernel with an **artifact-only** workflow entrypoi
 - **Gate & acceptance:** `990` passing tests across the full gate; `9/9` black-box CLI acceptance tests in `tests/v2-e5-mock-project.test.ts` (zero `extensions/` imports, real `node bin/pi-factory.mjs`, real Python PTY approval/reconciliation, Linux subreaper SIGKILL proof).
 - **Symmetric matrix (`mock-research`):** `none` / `A` / `B` / `both` rejected started `2 / 1 / 1 / 0` verifiers, with both proposals present in every report. Clean repeat run matched byte-for-byte. Deterministic A-rejected report SHA-256: `6ffb7049aa0a4b47fb649dbe987bf8472229bae42daef37725bd17bf77cd7d91`.
 - **Overlap & shared slot contention:** Real CLI proposers overlapped via filesystem barrier in distinct OS PIDs. Two competing CLI processes across linked worktrees sharing capacity-one resource `verifier` kept the second verifier pending unleased across three samples with maximum occupancy `1`.
-- **SIGKILL crash & recovery:** After manager `SIGKILL` with child PID persisted, live reconciliation refused `child_still_alive`. After orphan `SIGTERM` and reap, interactive PTY reconciliation allowed one explicit retry without repeating completed upstream work.
+- **SIGKILL crash & recovery:** The mock CLI test kills the manager **after** the verifier PID is recorded. Reconciliation refused `child_still_alive` while the verifier was running. After `SIGTERM` and reap, interactive PTY reconciliation allowed one explicit retry without repeating completed upstream work. A separate manager integration test (`tests/v2-e5-process-recovery.test.ts`, repro 1) kills the manager **before** PID persistence and verifies that capacity stays reserved.
 
 ### 6.5 CLI Exit Codes & Signal Handling
 
@@ -234,11 +234,13 @@ E5 extends the existing graph kernel with an **artifact-only** workflow entrypoi
 - **No automatic retries:** Failed or uncertain attempts never auto-retry. Operators inspect `openAttempts`, `uncertainAttempts`, `processIdentity`, and `retainedCapacity` via `pi-factory workflow status <flowId>` first.
 - **Explicit human-only reconciliation:** `pi-factory workflow reconcile <flowId> --node <k> --attempt <id> --action <mark_failed_safe_to_retry|mark_aborted_safe|keep_blocked> --note "<text>"` requires typing `<flowId>/<nodeKey>/<attemptId>:<action>` interactively and re-checks snapshot drift before writing.
   - `child_still_alive`: refused when the recorded PID/PGID may still be alive.
-  - `child_liveness_unknown` (missing-PID quarantine): if the manager died before persisting child PID (or spawn/cancel raced in the dispatch window), reconciliation refuses release and the slot can **quarantine indefinitely with no supported override**. Use `keep_blocked` to record the decision safely without releasing capacity.
+  - `child_liveness_unknown` (missing-PID quarantine): if dispatch was possible but the attempt has no recorded child PID, the flow can **remain blocked indefinitely with no supported override**. Any reserved slot stays quarantined, even if the lease alone recorded the PID. Use `keep_blocked` to record the decision without releasing capacity.
+  - This also affects adapters without a slot, such as a proposer. Neither retry nor abort can clear that attempt. A new flow would repeat upstream work and might duplicate side effects. Only consider it after independently checking that the previous work has stopped and that repetition is safe; it does not clear the original flow or release any reserved slot.
 - **Never edit workflow state or leases by hand:** Do not manually modify, delete, or truncate `checkpoint.json`, receipts, slot files, or lockdirs.
 
 ### 6.7 Known Limitations & Deferred Scope
 
+- **Interrupted startup:** A signal before the first checkpoint, followed by launch refusal, can leave a cancellation request for an explicit `--flow` ID. Reusing that ID can cancel the next run. If no work started, use a fresh ID or let the CLI generate one.
 - **Group-writable snapshot roots** can make a valid completed flow appear corrupt during inspection and cause resume to refuse it.
 - **Nested spec checks on `status`:** read-only `status` checks nested spec IDs without verifying every nested spec hash; full bundle revalidation runs on `run`/`resume`.
 - **Linux / offline proof only:** E5-09 was exercised offline on Linux with fake executables and a Linux subreaper; no macOS/Windows proof, no general detached-descendant sandbox, and no live provider/network test.

@@ -1667,7 +1667,7 @@ describe("E5-09 mock project: cancel with real managed child", () => {
 		assert.equal((JSON.parse(cancelRes.stdout) as { cancelled: boolean }).cancelled, true);
 
 		const runExit = await run.done;
-		assert.notEqual(runExit.code, EXIT_OK, `cancelled run must not succeed: ${runExit.stdout}`);
+		assert.equal(runExit.code, EXIT_NEEDS_YOU, `interrupted verifier requires reconciliation: ${runExit.stdout} ${runExit.stderr}`);
 
 		await waitForCondition(
 			`managed verifier child ${childPid} terminated`,
