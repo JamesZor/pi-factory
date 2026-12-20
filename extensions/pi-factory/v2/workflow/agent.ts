@@ -18,7 +18,8 @@
  * - The runner sets `cwd: req.attemptDir`, `readOnly: true`, `TMPDIR: <attemptDir>/tmp`,
  *   `PI_FACTORY_DEPTH: <depth + 1>`, and `PI_FACTORY_CHILD: "1"`, scrubbing ambient `process.env`.
  * - Approved prompt bytes are read from `bundle.snapshotDir` and framed with `[E5-AGENT-CONTRACT v1]`
- *   listing staged input paths and declared output ports.
+ *   listing genuinely staged present input paths (`inputs={...}`), optional canonical
+ *   `inputOutcomes={...}` (when supplied, sanitized with no artifact store paths), and declared output ports.
  * - The fake executable emits `{"v":1,"outputs":{"<port>":<value>}}` as the CLI result text:
  *   - For `cli:agy`: NDJSON `{"event":"result","result":{"conversation_id":"...","result":"<json>","status":"SUCCESS"}}`
  *   - For `cli:claude`: JSON `{"type":"result","session_id":"...","result":"<json>","is_error":false}`
@@ -49,6 +50,7 @@ import { createDefaultRunnerRegistry, type DefaultRunnerRegistryOptions } from "
 import { RunnerRegistry, RunnerRegistryError, reservedNamespaceOf, sanitizeDiagnostic } from "../../runners/registry.ts";
 import type { RegisteredRunner, RunnerResult } from "../../types.ts";
 import { canonicalJson, type ArtifactFormat, type ArtifactTypeSpec, type SubGraphSpec } from "../types.ts";
+import { verifyAdapterInputOutcomes, type SanitizedInputOutcome } from "./attempts.ts";
 import { verifySnapshotDir } from "./bundle.ts";
 import {
 	MAX_ARTIFACT_BYTES_LIMIT,
@@ -718,16 +720,23 @@ function buildFramedPrompt(
 	attemptId: string,
 	stagedPaths: Readonly<Record<string, string>>,
 	declaredOutputs: Readonly<Record<string, ArtifactKind>>,
+	inputOutcomes?: Readonly<Record<string, SanitizedInputOutcome>>,
 ): string {
-	return [
+	const lines = [
 		approvedPrompt.replace(/\s+$/, ""),
 		"",
 		`[E5-AGENT-CONTRACT v${AGENT_OUTPUT_FORMAT_VERSION}]`,
 		`attempt=${attemptId}`,
 		`inputs=${canonicalJson(stagedPaths)}`,
+	];
+	if (inputOutcomes !== undefined) {
+		lines.push(`inputOutcomes=${canonicalJson(inputOutcomes)}`);
+	}
+	lines.push(
 		`outputs=${canonicalJson(declaredOutputs)}`,
 		`Return ONLY valid JSON: {"v":${AGENT_OUTPUT_FORMAT_VERSION},"outputs":{...}}`,
-	].join("\n");
+	);
+	return lines.join("\n");
 }
 
 function parseOutputEnvelope(
@@ -1161,15 +1170,31 @@ export class DefaultAgentAdapterRunner implements AgentAdapterRunnerInstance {
 			return failed(promptRead.code, promptRead.message, elapsed());
 		}
 
-		// 13. Stage declared typed inputs using the real ArtifactStore.
+		// 13. Verify optional BranchInputOutcome entries and stage ONLY genuinely present typed inputs.
 		const stageMaxBytes = Math.min(
 			req.bundle.manifest.effectiveLimits.maxArtifactBytes ?? this.policy.limits.maxArtifactBytes,
 			this.policy.limits.maxArtifactBytes,
 		);
+		const outcomesRes = await verifyAdapterInputOutcomes({
+			bundle: req.bundle,
+			artifacts: req.artifacts,
+			flowId: req.identity.flowId,
+			nodeKey: req.identity.nodeKey,
+			adapterId: fresh.adapterId,
+			adapterKind: "agent",
+			inputs: req.inputs,
+			inputOutcomes: req.inputOutcomes,
+			declaredInputs: fresh.spec.inputs,
+			artifactTypes,
+			defaultMaxBytes: stageMaxBytes,
+		});
+		if (!outcomesRes.ok) {
+			return failed(outcomesRes.code, outcomesRes.message, elapsed());
+		}
 		const staged = await req.artifacts.stageAttemptInputs({
 			attemptDir: dirRes.attemptDir,
 			inputs: req.inputs,
-			declaredInputs: fresh.spec.inputs,
+			declaredInputs: outcomesRes.presentDeclaredInputs,
 			artifactTypes,
 			defaultMaxBytes: stageMaxBytes,
 		});
@@ -1178,7 +1203,13 @@ export class DefaultAgentAdapterRunner implements AgentAdapterRunnerInstance {
 		}
 
 		// 14. Build framed prompt and enforce effectiveMaxPromptBytes on the exact payload sent to the runner.
-		const fullPrompt = buildFramedPrompt(promptRead.text, req.identity.attemptId, staged.stagedPaths, fresh.spec.outputs);
+		const fullPrompt = buildFramedPrompt(
+			promptRead.text,
+			req.identity.attemptId,
+			staged.stagedPaths,
+			fresh.spec.outputs,
+			outcomesRes.inputOutcomes,
+		);
 		const fullPromptBytes = Buffer.byteLength(fullPrompt, "utf8");
 		if (fullPromptBytes > effectiveMaxPromptBytes) {
 			return failed(

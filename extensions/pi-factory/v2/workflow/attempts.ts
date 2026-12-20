@@ -9,24 +9,34 @@ import {
 	canonicalJson,
 	sha256Hex,
 	type ArtifactHandle,
+	type ArtifactKind,
+	type ArtifactTypeSpec,
 	type AttemptIdentity,
 	type AttemptRecord,
 	type AttemptSpawnState,
 	type AttemptStatus,
 	type FlowCheckpoint,
+	type GraphEdgeOptions,
 	type NodeSpec,
 	type ReplayPolicy,
+	type SubGraphSpec,
+	type VerdictRef,
 } from "../types.ts";
+import { parseEndpoint } from "../graph/validator.ts";
 import { isProcessOrGroupAlive } from "./slots.ts";
 import {
+	MAX_ARTIFACT_BYTES_LIMIT,
 	MAX_REPEAT_ITERATIONS,
 	isPositiveBoundedInt,
 	isVerdictRef,
+	type ArtifactStore,
 	type AttemptLedger,
 	type BranchInputOutcome,
+	type ExecutionBundle,
 	type ReconciliationAction,
 	type ReconciliationInput,
 	type ResourceSlotManager,
+	type SkipReason,
 } from "./contracts.ts";
 
 export const VALID_ATTEMPT_STATUSES: readonly AttemptStatus[] = Object.freeze([
@@ -803,6 +813,487 @@ export async function reconcileAttempt(
 		errorCode: RECONCILED_ABORTED_SAFE_CODE,
 		endedAt: attempt.endedAt ?? input.at,
 	});
+}
+
+// Adapter BranchInputOutcome verification & sanitization (E5-07b) -----------------------
+
+const DANGEROUS_OUTCOME_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const PRESENT_OUTCOME_KEYS = new Set(["state", "port", "source", "handle"]);
+const SKIPPED_OUTCOME_KEYS = new Set(["state", "port", "source", "reason", "verdict"]);
+const VALID_SKIP_REASONS = new Set<SkipReason>(["verdict_reject", "verdict_pass", "upstream_skipped"]);
+
+export type SanitizedInputOutcome =
+	| {
+			state: "present";
+			port: string;
+			source: string;
+			kind: string;
+			sha256: string;
+			bytes?: number;
+	  }
+	| {
+			state: "skipped";
+			port: string;
+			source: string;
+			reason: SkipReason;
+			verdictHandle?: {
+				id: string;
+				kind: "VerdictRef";
+				sha256: string;
+				bytes?: number;
+				summary?: string;
+			};
+			verdict?: VerdictRef;
+	  };
+
+export interface VerifyAdapterInputOutcomesInput {
+	bundle: ExecutionBundle;
+	artifacts: ArtifactStore;
+	flowId: string;
+	nodeKey: string;
+	adapterId: string;
+	adapterKind: "command" | "agent";
+	inputs: Readonly<Record<string, ArtifactHandle>>;
+	inputOutcomes: Readonly<Record<string, BranchInputOutcome>> | undefined;
+	declaredInputs: Readonly<Record<string, ArtifactKind>>;
+	artifactTypes?: Readonly<Record<string, ArtifactTypeSpec>>;
+	defaultMaxBytes: number;
+}
+
+export type VerifyAdapterInputOutcomesResult =
+	| {
+			ok: true;
+			presentDeclaredInputs: Record<string, ArtifactKind>;
+			inputOutcomes?: Record<string, SanitizedInputOutcome>;
+	  }
+	| {
+			ok: false;
+			code: string;
+			message: string;
+	  };
+
+interface ResolvedBundleNode {
+	graph: SubGraphSpec;
+	prefix: string;
+	node: NodeSpec;
+	artifactTypes?: Readonly<Record<string, ArtifactTypeSpec>>;
+}
+
+interface ParsedEdgeInfo {
+	from: string;
+	fromEndpoint: NonNullable<ReturnType<typeof parseEndpoint>>;
+	toPort: string;
+	options?: GraphEdgeOptions;
+}
+
+function resolveNodeInBundle(bundle: ExecutionBundle, nodeKey: string): ResolvedBundleNode | undefined {
+	if (!isNonEmptyString(nodeKey)) return undefined;
+	const parts = nodeKey.split("/");
+	if (parts.some((p) => p.length === 0)) return undefined;
+
+	let graph: SubGraphSpec = bundle.workflow;
+	let artifactTypes: Readonly<Record<string, ArtifactTypeSpec>> | undefined = bundle.workflow.artifacts;
+	let prefix = "";
+
+	for (let i = 0; i < parts.length - 1; i += 1) {
+		const seg = parts[i]!;
+		const hashIdx = seg.indexOf("#");
+		if (hashIdx >= 0) {
+			const loopNodeId = seg.slice(0, hashIdx);
+			const iterStr = seg.slice(hashIdx + 1);
+			if (!/^[1-9][0-9]*$/.test(iterStr)) return undefined;
+			const iter = Number(iterStr);
+			const loopNode = graph.nodes.find((n) => n.id === loopNodeId);
+			if (!loopNode || loopNode.kind !== "loop" || loopNode.over !== "repeat" || !loopNode.repeat) return undefined;
+			if (!isPositiveBoundedInt(iter, loopNode.repeat.maxIterations)) return undefined;
+			const child = bundle.subgraphs.get(loopNode.subgraph);
+			if (!child) return undefined;
+			graph = child;
+			artifactTypes = child.artifacts ?? artifactTypes;
+			prefix += `${seg}/`;
+		} else {
+			const loopNode = graph.nodes.find((n) => n.id === seg);
+			if (!loopNode || loopNode.kind !== "loop" || loopNode.over !== "once") return undefined;
+			const child = bundle.subgraphs.get(loopNode.subgraph);
+			if (!child) return undefined;
+			graph = child;
+			artifactTypes = child.artifacts ?? artifactTypes;
+			prefix += `${seg}/`;
+		}
+	}
+
+	const leafId = parts[parts.length - 1]!;
+	const node = graph.nodes.find((n) => n.id === leafId);
+	if (!node) return undefined;
+	return { graph, prefix, node, artifactTypes };
+}
+
+function getIncomingEdges(graph: SubGraphSpec, nodeId: string): ParsedEdgeInfo[] | undefined {
+	const out: ParsedEdgeInfo[] = [];
+	for (const edge of graph.edges) {
+		const toEp = parseEndpoint(edge[1]);
+		if (!toEp || toEp.scope !== "node" || toEp.nodeId !== nodeId) continue;
+		const fromEp = parseEndpoint(edge[0]);
+		if (!fromEp) return undefined;
+		out.push({ from: edge[0], fromEndpoint: fromEp, toPort: toEp.port, options: edge[2] });
+	}
+	return out;
+}
+
+function collectUpstreamConditionalTriggers(
+	graph: SubGraphSpec,
+	startNodeId: string,
+): Array<{ from: string; mismatchStatus: "pass" | "reject" }> {
+	const triggers: Array<{ from: string; mismatchStatus: "pass" | "reject" }> = [];
+	const visited = new Set<string>();
+	const stack = [startNodeId];
+	while (stack.length > 0) {
+		const cur = stack.pop()!;
+		if (visited.has(cur)) continue;
+		visited.add(cur);
+		const incoming = getIncomingEdges(graph, cur) ?? [];
+		for (const edge of incoming) {
+			const when = edge.options?.when ?? "always";
+			if (when === "verdict_pass") {
+				triggers.push({ from: edge.from, mismatchStatus: "reject" });
+			} else if (when === "verdict_reject") {
+				triggers.push({ from: edge.from, mismatchStatus: "pass" });
+			}
+			if (edge.fromEndpoint.scope === "node" && !visited.has(edge.fromEndpoint.nodeId)) {
+				stack.push(edge.fromEndpoint.nodeId);
+			}
+		}
+	}
+	return triggers;
+}
+
+function checkNodeMatchesAdapter(
+	node: NodeSpec,
+	adapterId: string,
+	adapterKind: "command" | "agent",
+	declaredInputs: Readonly<Record<string, ArtifactKind>>,
+): string | undefined {
+	if (adapterKind === "command") {
+		if (node.kind !== "gate" || node.via !== "cmd" || node.adapter !== adapterId) {
+			return `node '${node.id}' does not bind command adapter '${adapterId}'`;
+		}
+	} else if (node.kind !== "agent" || node.impl !== "adapter" || node.adapter !== adapterId) {
+		return `node '${node.id}' does not bind agent adapter '${adapterId}'`;
+	}
+	const nodeInputs = node.inputs ?? {};
+	const nodePorts = Object.keys(nodeInputs).sort();
+	const declaredPorts = Object.keys(declaredInputs).sort();
+	if (nodePorts.length !== declaredPorts.length) {
+		return `node '${node.id}' declared inputs do not match adapter '${adapterId}'`;
+	}
+	for (let i = 0; i < nodePorts.length; i += 1) {
+		const p = nodePorts[i]!;
+		if (p !== declaredPorts[i] || ownValue(nodeInputs, p) !== ownValue(declaredInputs, p)) {
+			return `node '${node.id}' input '${p}' does not match adapter '${adapterId}'`;
+		}
+	}
+	return undefined;
+}
+
+/**
+ * Validates optional adapter `inputOutcomes` before staging.
+ *
+ * Guarantees:
+ * - When `inputOutcomes` is omitted (`undefined`), all `declaredInputs` remain strictly required
+ *   so missing inputs continue failing in `ArtifactStore.stageAttemptInputs`.
+ * - Skipped ports are permitted ONLY when `nodeKey` resolves in `bundle`, the graph edge declares
+ *   `onSkipped: "pass_outcome"`, `source`/`port`/`reason` match, and the rejecting/passing
+ *   `VerdictRef` evidence verifies through `ArtifactStore.readVerifiedBytes` for `flowId`.
+ * - Output `SanitizedInputOutcome` strips all store/filesystem paths before reaching manifests or prompts.
+ */
+export async function verifyAdapterInputOutcomes(
+	input: VerifyAdapterInputOutcomesInput,
+): Promise<VerifyAdapterInputOutcomesResult> {
+	const fail = (code: string, message: string): VerifyAdapterInputOutcomesResult => ({ ok: false, code, message });
+	if (!isPlainRecord(input.declaredInputs) || !isPlainRecord(input.inputs)) {
+		return fail("invalid_input_outcome", "declaredInputs and inputs must be plain objects");
+	}
+	if (input.inputOutcomes === undefined) {
+		const presentDeclaredInputs: Record<string, ArtifactKind> = {};
+		for (const port of Object.keys(input.declaredInputs)) {
+			setOwn(presentDeclaredInputs, port, input.declaredInputs[port]!);
+		}
+		return { ok: true, presentDeclaredInputs, inputOutcomes: undefined };
+	}
+	if (!isPlainRecord(input.inputOutcomes)) {
+		return fail("invalid_input_outcome", "inputOutcomes must be a plain object when provided");
+	}
+	if (!isPositiveBoundedInt(input.defaultMaxBytes, MAX_ARTIFACT_BYTES_LIMIT)) {
+		return fail("size_exceeded", `defaultMaxBytes must be an integer in [1, ${MAX_ARTIFACT_BYTES_LIMIT}]`);
+	}
+
+	for (const key of Object.keys(input.inputs)) {
+		if (DANGEROUS_OUTCOME_KEYS.has(key)) {
+			return fail("invalid_input_outcome", `inputs contains forbidden key '${key}'`);
+		}
+	}
+	for (const key of Object.keys(input.inputOutcomes)) {
+		if (DANGEROUS_OUTCOME_KEYS.has(key)) {
+			return fail("invalid_input_outcome", `inputOutcomes contains forbidden key '${key}'`);
+		}
+		if (!hasOwn(input.declaredInputs, key)) {
+			return fail("extra_output", `undeclared port '${key}' supplied in inputOutcomes`);
+		}
+	}
+
+	const declaredPorts = Object.keys(input.declaredInputs);
+	const parsedPresent = new Map<string, { source: string; handle: ArtifactHandle }>();
+	const parsedSkipped = new Map<string, { source: string; reason: SkipReason; verdict?: ArtifactHandle }>();
+
+	for (const port of declaredPorts) {
+		if (!hasOwn(input.inputOutcomes, port)) {
+			return fail("invalid_input_outcome", `inputOutcomes is missing declared input port '${port}'`);
+		}
+		const raw = ownValue(input.inputOutcomes, port);
+		if (!isPlainRecord(raw)) {
+			return fail("invalid_input_outcome", `inputOutcomes['${port}'] must be a plain object`);
+		}
+		if (raw.port !== port) {
+			return fail("invalid_input_outcome", `inputOutcomes['${port}'].port must match '${port}'`);
+		}
+		if (!isNonEmptyString(raw.source)) {
+			return fail("invalid_input_outcome", `inputOutcomes['${port}'].source must be a non-empty string`);
+		}
+
+		if (raw.state === "present") {
+			for (const k of Object.keys(raw)) {
+				if (!PRESENT_OUTCOME_KEYS.has(k)) {
+					return fail("invalid_input_outcome", `inputOutcomes['${port}'] contains unexpected key '${k}'`);
+				}
+			}
+			if (!isPlainRecord(raw.handle)) {
+				return fail("invalid_input_outcome", `inputOutcomes['${port}'].handle must be a plain object`);
+			}
+			if (!hasOwn(input.inputs, port) || input.inputs[port] === undefined) {
+				return fail("invalid_handle", `present inputOutcomes['${port}'] missing matching handle in req.inputs`);
+			}
+			if (canonicalJson(raw.handle) !== canonicalJson(input.inputs[port])) {
+				return fail("invalid_input_outcome", `inputOutcomes['${port}'].handle does not match req.inputs['${port}']`);
+			}
+			parsedPresent.set(port, { source: raw.source, handle: input.inputs[port]! });
+		} else if (raw.state === "skipped") {
+			for (const k of Object.keys(raw)) {
+				if (!SKIPPED_OUTCOME_KEYS.has(k)) {
+					return fail("invalid_input_outcome", `inputOutcomes['${port}'] contains unexpected key '${k}'`);
+				}
+			}
+			if (typeof raw.reason !== "string" || !VALID_SKIP_REASONS.has(raw.reason as SkipReason)) {
+				return fail("invalid_input_outcome", `inputOutcomes['${port}'].reason '${String(raw.reason)}' is invalid`);
+			}
+			if (hasOwn(input.inputs, port) && input.inputs[port] !== undefined) {
+				return fail("invalid_input_outcome", `skipped port '${port}' must not also be supplied in req.inputs`);
+			}
+			if (raw.verdict !== undefined && !isPlainRecord(raw.verdict)) {
+				return fail("invalid_input_outcome", `inputOutcomes['${port}'].verdict must be a plain object when present`);
+			}
+			parsedSkipped.set(port, {
+				source: raw.source,
+				reason: raw.reason as SkipReason,
+				...(raw.verdict !== undefined ? { verdict: raw.verdict as unknown as ArtifactHandle } : {}),
+			});
+		} else {
+			return fail("invalid_input_outcome", `inputOutcomes['${port}'].state must be 'present' or 'skipped'`);
+		}
+	}
+
+	const resolved = resolveNodeInBundle(input.bundle, input.nodeKey);
+	if (parsedSkipped.size > 0 && !resolved) {
+		return fail("forged_skip", `cannot accept skipped input outcome: nodeKey '${input.nodeKey}' not found in bundle`);
+	}
+
+	const presentDeclaredInputs: Record<string, ArtifactKind> = {};
+	const sanitized: Record<string, SanitizedInputOutcome> = {};
+
+	if (!resolved) {
+		for (const port of declaredPorts) {
+			const kind = input.declaredInputs[port]!;
+			const pres = parsedPresent.get(port)!;
+			setOwn(presentDeclaredInputs, port, kind);
+			setOwn(sanitized, port, {
+				state: "present",
+				port,
+				source: pres.source,
+				kind,
+				sha256: pres.handle.sha256,
+				...(pres.handle.bytes !== undefined ? { bytes: pres.handle.bytes } : {}),
+			});
+		}
+		return { ok: true, presentDeclaredInputs, inputOutcomes: sanitized };
+	}
+
+	const bindErr = checkNodeMatchesAdapter(resolved.node, input.adapterId, input.adapterKind, input.declaredInputs);
+	if (bindErr) {
+		return fail("forged_skip", bindErr);
+	}
+	const incomingEdges = getIncomingEdges(resolved.graph, resolved.node.id);
+	if (!incomingEdges) {
+		return fail("forged_skip", `node '${input.nodeKey}' has malformed incoming edges in bundle`);
+	}
+	const incomingByPort = new Map<string, ParsedEdgeInfo>();
+	for (const edge of incomingEdges) {
+		if (incomingByPort.has(edge.toPort)) {
+			return fail("forged_skip", `node '${input.nodeKey}' port '${edge.toPort}' has multiple incoming edges`);
+		}
+		incomingByPort.set(edge.toPort, edge);
+	}
+
+	const effectiveTypes = input.artifactTypes ?? resolved.artifactTypes;
+	const verdictTypeSpec = effectiveTypes && hasOwn(effectiveTypes, "VerdictRef") ? effectiveTypes.VerdictRef : undefined;
+	const verdictMaxBytes = Math.min(input.defaultMaxBytes, verdictTypeSpec?.maxBytes ?? input.defaultMaxBytes);
+
+	const expectedSourceFor = (edge: ParsedEdgeInfo): string | undefined => {
+		if (edge.fromEndpoint.scope === "in") return `$in.${edge.fromEndpoint.port}`;
+		if (edge.fromEndpoint.scope === "node") return `${resolved.prefix}${edge.fromEndpoint.nodeId}`;
+		return undefined;
+	};
+
+	const verifyVerdictEvidence = async (
+		port: string,
+		verdictHandle: ArtifactHandle | undefined,
+	): Promise<{ ok: true; verdict: VerdictRef; handle: ArtifactHandle } | { ok: false; code: string; message: string }> => {
+		if (!verdictHandle) {
+			return { ok: false, code: "forged_skip", message: `skipped port '${port}' requires verified VerdictRef evidence` };
+		}
+		const res = await input.artifacts.readVerifiedBytes(verdictHandle, "VerdictRef", {
+			expectedFlowId: input.flowId,
+			maxBytes: verdictMaxBytes,
+		});
+		if (!res.ok) {
+			return { ok: false, code: res.code, message: `skipped port '${port}' verdict evidence failed: ${res.message}` };
+		}
+		if (!res.verdict || !isVerdictRef(res.verdict)) {
+			return { ok: false, code: "invalid_verdict", message: `skipped port '${port}' evidence is not a valid VerdictRef` };
+		}
+		if (!isNonEmptyString(verdictHandle.id) || !isHex64(verdictHandle.sha256)) {
+			return { ok: false, code: "invalid_handle", message: `skipped port '${port}' verdict handle is malformed` };
+		}
+		return { ok: true, verdict: res.verdict, handle: verdictHandle };
+	};
+
+	for (const port of declaredPorts) {
+		const edge = incomingByPort.get(port);
+		if (!edge) {
+			return fail("forged_skip", `node '${input.nodeKey}' port '${port}' has no incoming edge in bundle`);
+		}
+		const expectedSource = expectedSourceFor(edge);
+		if (!expectedSource) {
+			return fail("forged_skip", `node '${input.nodeKey}' port '${port}' has invalid incoming source '${edge.from}'`);
+		}
+		const kind = input.declaredInputs[port]!;
+		const pres = parsedPresent.get(port);
+		if (pres) {
+			if (pres.source !== expectedSource) {
+				return fail(
+					"invalid_input_outcome",
+					`inputOutcomes['${port}'].source '${pres.source}' does not match edge source '${expectedSource}'`,
+				);
+			}
+			setOwn(presentDeclaredInputs, port, kind);
+			setOwn(sanitized, port, {
+				state: "present",
+				port,
+				source: pres.source,
+				kind,
+				sha256: pres.handle.sha256,
+				...(pres.handle.bytes !== undefined ? { bytes: pres.handle.bytes } : {}),
+			});
+			continue;
+		}
+
+		const skip = parsedSkipped.get(port)!;
+		if (edge.options?.onSkipped !== "pass_outcome") {
+			return fail(
+				"forged_skip",
+				`port '${port}' edge does not declare onSkipped: 'pass_outcome' and cannot accept a skipped outcome`,
+			);
+		}
+		if (skip.source !== expectedSource) {
+			return fail(
+				"forged_skip",
+				`skipped port '${port}' source '${skip.source}' does not match edge source '${expectedSource}'`,
+			);
+		}
+
+		const when = edge.options?.when ?? "always";
+		let verifiedEvidence: { verdict: VerdictRef; handle: ArtifactHandle } | undefined;
+
+		if (skip.reason === "verdict_reject" || skip.reason === "verdict_pass") {
+			const expectedWhen = skip.reason === "verdict_reject" ? "verdict_pass" : "verdict_reject";
+			if (when !== expectedWhen) {
+				return fail(
+					"forged_skip",
+					`skipped port '${port}' reason '${skip.reason}' requires incoming edge condition '${expectedWhen}'`,
+				);
+			}
+			const expectedStatus = skip.reason === "verdict_reject" ? "reject" : "pass";
+			const ev = await verifyVerdictEvidence(port, skip.verdict);
+			if (!ev.ok) return fail(ev.code, ev.message);
+			if (ev.verdict.status !== expectedStatus) {
+				return fail(
+					"forged_skip",
+					`skipped port '${port}' verdict status '${ev.verdict.status}' does not match skip reason '${skip.reason}'`,
+				);
+			}
+			verifiedEvidence = { verdict: ev.verdict, handle: ev.handle };
+		} else {
+			if (edge.fromEndpoint.scope !== "node") {
+				return fail("forged_skip", `skipped port '${port}' reason 'upstream_skipped' cannot apply to graph input '${edge.from}'`);
+			}
+			const triggers = collectUpstreamConditionalTriggers(resolved.graph, edge.fromEndpoint.nodeId);
+			if (triggers.length === 0) {
+				return fail(
+					"forged_skip",
+					`skipped port '${port}' upstream '${expectedSource}' has no conditional edge and cannot be skipped`,
+				);
+			}
+			const ev = await verifyVerdictEvidence(port, skip.verdict);
+			if (!ev.ok) return fail(ev.code, ev.message);
+			if (!triggers.some((t) => t.mismatchStatus === ev.verdict.status)) {
+				return fail(
+					"forged_skip",
+					`skipped port '${port}' verdict status '${ev.verdict.status}' cannot trigger upstream skip of '${expectedSource}'`,
+				);
+			}
+			if (triggers.length === 1) {
+				const triggerFrom = triggers[0]!.from;
+				for (const otherEdge of incomingEdges) {
+					if (otherEdge.from !== triggerFrom) continue;
+					const otherPresent = parsedPresent.get(otherEdge.toPort);
+					if (!otherPresent) continue;
+					if (otherPresent.handle.id !== ev.handle.id || otherPresent.handle.sha256 !== ev.handle.sha256) {
+						return fail(
+							"forged_skip",
+							`skipped port '${port}' verdict evidence does not match present input '${otherEdge.toPort}' from '${triggerFrom}'`,
+						);
+					}
+				}
+			}
+			verifiedEvidence = { verdict: ev.verdict, handle: ev.handle };
+		}
+
+		const vh = verifiedEvidence.handle;
+		setOwn(sanitized, port, {
+			state: "skipped",
+			port,
+			source: skip.source,
+			reason: skip.reason,
+			verdictHandle: {
+				id: vh.id,
+				kind: "VerdictRef",
+				sha256: vh.sha256,
+				...(vh.bytes !== undefined ? { bytes: vh.bytes } : {}),
+				...(vh.summary !== undefined ? { summary: vh.summary } : {}),
+			},
+			verdict: cloneJson(verifiedEvidence.verdict),
+		});
+	}
+
+	return { ok: true, presentDeclaredInputs, inputOutcomes: sanitized };
 }
 
 export type { AttemptIdentity };

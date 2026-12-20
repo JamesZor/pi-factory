@@ -519,7 +519,13 @@ export interface CommandRunRequest {
 	adapter: ResolvedCommandAdapter;
 	bundle: ExecutionBundle;
 	artifacts: ArtifactStore;
+	/** Genuinely present staged input handles ONLY (skipped ports are omitted). */
 	inputs: Readonly<Record<string, ArtifactHandle>>;
+	/**
+	 * Optional scheduler-certified per-port branch outcomes (including explicit skipped inputs
+	 * for incoming edges declaring `onSkipped: "pass_outcome"`).
+	 */
+	inputOutcomes?: Readonly<Record<string, BranchInputOutcome>>;
 	lease?: ResourceSlotLease;
 	signal?: AbortSignal;
 	attemptDir: string;
@@ -534,7 +540,13 @@ export interface AgentRunRequest {
 	adapter: ResolvedAgentAdapter;
 	bundle: ExecutionBundle;
 	artifacts: ArtifactStore;
+	/** Genuinely present staged input handles ONLY (skipped ports are omitted). */
 	inputs: Readonly<Record<string, ArtifactHandle>>;
+	/**
+	 * Optional scheduler-certified per-port branch outcomes (including explicit skipped inputs
+	 * for incoming edges declaring `onSkipped: "pass_outcome"`).
+	 */
+	inputOutcomes?: Readonly<Record<string, BranchInputOutcome>>;
 	lease?: ResourceSlotLease;
 	signal?: AbortSignal;
 	attemptDir: string;

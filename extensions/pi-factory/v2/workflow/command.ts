@@ -38,12 +38,25 @@
  *   "inputs": {
  *     "<port>": { "path": "<abs staged path>", "relPath": "inputs/<file>", "kind": "...", "sha256": "...", "bytes": 12 }
  *   },
+ *   "inputOutcomes": {
+ *     "<presentPort>": { "state": "present", "port": "...", "source": "...", "kind": "...", "sha256": "...", "bytes": 12 },
+ *     "<skippedPort>": {
+ *       "state": "skipped",
+ *       "port": "...",
+ *       "source": "...",
+ *       "reason": "upstream_skipped",
+ *       "verdictHandle": { "id": "...", "kind": "VerdictRef", "sha256": "...", "bytes": 12, "summary": "..." },
+ *       "verdict": { "v": 1, "status": "reject", "summary": "...", "code": "...", "reason": "..." }
+ *     }
+ *   },
  *   "declaredOutputs": { "<port>": "<ArtifactKind>" },
  *   "outputDir": "<attemptDir>/out",
  *   "outputManifestPath": "<attemptDir>/out/outputs.json",
  *   "scriptPath": "<snapshotDir>/<scriptRelPath>"
  * }
  * ```
+ * `inputs` contains ONLY genuinely staged present files; skipped ports never have files written
+ * to `inputs/`. `inputOutcomes` is included when `req.inputOutcomes` is supplied (no store paths).
  *
  * ### Output manifest (`<attemptDir>/out/outputs.json`)
  * When `declaredOutputs` is non-empty, the script must write a JSON object mapping every
@@ -83,6 +96,7 @@ import {
 	type CommandRunRequest,
 	type ExecutionBundle,
 } from "./contracts.ts";
+import { verifyAdapterInputOutcomes, type SanitizedInputOutcome } from "./attempts.ts";
 import { isPathInside } from "./policy.ts";
 import { isProcessOrGroupAlive } from "./slots.ts";
 
@@ -123,6 +137,7 @@ export interface CommandInputManifest {
 	attemptNumber: number;
 	iteration?: number;
 	adapterId: string;
+	/** Staged present input files ONLY; skipped ports never appear here. */
 	inputs: Record<
 		string,
 		{
@@ -133,6 +148,11 @@ export interface CommandInputManifest {
 			bytes?: number;
 		}
 	>;
+	/**
+	 * Explicit scheduler-certified per-port branch outcomes (present or skipped),
+	 * sanitized to exclude artifact store and host filesystem paths.
+	 */
+	inputOutcomes?: Record<string, SanitizedInputOutcome>;
 	declaredOutputs: Record<string, string>;
 	outputDir: string;
 	outputManifestPath: string;
@@ -552,7 +572,7 @@ export function createCommandAdapterRunner(options: CommandAdapterRunnerOptions 
 			}
 			const { attemptDir, outDir, tmpDir } = dirRes;
 
-			// 5. Stage inputs through the real ArtifactStore before spawning.
+			// 5. Verify optional BranchInputOutcome entries before staging ONLY genuinely present inputs.
 			const artifactTypes = resolveArtifactTypesForAdapter(req.bundle, adapter.adapterId);
 			const inputMaxBytes = Math.min(
 				req.bundle.manifest.effectiveLimits.maxArtifactBytes ?? DEFAULT_MAX_ARTIFACT_BYTES,
@@ -560,10 +580,26 @@ export function createCommandAdapterRunner(options: CommandAdapterRunnerOptions 
 			);
 			const declaredInputs = adapter.spec.inputs ?? {};
 			const declaredOutputs = adapter.spec.outputs ?? {};
+			const outcomesRes = await verifyAdapterInputOutcomes({
+				bundle: req.bundle,
+				artifacts: req.artifacts,
+				flowId: req.identity.flowId,
+				nodeKey: req.identity.nodeKey,
+				adapterId: adapter.adapterId,
+				adapterKind: "command",
+				inputs: req.inputs,
+				inputOutcomes: req.inputOutcomes,
+				declaredInputs,
+				artifactTypes,
+				defaultMaxBytes: inputMaxBytes,
+			});
+			if (!outcomesRes.ok) {
+				return { status: "failed", code: outcomesRes.code, error: outcomesRes.message, durationMs: elapsed() };
+			}
 			const stagedRes = await req.artifacts.stageAttemptInputs({
 				attemptDir,
 				inputs: req.inputs,
-				declaredInputs,
+				declaredInputs: outcomesRes.presentDeclaredInputs,
 				artifactTypes,
 				defaultMaxBytes: inputMaxBytes,
 			});
@@ -595,6 +631,7 @@ export function createCommandAdapterRunner(options: CommandAdapterRunnerOptions 
 				...(req.identity.iteration !== undefined ? { iteration: req.identity.iteration } : {}),
 				adapterId: adapter.adapterId,
 				inputs: manifestInputs,
+				...(outcomesRes.inputOutcomes !== undefined ? { inputOutcomes: outcomesRes.inputOutcomes } : {}),
 				declaredOutputs: { ...declaredOutputs },
 				outputDir: outDir,
 				outputManifestPath,
