@@ -257,8 +257,8 @@ export function councilCritiquePrompt(packet: RunPacket, seat: LensSpec, anonymi
 		"Judge strictly on technical merit, simplicity, invariants, and failure modes — do NOT guess authorship.",
 		"",
 		"CRITICAL BALLOT RULES (enforced mechanically; violations fail closed):",
-		`1. You MUST write a non-empty free-text critique for EVERY proposal (${labels.join(", ")}) inside "critiques" BEFORE ranking them.`,
-		`2. "ranking" MUST be an exact permutation of ${JSON.stringify(labels)} ordered from BEST (index 0) to WORST (index ${labels.length - 1}).`,
+		`1. You MUST write a non-empty free-text critique for EVERY proposal (${labels.join(", ")}) inside "critiques" BEFORE ranking them. "critiques" MUST contain ONLY the exact keys ${JSON.stringify(labels)} — no extra keys, placeholders, notes, or metadata.`,
+		`2. "ranking" MUST be an exact permutation of ${JSON.stringify(labels)} ordered from BEST (index 0) to WORST (index ${labels.length - 1}). Put the ranking ONLY in "ranking", never in "critiques".`,
 		`3. Do NOT flatten real architectural trade-offs: put irreducible design choices that require a human ruling in "clashes".`,
 		"",
 		"=== USER QUESTION (VERBATIM) ===",
@@ -304,7 +304,15 @@ export interface CouncilBallot {
 	clashes: Array<{ topic: string; positions: string[]; recommended?: string }>;
 }
 
-export type ParsedBallot = { ok: true; ballot: CouncilBallot } | { ok: false; reason: "parse_error"; detail: string };
+export type BallotMetadataRecoveryKey = "_unused" | "_note";
+
+export interface BallotMetadataRecovery {
+	key: BallotMetadataRecoveryKey;
+}
+
+export type ParsedBallot =
+	| { ok: true; ballot: CouncilBallot; recoveredMetadata?: BallotMetadataRecovery }
+	| { ok: false; reason: "parse_error"; detail: string };
 
 function isJsonWhitespace(ch: string | undefined): boolean {
 	return ch === " " || ch === "\t" || ch === "\n" || ch === "\r";
@@ -499,14 +507,34 @@ export function parseCouncilBallot(text: string, expectedLabels: readonly string
 	}
 	const rawCrit = o.critiques as Record<string, unknown>;
 	const critiques: Record<string, string> = {};
+	const seenCrit = new Set<string>();
 	const expectedSet = new Set(expectedLabels);
+	let extraMeta: { key: BallotMetadataRecoveryKey; value: unknown } | undefined;
 	for (const [k, v] of Object.entries(rawCrit)) {
 		const label = normLabel(k);
-		if (!expectedSet.has(label)) return { ok: false, reason: "parse_error", detail: `unknown proposal label in critiques: ${JSON.stringify(k)}` };
-		if (typeof v !== "string" || !v.trim()) {
-			return { ok: false, reason: "parse_error", detail: `critique for Proposal ${label} must be a non-empty string` };
+		if (expectedSet.has(label)) {
+			if (seenCrit.has(label)) {
+				return { ok: false, reason: "parse_error", detail: `duplicate proposal label in critiques: ${JSON.stringify(k)} (normalizes to ${label})` };
+			}
+			if (typeof v !== "string" || !v.trim()) {
+				return { ok: false, reason: "parse_error", detail: `critique for Proposal ${label} must be a non-empty string` };
+			}
+			seenCrit.add(label);
+			critiques[label] = v.trim();
+			continue;
 		}
-		critiques[label] = v.trim();
+		if (expectedLabels.length > 0 && (k === "_unused" || k === "_note")) {
+			if (extraMeta !== undefined) {
+				return {
+					ok: false,
+					reason: "parse_error",
+					detail: `multiple stray metadata keys in critiques: ${JSON.stringify(extraMeta.key)} and ${JSON.stringify(k)}`,
+				};
+			}
+			extraMeta = { key: k, value: v };
+			continue;
+		}
+		return { ok: false, reason: "parse_error", detail: `unknown proposal label in critiques: ${JSON.stringify(k)}` };
 	}
 	for (const label of expectedLabels) {
 		if (!critiques[label]) return { ok: false, reason: "parse_error", detail: `missing critique for Proposal ${label}` };
@@ -525,6 +553,26 @@ export function parseCouncilBallot(text: string, expectedLabels: readonly string
 		if (seen.has(label)) return { ok: false, reason: "parse_error", detail: `duplicate proposal label in ranking: ${label}` };
 		seen.add(label);
 		ranking.push(label);
+	}
+
+	let recoveredMetadata: BallotMetadataRecovery | undefined;
+	if (extraMeta !== undefined) {
+		if (extraMeta.key === "_unused") {
+			if (extraMeta.value !== "") {
+				return { ok: false, reason: "parse_error", detail: 'invalid stray metadata in critiques: "_unused" must be an empty string' };
+			}
+			recoveredMetadata = { key: "_unused" };
+		} else {
+			const expectedNote = `Ranking is ${ranking.join(" > ")}.`;
+			if (typeof extraMeta.value !== "string" || extraMeta.value !== expectedNote) {
+				return {
+					ok: false,
+					reason: "parse_error",
+					detail: `invalid stray metadata in critiques: "_note" must exactly equal ${JSON.stringify(expectedNote)}`,
+				};
+			}
+			recoveredMetadata = { key: "_note" };
+		}
 	}
 
 	if (o.agreements !== undefined && !Array.isArray(o.agreements)) return { ok: false, reason: "parse_error", detail: '"agreements" must be an array' };
@@ -561,7 +609,8 @@ export function parseCouncilBallot(text: string, expectedLabels: readonly string
 		clashes.push({ topic, positions, recommended });
 	}
 
-	return { ok: true, ballot: { critiques, ranking, agreements, traps, clashes } };
+	const ballot: CouncilBallot = { critiques, ranking, agreements, traps, clashes };
+	return recoveredMetadata ? { ok: true, ballot, recoveredMetadata } : { ok: true, ballot };
 }
 
 // --- Stage-3 deterministic clash-preserving synthesis ----------------------------------
