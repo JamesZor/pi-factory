@@ -4,11 +4,14 @@
  *
  * Model routing: `cli:claude`, `cli:claude/<model>`, `cli:agy`, `cli:agy/<model>`.
  * Poka-yokes:
- *  - `stdio: ["ignore", "pipe", "pipe"]` (stdin is /dev/null: the child can never block on a prompt),
+ *  - `stdio: ["ignore", "pipe", "pipe"]` for normal runs and probes (stdin is /dev/null: the child can never block on a prompt);
+ *    oversized `cli:agy` prompts (> `AGY_PRINT_ARG_MAX_BYTES` UTF-8 for `--print=<prompt>\0`) instead pipe a single
+ *    `stream-json` user message on stdin followed by EOF to avoid Linux `E2BIG` on single argv entries,
  *  - `detached: true` + process-group SIGTERM → SIGKILL teardown on wall/idle timeout, abort, and after exit
  *    (grandchildren never linger), `PI_FACTORY_CHILD=1`,
  *  - `model` / `sessionFile` values starting with "-" or containing control characters are rejected before spawn,
- *  - the prompt is always passed after a literal `"--"`, so a prompt starting with "-" cannot inject flags,
+ *  - short `claude` prompts follow a literal `"--"`; short `agy` prompts use `--print=<prompt>`; oversized `agy` prompts
+ *    are never placed in argv/env/temp files and cannot inject CLI flags,
  *  - child stderr goes to `stderrLogPath` + a bounded tail, never to the parent TUI,
  *  - 429 / rate-limit / quota / expired OAuth failures classify as `quota_paused`, preserving the session id,
  *  - all `listModels()` / `checkQuota()` probe subprocesses use no-shell spawn, `detached: true`, bounded timeout,
@@ -84,36 +87,73 @@ export interface CliArgsInput {
 	readOnly?: boolean;
 }
 
-/** Exact argv for one headless CLI run (validated; the prompt always follows `"--"`). */
-export function buildCliArgs(backend: CliBackend, o: CliArgsInput): string[] {
+export interface CliInvocation {
+	args: string[];
+	/** One NDJSON user message to write to stdin followed by EOF for oversized `cli:agy` prompts. */
+	stdin?: string;
+}
+
+/**
+ * Conservative UTF-8 byte cap for `agy`'s single `--print=<prompt>` argv entry (including `--print=`
+ * and trailing NUL), leaving >8 KiB headroom below Linux's 128 KiB `MAX_ARG_STRLEN`.
+ */
+export const AGY_PRINT_ARG_MAX_BYTES = 120 * 1024;
+const AGY_PRINT_ARG_OVERHEAD_BYTES = Buffer.byteLength("--print=", "utf8") + 1;
+
+function shouldUseAgyStdin(prompt: string): boolean {
+	return Buffer.byteLength(prompt, "utf8") + AGY_PRINT_ARG_OVERHEAD_BYTES > AGY_PRINT_ARG_MAX_BYTES;
+}
+
+/**
+ * Exact argv (and optional NDJSON stdin payload) for one headless CLI run.
+ * Validates `model`, `sessionFile`, and NUL bytes in `prompt`.
+ * For `cli:agy` prompts whose UTF-8 `--print=<prompt>\0` entry exceeds `AGY_PRINT_ARG_MAX_BYTES`,
+ * switches to `--input-format stream-json --output-format stream-json` without `--print`/`-p` and
+ * returns a single `{"event":"user","message":{"content":prompt}}\n` stdin payload.
+ */
+export function buildCliInvocation(backend: CliBackend, o: CliArgsInput): CliInvocation {
 	assertSafeCliValue("model", o.model);
 	assertSafeCliValue("sessionFile", o.sessionFile);
 	if (o.prompt.includes("\0")) throw new CliArgError("prompt must not contain NUL bytes");
 	const model = o.model ? ["--model", o.model] : [];
 	const resume = o.sessionFile ? ["--resume", o.sessionFile] : [];
 	if (backend === "claude") {
-		return [
-			"-p",
-			"--output-format",
-			"json",
-			"--permission-prompts",
-			"none",
-			...(o.readOnly ? ["--permission-mode", "plan", "--disallowedTools", "Edit", "Write", "NotebookEdit"] : ["--permission-mode", "bypassPermissions"]),
-			...model,
-			...resume,
-			"--",
-			o.prompt,
-		];
+		return {
+			args: [
+				"-p",
+				"--output-format",
+				"json",
+				"--permission-prompts",
+				"none",
+				...(o.readOnly ? ["--permission-mode", "plan", "--disallowedTools", "Edit", "Write", "NotebookEdit"] : ["--permission-mode", "bypassPermissions"]),
+				...model,
+				...resume,
+				"--",
+				o.prompt,
+			],
+		};
 	}
-	if (o.readOnly) {
-		// In agy print mode, any unapproved Bash inspection (e.g. `git diff` or `node --test`) triggers
-		// `CancelCascadeInvocation` with empty stdout instead of returning a tool error. Use `--mode auto`
-		// inside `--sandbox` + `allowNonWorkspaceAccess:false`; FactoryEngine's SHA-256 treeDigest enforces
-		// fail-closed `DIRTY_MUTATION` if a read-only seat ever mutates a single byte.
-		const readOnlySettings = JSON.stringify({ allowNonWorkspaceAccess: false });
-		return ["--output-format", "stream-json", "--disable-slash-commands", "--sandbox", "--mode", "auto", "--settings", readOnlySettings, ...model, ...resume, `--print=${o.prompt}`];
+	// In agy print mode, any unapproved Bash inspection (e.g. `git diff` or `node --test`) triggers
+	// `CancelCascadeInvocation` with empty stdout instead of returning a tool error. Use `--mode auto`
+	// inside `--sandbox` + `allowNonWorkspaceAccess:false`; FactoryEngine's SHA-256 treeDigest enforces
+	// fail-closed `DIRTY_MUTATION` if a read-only seat ever mutates a single byte.
+	const settings = o.readOnly ? ["--settings", JSON.stringify({ allowNonWorkspaceAccess: false })] : [];
+	if (shouldUseAgyStdin(o.prompt)) {
+		return {
+			args: ["--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands", "--sandbox", "--mode", "auto", ...settings, ...model, ...resume],
+			stdin: `${JSON.stringify({ event: "user", message: { content: o.prompt } })}\n`,
+		};
 	}
-	return ["--output-format", "stream-json", "--disable-slash-commands", "--sandbox", "--mode", "auto", ...model, ...resume, `--print=${o.prompt}`];
+	return {
+		args: ["--output-format", "stream-json", "--disable-slash-commands", "--sandbox", "--mode", "auto", ...settings, ...model, ...resume, `--print=${o.prompt}`],
+	};
+}
+
+/** For argv-only callers. Never return a command that silently drops the prompt. */
+export function buildCliArgs(backend: CliBackend, o: CliArgsInput): string[] {
+	const invocation = buildCliInvocation(backend, o);
+	if (invocation.stdin !== undefined) throw new CliArgError("large agy prompt requires stdin; use buildCliInvocation instead");
+	return invocation.args;
 }
 
 const BIN_ENV: Record<CliBackend, string> = { claude: "PI_FACTORY_CLAUDE_BIN", agy: "PI_FACTORY_AGY_BIN" };
@@ -924,18 +964,81 @@ async function runProbeProcess(
 	return { ok, stdout, stderr, exitCode: code, signal: sig, timedOut, aborted, effectiveTimeoutMs: timeoutMs, spawnError };
 }
 
+interface StdinWriteHandle {
+	done: Promise<void>;
+	failed: () => boolean;
+	error: () => string | undefined;
+	finished: () => boolean;
+	destroy: () => void;
+}
+
+const STDIN_SETTLE_TIMEOUT_MS = 200;
+
+/** Write one NDJSON message to `child.stdin` and close it, absorbing pipe errors without unhandled rejections. */
+function startStdinWrite(stdin: NonNullable<ChildProcess["stdin"]>, payload: string): StdinWriteHandle {
+	let failed = false;
+	let finished = false;
+	let errorMsg: string | undefined;
+	let settled = false;
+	let resolveDone!: () => void;
+	const done = new Promise<void>((resolve) => {
+		resolveDone = () => {
+			if (settled) return;
+			settled = true;
+			resolve();
+		};
+	});
+	const recordError = (err: Error) => {
+		if (!failed) {
+			failed = true;
+			errorMsg = err.message;
+		}
+	};
+	stdin.on("error", recordError);
+	// Finish means handed to the kernel, not read by the child. Require a terminal Agy result too.
+	stdin.on("finish", () => {
+		if (!failed) finished = true;
+	});
+	stdin.on("close", resolveDone);
+	try {
+		stdin.write(payload, "utf8", (err) => {
+			if (err) recordError(err);
+		});
+		stdin.end(() => {
+			if (!failed) finished = true;
+		});
+	} catch (err) {
+		recordError(err as Error);
+		resolveDone();
+	}
+	return {
+		done,
+		failed: () => failed,
+		error: () => errorMsg,
+		finished: () => finished,
+		destroy: () => {
+			try {
+				if (!stdin.destroyed) stdin.destroy();
+			} catch {
+				// ignore teardown errors
+			}
+		},
+	};
+}
+
 /** Shared headless CLI execution engine used by `AgyRunner`, `ClaudeCliRunner`, and `ExternalCliRunner`. */
 async function executeCliRun(backend: CliBackend, bin: string, ref: CliModelRef, opts: RunOptions, runnerOpts: CliRunnerOptions): Promise<RunnerResult> {
 	const telemetry: RunnerTelemetry = { turn: 0, activity: "starting", inputTokens: 0, outputTokens: 0, totalTokens: 0, cost: 0 };
 	const base = { telemetry, stderrTail: "", exitCode: null, signal: null, sessionFile: opts.sessionFile, sessionId: opts.sessionFile };
 
-	let args: string[];
+	let invocation: CliInvocation;
 	try {
-		args = buildCliArgs(backend, { prompt: opts.prompt, model: ref.model, sessionFile: opts.sessionFile, readOnly: opts.readOnly });
+		invocation = buildCliInvocation(backend, { prompt: opts.prompt, model: ref.model, sessionFile: opts.sessionFile, readOnly: opts.readOnly });
 	} catch (err) {
 		return { ...base, status: "error", text: "", error: (err as Error).message };
 	}
 	if (opts.signal?.aborted) return { ...base, status: "aborted", text: "", error: "aborted before start" };
+	const usesAgyStdin = backend === "agy" && invocation.stdin !== undefined;
 
 	const timeoutMs = opts.timeoutMs ?? runnerOpts.defaultTimeoutMs ?? 30 * 60_000;
 	const idleTimeoutMs = opts.idleTimeoutMs ?? runnerOpts.defaultIdleTimeoutMs ?? 10 * 60_000;
@@ -962,12 +1065,12 @@ async function executeCliRun(backend: CliBackend, bin: string, ref: CliModelRef,
 			stderrLog.end(() => resolve());
 		});
 
-	const { command, argv } = spawnCommand(bin, args);
+	const { command, argv } = spawnCommand(bin, invocation.args);
 	let child: ChildProcess;
 	try {
 		child = spawn(command, argv, {
 			cwd: opts.cwd,
-			stdio: ["ignore", "pipe", "pipe"],
+			stdio: [usesAgyStdin ? "pipe" : "ignore", "pipe", "pipe"],
 			detached: true,
 			env: { ...process.env, ...runnerOpts.env, PI_FACTORY_CHILD: "1" },
 		});
@@ -975,9 +1078,15 @@ async function executeCliRun(backend: CliBackend, bin: string, ref: CliModelRef,
 		await closeLog();
 		return { ...base, status: "error", text: "", error: `spawn failed: ${(err as Error).message}` };
 	}
+	if (usesAgyStdin && !child.stdin) {
+		signalGroup(child, "SIGKILL");
+		await closeLog();
+		return { ...base, status: "error", text: "", error: "agy stdin pipe unavailable" };
+	}
 	runnerOpts.onSpawn?.(child);
+	const stdinHandle = usesAgyStdin && child.stdin ? startStdinWrite(child.stdin, invocation.stdin!) : undefined;
 	telemetry.turn = backend === "agy" ? 0 : 1;
-	telemetry.activity = `${backend} -p running`;
+	telemetry.activity = usesAgyStdin ? `${backend} stream-json stdin running` : `${backend} -p running`;
 	emit();
 
 	const stdoutChunks: Buffer[] = [];
@@ -1026,6 +1135,7 @@ async function executeCliRun(backend: CliBackend, bin: string, ref: CliModelRef,
 	const terminate = (status: RunnerStatus, message: string) => {
 		if (failure || exited) return;
 		failure = { status, message };
+		stdinHandle?.destroy();
 		signalGroup(child, "SIGTERM");
 		killTimer = setTimeout(() => signalGroup(child, "SIGKILL"), graceMs);
 	};
@@ -1080,6 +1190,7 @@ async function executeCliRun(backend: CliBackend, bin: string, ref: CliModelRef,
 		let exitSigSeen: string | null = null;
 		child.on("error", (err) => {
 			spawnError = err.message;
+			stdinHandle?.destroy();
 			if (!done) {
 				done = true;
 				resolve({ code: null, sig: null });
@@ -1117,6 +1228,19 @@ async function executeCliRun(backend: CliBackend, bin: string, ref: CliModelRef,
 		if (child.pid) process.kill(-child.pid, "SIGKILL");
 	} catch {
 		// group already gone
+	}
+	if (stdinHandle) {
+		let stdinTimer: ReturnType<typeof setTimeout> | undefined;
+		await Promise.race([
+			stdinHandle.done,
+			new Promise<void>((resolve) => {
+				stdinTimer = setTimeout(() => {
+					stdinHandle.destroy();
+					resolve();
+				}, STDIN_SETTLE_TIMEOUT_MS);
+			}),
+		]);
+		if (stdinTimer) clearTimeout(stdinTimer);
 	}
 	await closeLog();
 
@@ -1176,9 +1300,18 @@ async function executeCliRun(backend: CliBackend, bin: string, ref: CliModelRef,
 		const quota = [parsed.errorText, parsed.text, stderrText].find((m) => isQuotaError(m));
 		status = quota ? "quota_paused" : "error";
 		error = quota ? `${backend} quota/auth paused: ${(quota.length > 600 ? quota.slice(-600) : quota).trim()}` : msg;
+	} else if (stdinHandle?.failed()) {
+		status = "error";
+		error = `${backend} stdin write failed: ${stdinHandle.error() ?? "pipe closed before prompt was sent"}`;
+	} else if (stdinHandle && !stdinHandle.finished()) {
+		status = "error";
+		error = `${backend} exited before stdin prompt finished sending`;
 	} else if (droppedTerminalFrame) {
 		status = "error";
 		error = `agy stream dropped oversized frame (> ${MAX_STREAM_LINE_CHARS} chars) without a recoverable result`;
+	} else if (usesAgyStdin && !hasVerifiedAgyResult) {
+		status = "error";
+		error = "agy stream-json stdin run exited without a terminal result event";
 	} else if (stdoutTruncated && !(usedAgyStream && hasVerifiedAgyResult)) {
 		status = "error";
 		error = `stdout exceeded ${STDOUT_CAP} bytes`;

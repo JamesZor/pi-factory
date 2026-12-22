@@ -5,6 +5,7 @@ import path from "node:path";
 import { after, describe, it } from "node:test";
 
 import {
+	AGY_PRINT_ARG_MAX_BYTES,
 	AgyRunner,
 	CLI_BACKENDS,
 	CLI_MODEL_PREFIX,
@@ -12,6 +13,7 @@ import {
 	CompositeRunner,
 	ExternalCliRunner,
 	buildCliArgs,
+	buildCliInvocation,
 	parseAgyModelsOutput,
 	parseCliModel,
 	parseCliOutput,
@@ -1042,6 +1044,14 @@ describe("AgyRunner — stream-json args, parseCliOutput(), and live telemetry s
 
 		const claudeArgs = buildCliArgs("claude", { prompt: "hello" });
 		assert.equal(claudeArgs[claudeArgs.indexOf("--output-format") + 1], "json");
+
+		const smallAgyInv = buildCliInvocation("agy", { prompt: "ship it", model: "gemini-4-neon", sessionFile: "conv-123" });
+		assert.equal(smallAgyInv.stdin, undefined);
+		assert.deepEqual(smallAgyInv.args, agyBuild);
+
+		const bigClaudeInv = buildCliInvocation("claude", { prompt: "x".repeat(AGY_PRINT_ARG_MAX_BYTES + 1024) });
+		assert.equal(bigClaudeInv.stdin, undefined);
+		assert.equal(bigClaudeInv.args[bigClaudeInv.args.indexOf("--output-format") + 1], "json");
 	});
 
 	it("parseCliOutput() handles agy stream-json NDJSON, error statuses, text_delta fallback, cache_read_tokens, and legacy JSON", () => {
