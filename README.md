@@ -1,5 +1,7 @@
 # `pi-factory` — Multi-Agent Orchestration, Durable Ticket Swimlanes & Controlled Memory for Pi
 
+> **Integration Wiki:** Start at [`docs/integrations/README.md`](docs/integrations/README.md) for the read-only offline quickstart, [CLI subprocess contract](docs/integrations/cli-contract.md), [Pi harness tools & routing](docs/integrations/pi-harness.md), [human-only operator guide](docs/integrations/operator-guide.md), and [troubleshooting](docs/integrations/troubleshooting.md).
+
 `pi-factory` is a standalone, zero-runtime-dependency **Pi 1.10+ package** combining:
 
 1. **V1 Zero-Ceremony Ad-Hoc Orchestration** *(works in any repo with zero setup or repo files)*:
@@ -17,9 +19,9 @@
 
 ## Installation
 
-Add `/home/james/Projects/pi-factory` to your Pi `packages` list in `~/.pi/agent/settings.json` (or install via `pi install /home/james/Projects/pi-factory`), then run `/reload` inside Pi.
+Add `/path/to/pi-factory` to your Pi `packages` list in `~/.pi/agent/settings.json` (or install via `pi install /path/to/pi-factory`), then run `/reload` inside Pi.
 
-Verify the full test suite (`574` tests across `103` suites):
+Run the manifest check, TypeScript typecheck, and offline test suite:
 
 ```bash
 ./scripts/check.sh
@@ -117,7 +119,7 @@ Every builder seat, reviewer lens, and council seat accepts:
 
 For artifact-only declarative graphs (no checkout writes, no branch commits — distinct from `branch_build` ticket publishing to `refs/heads/factory/<flow>` and `/factory land`), use `pi-factory workflow` from the headless CLI or `/factory workflow` inside Pi. Both share the same parser, `WorkflowManager`, and interactive confirmation rules. **Approval is not a sandbox:** it binds exact committed bytes and pinned executables, but approved code still runs as your OS user.
 
-> **Scope note:** E5 is verified offline on Linux only (base `f1831a8`, E5-09 at `151f30d`, 9/9 black-box CLI acceptance, 990 tests). It is **not merged**, has no live downstream integration, and makes no merge or live-readiness claim. See [`ARCHITECTURE-V2.md`](ARCHITECTURE-V2.md) for the trust model, E5-09 evidence, recovery/exit-code tables, and known limitations.
+> **Scope note:** Project-local workflows are verified offline on Linux only (zero runtime dependencies; tested on Node 26). No live provider, network, or downstream integration claim is made, and remote/cluster execution is out of scope. See [`ARCHITECTURE-V2.md`](ARCHITECTURE-V2.md) for the trust model, recovery/exit-code tables, and known limitations, and [`docs/integrations/operator-guide.md`](docs/integrations/operator-guide.md) for human-only approval and reconciliation rules.
 
 ### Offline Walkthrough (`tests/fixtures/e5-mock/`, modeled on `createMockProject`)
 
@@ -229,9 +231,15 @@ node "$FACTORY_REPO/bin/pi-factory.mjs" workflow list --cwd "$REPO" --format jso
 node "$FACTORY_REPO/bin/pi-factory.mjs" workflow preview mock-research --rev HEAD --cwd "$REPO" --format json
 
 # 3. Genuine human approval (interactive TTY only — do NOT automate outside isolated test PTYs).
-#    Inspect executable inputs first; with --format json, preview and "bundleSha256> " go to stderr.
-#    Stdout receives JSON only. No automatic git commit is made.
-node "$FACTORY_REPO/bin/pi-factory.mjs" workflow approve mock-research --rev HEAD --cwd "$REPO" --format json
+#    Inspect scripts, args, binary pins, and policy first.
+#    Plain ASCII is recommended here; if you add --format json, preview and "bundleSha256> " go to stderr
+#    while stdout receives JSON only.
+#    At the `bundleSha256> ` prompt, enter ONLY the full 64-hex digest printed after `bundle:`
+#    (JSON field `bundleSha256`) — NOT the label, pipes, `wf:`, `policy:`, `rcpt:`, or the output
+#    banner `WORKFLOW APPROVED: mock-research` (which is confirmation OUTPUT after approval succeeds).
+#    On `DIGEST_MISMATCH`, neither tracked spec approvals nor local receipts are written; check
+#    current authorization with `workflow preview` before retrying. No automatic git commit is made.
+node "$FACTORY_REPO/bin/pi-factory.mjs" workflow approve mock-research --rev HEAD --cwd "$REPO"
 
 # 4. Run with --input port=file (repeat --input for multiple ports)
 node "$FACTORY_REPO/bin/pi-factory.mjs" workflow run mock-research --flow demo-a --input brief="$WORK/brief.json" --cwd "$REPO" --format json
@@ -254,7 +262,8 @@ Run `node bin/pi-factory.mjs help workflow` for exact syntax. Cancel requests te
 
 ## Documentation Map
 
-- **`README.md`** *(this file)* — Operator quickstart, commands, shortcuts, model routing, and presets.
+- **`README.md`** *(this file)* — Operator quickstart, commands, shortcuts, model routing, presets, and canonical offline workflow walkthrough.
+- **[`docs/integrations/README.md`](docs/integrations/README.md)** — Versioned integration wiki: interface chooser, [CLI subprocess contract](docs/integrations/cli-contract.md), [Pi harness tools & routing](docs/integrations/pi-harness.md), [operator guide](docs/integrations/operator-guide.md), and [troubleshooting](docs/integrations/troubleshooting.md).
 - **`ARCHITECTURE-V2.md`** — V2 4-seat Council synthesis, 4-node Graph Kernel, `TmuxTicketRunner` sidecar IPC protocol, lazy rebase (`H0 → H1`) + `git update-ref` CAS contract, multi-process locking, 3-tier memory rules, and E5 project-local workflow trust/recovery/evidence details.
 - **`ARCHITECTURE.md`** — V1 architecture (`review_only`, `build_review`, `council`, `parallel_lanes`, `ScratchWorktree`, `PiRpcRunner`, `ExternalCliRunner`).
 - **`docs/v2-design-brief.md` & `workbench/v2.html`** — `Q1–Q14` Grill decisions, User Stories `US-1..US-7`, and the interactive Pi `dark.json` HTML simulator for `V1–V7` (`workbench/index.html` for V1 `D1–D6`).
