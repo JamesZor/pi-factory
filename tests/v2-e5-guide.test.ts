@@ -294,7 +294,6 @@ describe("E5-10 guide & skills guard", () => {
 	it("records E5-09 evidence, trust semantics, recovery rules, exit codes, and known limitations in ARCHITECTURE-V2.md", () => {
 		const arch = docs[1]!.text;
 		const readme = docs[0]!.text;
-		const combined = `${readme}\n${arch}`;
 
 		// Exact A-rejected deterministic report SHA-256 verified against report schema
 		const expectedARejectedSha = computeARejectedReportSha256();
@@ -358,8 +357,9 @@ describe("E5-10 guide & skills guard", () => {
 		);
 		assert.deepEqual(badHandEdit, [], `Docs must never show commands mutating workflow state/receipts/leases: ${badHandEdit.join(" | ")}`);
 
-		// README must also point out non-sandbox, human-only boundaries, and not claiming merge readiness
-		assert.match(combined, /not merged|not claim merge|do not claim merge|before any merge/i);
+		// README must state permanent offline scope caveats, non-sandbox, and human-only boundaries
+		assert.match(readme, /offline on Linux|Linux only/i);
+		assert.match(readme, /no live provider|no live downstream/i);
 		assert.match(readme, /not a sandbox/i);
 		assert.match(readme, /keep_blocked|reconcile/i);
 	});
