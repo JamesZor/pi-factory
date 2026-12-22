@@ -50,6 +50,9 @@ test("council normalization does not bypass ballot syntax, duplicate checks or k
 		['{"critiques":{"A":"a"},"ranking":["A",,],}', /malformed JSON/],
 		['{"critiques":{"A":"a","A":"b",},"ranking":["A",],}', /duplicate JSON key/],
 		['{"ranking":["A",],"critiques":{"A":"a",},}', /critique-before-ranking/],
+		['{"critiques":{"A":"a","Proposal A":"b",},"ranking":["A",],}', /duplicate proposal label in critiques/],
+		['{"critiques":{"A":"a","_unused":"x",},"ranking":["A",],}', /_unused/],
+		['{"critiques":{"A":"a","_unused":"","_note":"Ranking is A.",},"ranking":["A",],}', /multiple/],
 	] as const) {
 		const parsed = parseCouncilBallot(fenced(body), ["A"]);
 		assert.equal(parsed.ok, false);

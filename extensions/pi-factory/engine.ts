@@ -1372,6 +1372,12 @@ export class FactoryEngine {
 			s.status = "done";
 			s.activity = `ranked ${parsed.ballot.ranking.join(">")}`;
 			s.epistemic = parsed.ballot.clashes.length ? `Ranked · ${parsed.ballot.clashes.length} clash(es)` : "Ranked · clean";
+			if (parsed.recoveredMetadata) {
+				const { key } = parsed.recoveredMetadata;
+				s.activity += ` (recovered ${key})`;
+				s.epistemic += ` · recovered ${key}`;
+				this.emit("council_ballot_metadata_recovered", { seat: s.id, label: s.label, model: s.model, key });
+			}
 			validBallots.push({ seatLabel: s.label, model: s.model, ballot: parsed.ballot });
 		});
 		this.emit("council_critique_end", { validBallots: validBallots.length });

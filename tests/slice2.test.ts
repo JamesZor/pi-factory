@@ -12,6 +12,7 @@ import { captureWorkingTreeDigest } from "../extensions/pi-factory/context.ts";
 import {
 	CouncilConfigError,
 	anonymizeProposals,
+	councilCritiquePrompt,
 	parseCouncilBallot,
 	resolveCouncilSeats,
 	scrubProposalIdentity,
@@ -489,6 +490,317 @@ describe("Pillar 2 — Model Council & ShowMe HTML Comparator", () => {
 		const dirtyRes = await new FactoryEngine({ runner: dirtyRunner, runsRoot: RUNS }, { mode: "council", task: "q", contextCard: "c", cwd: dir }).run();
 		assert.equal(dirtyRes.status, "needs_you");
 		assert.equal(dirtyRes.needsYouReason, "DIRTY_MUTATION");
+	});
+
+	test("T-04: stray critique metadata recovery, alias collision rejection, and fail-closed boundaries", () => {
+		const prompt = councilCritiquePrompt(
+			{
+				runId: "r-prompt",
+				mode: "council",
+				verbatimPrompt: "Design it",
+				contextCard: "ctx",
+				cwd: TMP,
+				owns: [],
+				builderModel: "cpro/claude-opus-5-5",
+				lenses: [],
+				maxRepairs: 0,
+				createdAt: "2026-12-22T00:00:00Z",
+			},
+			{ name: "judge", model: "cpro/claude-opus-5-5" },
+			[
+				{ label: "A", seatIndex: 0, seatId: "c0", seatLabel: "s0", model: "m0", family: "anthropic", rawText: "pA", scrubbedText: "pA" },
+				{ label: "B", seatIndex: 1, seatId: "c1", seatLabel: "s1", model: "m1", family: "openai", rawText: "pB", scrubbedText: "pB" },
+				{ label: "C", seatIndex: 2, seatId: "c2", seatLabel: "s2", model: "m2", family: "google", rawText: "pC", scrubbedText: "pC" },
+			],
+		);
+		assert.match(prompt, /ONLY the exact keys \["A","B","C"\]/);
+		assert.match(prompt, /no extra keys, placeholders, notes, or metadata/i);
+		assert.match(prompt, /ranking ONLY in "ranking"/i);
+		assert.doesNotMatch(prompt, /_unused|_note/);
+
+		// Exact minimal examples from the ticket, without extra fields or prose.
+		for (const [raw, key, expectedOrder] of [
+			['{"critiques":{"A":"a","B":"b","C":"c","D":"d","_note":"Ranking is D > A > B > C."},"ranking":["D","A","B","C"]}', "_note", "DABC"],
+			['{"critiques":{"A":"a","B":"b","C":"c","_unused":""},"ranking":["C","A","B"]}', "_unused", "CAB"],
+		] as const) {
+			const parsed = parseCouncilBallot(`\`\`\`json\n${raw}\n\`\`\``, [...expectedOrder].sort());
+			assert.ok(parsed.ok);
+			assert.equal(parsed.recoveredMetadata?.key, key);
+			assert.deepEqual(parsed.ballot.ranking, [...expectedOrder]);
+		}
+
+		const sonnetBase = {
+			critiques: { A: "Critique A", B: "Critique B", C: "Critique C", D: "Critique D" },
+			ranking: ["D", "A", "B", "C"],
+			agreements: ["Shared invariant"],
+			traps: ["Subtle race"],
+			clashes: [{ topic: "Storage", positions: ["Proposal A: SQLite", "Proposal D: JSONL"], recommended: "JSONL" }],
+		};
+		const sonnetCanonical = parseCouncilBallot(`Prose before.\n\`\`\`json\n${JSON.stringify(sonnetBase)}\n\`\`\`\nProse after.`, ["A", "B", "C", "D"]);
+		const sonnetRecovered = parseCouncilBallot(
+			`Review complete.\n\`\`\`json\n${JSON.stringify({ ...sonnetBase, critiques: { ...sonnetBase.critiques, _note: "Ranking is D > A > B > C." } })}\n\`\`\`\nDone.`,
+			["A", "B", "C", "D"],
+		);
+		assert.equal(sonnetCanonical.ok, true);
+		assert.equal(sonnetRecovered.ok, true);
+		if (sonnetCanonical.ok && sonnetRecovered.ok) {
+			assert.equal(sonnetCanonical.recoveredMetadata, undefined);
+			assert.deepEqual(sonnetRecovered.recoveredMetadata, { key: "_note" });
+			assert.deepEqual(sonnetRecovered.ballot, sonnetCanonical.ballot);
+			assert.equal("_note" in sonnetRecovered.ballot.critiques, false);
+		}
+
+		// Normalized ranking labels ("Proposal D", ...) still match exact normalized _note string.
+		const sonnetNormRank = parseCouncilBallot(
+			`\`\`\`json\n${JSON.stringify({
+				critiques: { ...sonnetBase.critiques, _note: "Ranking is D > A > B > C." },
+				ranking: ["Proposal D", "Proposal A", "Proposal B", "Proposal C"],
+			})}\n\`\`\``,
+			["A", "B", "C", "D"],
+		);
+		assert.equal(sonnetNormRank.ok, true);
+		if (sonnetNormRank.ok) {
+			assert.deepEqual(sonnetNormRank.recoveredMetadata, { key: "_note" });
+			assert.deepEqual(sonnetNormRank.ballot.ranking, ["D", "A", "B", "C"]);
+		}
+
+		const opusBase = {
+			critiques: { A: "Critique A", B: "Critique B", C: "Critique C" },
+			ranking: ["C", "A", "B"],
+			agreements: ["Keep small"],
+			traps: ["Timeout leak"],
+			clashes: [],
+		};
+		const opusCanonical = parseCouncilBallot(`\`\`\`json\n${JSON.stringify(opusBase)}\n\`\`\``, ["A", "B", "C"]);
+		const opusRecovered = parseCouncilBallot(
+			`Thoughts first.\n\`\`\`json\n${JSON.stringify({ ...opusBase, critiques: { ...opusBase.critiques, _unused: "" } })}\n\`\`\``,
+			["A", "B", "C"],
+		);
+		assert.equal(opusCanonical.ok, true);
+		assert.equal(opusRecovered.ok, true);
+		if (opusCanonical.ok && opusRecovered.ok) {
+			assert.equal(opusCanonical.recoveredMetadata, undefined);
+			assert.deepEqual(opusRecovered.recoveredMetadata, { key: "_unused" });
+			assert.deepEqual(opusRecovered.ballot, opusCanonical.ballot);
+			assert.equal("_unused" in opusRecovered.ballot.critiques, false);
+		}
+
+		// Normal supported single-alias normalization stays accepted.
+		const singleAlias = parseCouncilBallot(
+			'```json\n{"critiques":{"Proposal A":"solid","Proposal B":"simple"},"ranking":["Proposal B","Proposal A"]}\n```',
+			["A", "B"],
+		);
+		assert.equal(singleAlias.ok, true);
+		if (singleAlias.ok) {
+			assert.equal(singleAlias.recoveredMetadata, undefined);
+			assert.deepEqual(singleAlias.ballot.critiques, { A: "solid", B: "simple" });
+			assert.deepEqual(singleAlias.ballot.ranking, ["B", "A"]);
+		}
+
+		// Metadata-looking text inside actual critique strings is never stripped and triggers no recovery.
+		const literalA = 'Mentions "Ranking is D > A > B > C." and _unused: "" verbatim';
+		const literalB = 'Notes _note and Proposal A trade-offs.';
+		const literalParsed = parseCouncilBallot(
+			`\`\`\`json\n${JSON.stringify({ critiques: { A: literalA, B: literalB }, ranking: ["A", "B"] })}\n\`\`\``,
+			["A", "B"],
+		);
+		assert.equal(literalParsed.ok, true);
+		if (literalParsed.ok) {
+			assert.equal(literalParsed.recoveredMetadata, undefined);
+			assert.equal(literalParsed.ballot.critiques.A, literalA);
+			assert.equal(literalParsed.ballot.critiques.B, literalB);
+		}
+
+		// Normalized alias collisions in critiques MUST fail closed.
+		for (const raw of [
+			'{"critiques":{"A":"first","Proposal A":"second","B":"ok"},"ranking":["A","B"]}',
+			'{"critiques":{"a":"first","A":"second","B":"ok"},"ranking":["A","B"]}',
+			'{"critiques":{" A ":"first","A":"second","B":"ok"},"ranking":["A","B"]}',
+			'{"critiques":{"Proposal A":"first","proposal a":"second","B":"ok"},"ranking":["A","B"]}',
+		]) {
+			const res = parseCouncilBallot(`\`\`\`json\n${raw}\n\`\`\``, ["A", "B"]);
+			assert.equal(res.ok, false, `expected alias collision rejection for ${raw}`);
+			if (!res.ok) assert.match(res.detail, /duplicate proposal label in critiques/i);
+		}
+
+		// Disallowed metadata keys, multiple extras, invalid _unused, nonmatching/ambiguous _note, and structural failures MUST fail closed.
+		const rejectCases: Array<{ name: string; labels: string[]; raw: string }> = [
+			{ name: "unknown label Z", labels: ["A", "B"], raw: '{"critiques":{"A":"a","B":"b","Z":"z"},"ranking":["A","B"]}' },
+			{ name: "arbitrary underscore key", labels: ["A", "B"], raw: '{"critiques":{"A":"a","B":"b","_comment":""},"ranking":["A","B"]}' },
+			{ name: "padded _unused key", labels: ["A", "B"], raw: '{"critiques":{"A":"a","B":"b"," _unused ":""},"ranking":["A","B"]}' },
+			{ name: "uppercase _UNUSED key", labels: ["A", "B"], raw: '{"critiques":{"A":"a","B":"b","_UNUSED":""},"ranking":["A","B"]}' },
+			{ name: "uppercase _NOTE key", labels: ["A", "B"], raw: '{"critiques":{"A":"a","B":"b","_NOTE":"Ranking is A > B."},"ranking":["A","B"]}' },
+			{ name: "padded _note key", labels: ["A", "B"], raw: '{"critiques":{"A":"a","B":"b"," _note ":"Ranking is A > B."},"ranking":["A","B"]}' },
+			{ name: "multiple allowed extras", labels: ["A", "B"], raw: '{"critiques":{"A":"a","B":"b","_unused":"","_note":"Ranking is A > B."},"ranking":["A","B"]}' },
+			{ name: "allowed extra plus unknown", labels: ["A", "B"], raw: '{"critiques":{"A":"a","B":"b","_unused":"","_extra":""},"ranking":["A","B"]}' },
+			{ name: "whitespace _unused", labels: ["A", "B"], raw: '{"critiques":{"A":"a","B":"b","_unused":" "},"ranking":["A","B"]}' },
+			{ name: "nonempty _unused", labels: ["A", "B"], raw: '{"critiques":{"A":"a","B":"b","_unused":"none"},"ranking":["A","B"]}' },
+			{ name: "null _unused", labels: ["A", "B"], raw: '{"critiques":{"A":"a","B":"b","_unused":null},"ranking":["A","B"]}' },
+			{ name: "wrong-order _note", labels: ["A", "B", "C"], raw: '{"critiques":{"A":"a","B":"b","C":"c","_note":"Ranking is A > B > C."},"ranking":["C","A","B"]}' },
+			{ name: "partial _note", labels: ["A", "B", "C"], raw: '{"critiques":{"A":"a","B":"b","C":"c","_note":"Ranking is C > A."},"ranking":["C","A","B"]}' },
+			{ name: "extra-label _note", labels: ["A", "B", "C"], raw: '{"critiques":{"A":"a","B":"b","C":"c","_note":"Ranking is C > A > B > D."},"ranking":["C","A","B"]}' },
+			{ name: "missing-period _note", labels: ["A", "B", "C"], raw: '{"critiques":{"A":"a","B":"b","C":"c","_note":"Ranking is C > A > B"},"ranking":["C","A","B"]}' },
+			{ name: "trailing-text _note", labels: ["A", "B", "C"], raw: '{"critiques":{"A":"a","B":"b","C":"c","_note":"Ranking is C > A > B. Clearly best."},"ranking":["C","A","B"]}' },
+			{ name: "unspaced _note", labels: ["A", "B", "C"], raw: '{"critiques":{"A":"a","B":"b","C":"c","_note":"Ranking is C>A>B."},"ranking":["C","A","B"]}' },
+			{ name: "leading-space _note", labels: ["A", "B", "C"], raw: '{"critiques":{"A":"a","B":"b","C":"c","_note":" Ranking is C > A > B."},"ranking":["C","A","B"]}' },
+			{ name: "trailing-space _note", labels: ["A", "B", "C"], raw: '{"critiques":{"A":"a","B":"b","C":"c","_note":"Ranking is C > A > B. "},"ranking":["C","A","B"]}' },
+			{ name: "lowercase _note", labels: ["A", "B", "C"], raw: '{"critiques":{"A":"a","B":"b","C":"c","_note":"Ranking is c > a > b."},"ranking":["C","A","B"]}' },
+			{ name: "Proposal-prefix _note", labels: ["A", "B", "C"], raw: '{"critiques":{"A":"a","B":"b","C":"c","_note":"Ranking is Proposal C > Proposal A > Proposal B."},"ranking":["C","A","B"]}' },
+			{ name: "empty _note", labels: ["A", "B"], raw: '{"critiques":{"A":"a","B":"b","_note":""},"ranking":["A","B"]}' },
+			{ name: "nonstring _note", labels: ["A", "B"], raw: '{"critiques":{"A":"a","B":"b","_note":["A","B"]},"ranking":["A","B"]}' },
+			{ name: "duplicate _unused key", labels: ["A", "B"], raw: '{"critiques":{"A":"a","B":"b","_unused":"","_unused":""},"ranking":["A","B"]}' },
+			{ name: "duplicate _note key", labels: ["A", "B"], raw: '{"critiques":{"A":"a","B":"b","_note":"Ranking is A > B.","_note":"Ranking is A > B."},"ranking":["A","B"]}' },
+			{ name: "ranking before critiques with _note", labels: ["A", "B"], raw: '{"ranking":["A","B"],"critiques":{"A":"a","B":"b","_note":"Ranking is A > B."}}' },
+			{ name: "missing critique with _unused", labels: ["A", "B"], raw: '{"critiques":{"A":"a","_unused":""},"ranking":["A","B"]}' },
+			{ name: "empty critique with _unused", labels: ["A", "B"], raw: '{"critiques":{"A":"a","B":"   ","_unused":""},"ranking":["A","B"]}' },
+			{ name: "short ranking with _unused", labels: ["A", "B", "C"], raw: '{"critiques":{"A":"a","B":"b","C":"c","_unused":""},"ranking":["C","A"]}' },
+			{ name: "duplicate ranking with _note", labels: ["A", "B"], raw: '{"critiques":{"A":"a","B":"b","_note":"Ranking is A > A."},"ranking":["A","A"]}' },
+			{ name: "unknown ranking with _unused", labels: ["A", "B"], raw: '{"critiques":{"A":"a","B":"b","_unused":""},"ranking":["A","Z"]}' },
+			{ name: "bad clashes with _unused", labels: ["A", "B"], raw: '{"critiques":{"A":"a","B":"b","_unused":""},"ranking":["A","B"],"clashes":[{}]}' },
+			{ name: "bad agreements with _note", labels: ["A", "B"], raw: '{"critiques":{"A":"a","B":"b","_note":"Ranking is A > B."},"ranking":["A","B"],"agreements":"oops"}' },
+		];
+		for (const tc of rejectCases) {
+			const res = parseCouncilBallot(`\`\`\`json\n${tc.raw}\n\`\`\``, tc.labels);
+			assert.equal(res.ok, false, `expected fail-closed rejection for: ${tc.name}`);
+			if (!res.ok) assert.equal(res.reason, "parse_error");
+		}
+	});
+
+	test("T-04: engine-level recovery counts every seat once, preserves raw output and audit trail, matches canonical results, and halts on genuine failure", async () => {
+		const dir = makeRepo({ "src/design.ts": "export const D = 1;\n" });
+
+		// 1. 3-seat Opus-style _unused recovery breaks the 3-3 subtotal tie into 5-4 (same as canonical).
+		const run3 = async (injectUnused: boolean) => {
+			let judgeIdx = 0;
+			let injectedText: string | undefined;
+			const runner = new ScriptedRunner((opts) => {
+				if (!opts.prompt.includes("ANONYMIZED PROPOSALS")) return { text: `Proposal for ${opts.model}` };
+				const idx = judgeIdx++;
+				const ranking = idx === 0 ? ["A", "C", "B"] : ["C", "A", "B"];
+				const critiques: Record<string, string> = { A: "Crit A", B: "Crit B", C: "Crit C" };
+				if (injectUnused && idx === 2) critiques._unused = "";
+				const text = `${injectUnused && idx === 2 ? "Final ballot below.\n" : ""}\`\`\`json\n${JSON.stringify({
+					critiques,
+					ranking,
+					agreements: ["Minimal state"],
+					traps: idx === 2 ? ["Silent drop"] : [],
+					clashes: [],
+				})}\n\`\`\``;
+				if (injectUnused && idx === 2) injectedText = text;
+				return { text };
+			});
+			const engine = new FactoryEngine({ runner, runsRoot: RUNS }, { mode: "council", task: "3-seat tie-break", contextCard: "c", cwd: dir });
+			const res = await engine.run();
+			return { res, engine, injectedText };
+		};
+
+		const canon3 = await run3(false);
+		const rec3 = await run3(true);
+		const scoreShape = (c: typeof rec3.res.council) => ({
+			tiedTop: c?.tiedTop,
+			winner: c?.winner ? { label: c.winner.label, bordaScore: c.winner.bordaScore, firstPlaceVotes: c.winner.firstPlaceVotes, rank: c.winner.rank } : undefined,
+			rankings: c?.rankings.map(({ label, bordaScore, firstPlaceVotes, rank }) => ({ label, bordaScore, firstPlaceVotes, rank })),
+			agreements: c?.agreements,
+			traps: c?.traps,
+			clashes: c?.clashes.map((cl) => ({ reportedBy: cl.reportedBy, positionCount: cl.positions.length, recommended: cl.recommended })),
+		});
+		assert.equal(canon3.res.status, "verified", canon3.res.message);
+		assert.equal(rec3.res.status, "verified", rec3.res.message);
+		assert.deepEqual(scoreShape(rec3.res.council), scoreShape(canon3.res.council));
+		assert.equal(rec3.res.council?.winner?.label, "C");
+		assert.equal(rec3.res.council?.rankings.find((r) => r.label === "C")?.bordaScore, 5);
+		assert.equal(rec3.res.council?.rankings.find((r) => r.label === "A")?.bordaScore, 4);
+
+		const rec3Events = rec3.engine.store.readEvents();
+		const rec3Audit = rec3Events.filter((e) => e.type === "council_ballot_metadata_recovered");
+		assert.equal(rec3Audit.length, 1);
+		assert.equal(rec3Audit[0]!.key, "_unused");
+		const rec3Raw = rec3Events.filter((e) => e.type === "council_ballot_output");
+		assert.equal(rec3Raw.length, 3);
+		const rec3RecoveredRaw = rec3Raw.find((e) => e.seat === rec3Audit[0]!.seat);
+		assert.ok(rec3RecoveredRaw);
+		assert.equal(rec3RecoveredRaw.text, rec3.injectedText);
+		assert.ok(String(rec3RecoveredRaw!.text).includes('"_unused":""'));
+		const rec3Seat = rec3.engine.state.seats.find((s) => s.id === rec3Audit[0]!.seat);
+		assert.ok(rec3Seat);
+		assert.equal(rec3Seat!.status, "done");
+		assert.match(rec3Seat!.epistemic, /^Ranked · clean · recovered _unused$/);
+		assert.doesNotMatch(rec3Seat!.epistemic, /clash|parse error/i);
+		assert.match(rec3Seat!.activity, /recovered _unused/);
+
+		// 2. 4-seat Sonnet-style _note recovery preserves exact tie + judge-reported clash (same as canonical).
+		const run4 = async (injectNote: boolean) => {
+			let judgeIdx = 0;
+			let injectedText: string | undefined;
+			const runner = new ScriptedRunner((opts) => {
+				if (!opts.prompt.includes("ANONYMIZED PROPOSALS")) return { text: `Proposal for ${opts.model}` };
+				const idx = judgeIdx++;
+				const ranking = idx % 2 === 0 ? ["D", "A", "B", "C"] : ["A", "D", "B", "C"];
+				const critiques: Record<string, string> = { A: "Crit A", B: "Crit B", C: "Crit C", D: "Crit D" };
+				if (injectNote && idx === 0) critiques._note = "Ranking is D > A > B > C.";
+				const clashes = idx === 0 ? [{ topic: "Store format", positions: ["Proposal A: SQLite", "Proposal D: JSONL"] }] : [];
+				const text = `${injectNote && idx === 0 ? "Evaluation summary.\n" : ""}\`\`\`json\n${JSON.stringify({
+					critiques,
+					ranking,
+					agreements: ["Preserve raw ballots"],
+					traps: idx === 0 ? ["Silent replacement"] : [],
+					clashes,
+				})}\n\`\`\``;
+				if (injectNote && idx === 0) injectedText = text;
+				return { text };
+			});
+			const engine = new FactoryEngine({ runner, runsRoot: RUNS }, { mode: "council", task: "4-seat tie+clash", contextCard: "c", cwd: dir, challenger: true });
+			const res = await engine.run();
+			return { res, engine, injectedText };
+		};
+
+		const canon4 = await run4(false);
+		const rec4 = await run4(true);
+		assert.equal(canon4.res.status, "needs_you");
+		assert.equal(canon4.res.needsYouReason, "council_clashes");
+		assert.equal(rec4.res.status, "needs_you");
+		assert.equal(rec4.res.needsYouReason, "council_clashes");
+		assert.deepEqual(scoreShape(rec4.res.council), scoreShape(canon4.res.council));
+		assert.equal(rec4.res.council?.tiedTop, true);
+		assert.equal(rec4.res.council?.winner, undefined);
+		assert.equal(rec4.res.council?.clashes.length, 2);
+
+		const rec4Events = rec4.engine.store.readEvents();
+		const rec4Audit = rec4Events.filter((e) => e.type === "council_ballot_metadata_recovered");
+		assert.equal(rec4Audit.length, 1);
+		assert.equal(rec4Audit[0]!.key, "_note");
+		const rec4RecoveredRaw = rec4Events.find((e) => e.type === "council_ballot_output" && e.seat === rec4Audit[0]!.seat);
+		assert.ok(rec4RecoveredRaw);
+		assert.equal(rec4RecoveredRaw.text, rec4.injectedText);
+		assert.ok(String(rec4RecoveredRaw!.text).includes('"_note":"Ranking is D > A > B > C."'));
+		const rec4Seat = rec4.engine.state.seats.find((s) => s.id === rec4Audit[0]!.seat);
+		assert.ok(rec4Seat);
+		assert.equal(rec4Seat!.status, "done");
+		assert.match(rec4Seat!.epistemic, /^Ranked · 1 clash\(es\) · recovered _note$/);
+		assert.doesNotMatch(rec4Seat!.epistemic, /parse error/i);
+
+		// 3. Genuine invalid ballot halts before synthesis even when another seat recovered safely.
+		let badIdx = 0;
+		const badRunner = new ScriptedRunner((opts) => {
+			if (!opts.prompt.includes("ANONYMIZED PROPOSALS")) return { text: `Proposal for ${opts.model}` };
+			const idx = badIdx++;
+			if (idx === 0) {
+				return { text: '```json\n{"critiques":{"A":"a","B":"b","C":"c","_unused":""},"ranking":["C","A","B"]}\n```' };
+			}
+			if (idx === 1) {
+				return { text: '```json\n{"critiques":{"A":"a","B":"b","C":"c","_note":"Ranking is A > B > C."},"ranking":["C","A","B"]}\n```' };
+			}
+			return { text: '```json\n{"critiques":{"A":"a","B":"b","C":"c"},"ranking":["A","B","C"]}\n```' };
+		});
+		const badEngine = new FactoryEngine({ runner: badRunner, runsRoot: RUNS }, { mode: "council", task: "bad ballot", contextCard: "c", cwd: dir });
+		const badRes = await badEngine.run();
+		assert.equal(badRes.status, "needs_you");
+		assert.equal(badRes.needsYouReason, "parse_error");
+		assert.equal(badRes.council, undefined);
+		assert.equal(fs.existsSync(path.join(badEngine.store.dir, "council-synthesis.json")), false);
+		const badEvents = badEngine.store.readEvents();
+		assert.equal(badEvents.filter((e) => e.type === "council_ballot_output").length, 3);
+		assert.equal(badEvents.filter((e) => e.type === "council_ballot_metadata_recovered").length, 1);
 	});
 });
 
