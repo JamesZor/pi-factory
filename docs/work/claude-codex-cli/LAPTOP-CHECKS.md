@@ -1,12 +1,12 @@
 # Work laptop checks
 
-Do these before writing any code. Fill in the results table as you go.
+Do these before writing any code. Copy the results table into `LAPTOP-RESULTS.local.md` and fill it in there. This repo is public, and Git ignores `*.local.md` files.
 
 ## 1. Ask first
 
 Send this to your manager or IT:
 
-> Can I use a small in-house Node tool on my work laptop that launches our approved `claude` and `codex` CLIs, so one reviews the other's code? It has no third-party runtime packages and calls no other AI services. The code comes from my personal private GitHub repo.
+> Can I use a small in-house Node tool on my work laptop that launches our approved `claude` and `codex` CLIs, so one reviews the other's code? It has no third-party runtime packages and calls no other AI services. The code comes from my personal public GitHub repo.
 >
 > 1. Is it OK to clone and run that repo on my work laptop?
 > 2. Is it OK for one AI CLI to start the other?
@@ -57,7 +57,7 @@ Copy the `thread_id` from the Codex output, then test resume:
 echo "What did you just reply?" | codex exec -C "$PWD" --sandbox read-only --json resume THREAD_ID - | tee ../codex-resume.jsonl
 ```
 
-Keep both `.jsonl` files. They become test data for the Codex worker. Check them for private information before committing.
+Keep both `.jsonl` files. They become test data for the Codex worker. Keep them on the laptop. Do not commit the raw files, because this repo is public; write made-up examples in the same format instead.
 
 ## 5. Unattended edits
 

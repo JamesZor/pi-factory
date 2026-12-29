@@ -28,7 +28,7 @@ Use fake `claude` and `codex` programs in the automated tests, so they need no l
 **Done when:** plain `cli:codex` and `cli:codex/<model>` are both treated as OpenAI, and the existing Claude and `agy` tests still pass.
 
 ### 4. Codex worker
-- Build it as described in the report, using the JSONL saved from the laptop checks.
+- Build it as described in the report, using made-up JSONL in the same format as the laptop check output. Never commit the raw output.
 
 **Done when:** tests cover success, resume, logged out, quota reached, failed turn, cut-off output, timeout and a 200 KB prompt.
 

@@ -2,3 +2,4 @@ node_modules/
 .tsconfig.generated.json
 *.tmp
 .DS_Store
+*.local.md

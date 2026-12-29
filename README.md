@@ -1,121 +1,159 @@
-# `pi-factory` — Multi-Agent Orchestration, Durable Ticket Swimlanes & Controlled Memory for Pi
+# pi-factory
 
-> **Integration Wiki:** Start at [`docs/integrations/README.md`](docs/integrations/README.md) for the read-only offline quickstart, [CLI subprocess contract](docs/integrations/cli-contract.md), [Pi harness tools & routing](docs/integrations/pi-harness.md), [human-only operator guide](docs/integrations/operator-guide.md), and [troubleshooting](docs/integrations/troubleshooting.md).
+**Get AI models from different vendors to build, review and debate code, with checks between each step.**
 
-`pi-factory` is a standalone, zero-runtime-dependency **Pi 1.10+ package** combining:
+One model writes the change, your own test command checks it, and a model from a different vendor reviews it. `pi-factory` runs as a [Pi](https://pi.dev) package or as a standalone command-line tool.
 
-1. **V1 Zero-Ceremony Ad-Hoc Orchestration** *(works in any repo with zero setup or repo files)*:
-   - **`review_only`** — Parallel read-only cross-family specialist reviewers with `DIRTY_MUTATION` working-tree digest guards.
-   - **`build_review`** — Isolated scratch `git worktree` builder → mechanical check gate → cross-family reviewers ⇄ bounded repair loop (`P0`/`P1` only).
-   - **`council`** — 3- or 4-seat blind-anonymized cross-family Model Council (`Proposal A..D` + Borda ranking + clash-preserving synthesis + optional `ShowMe` HTML comparator).
-   - **`parallel_lanes`** — `2..8` provably `Owns:`-disjoint scratch worktree lanes built concurrently, merged through a staging integration gate, and applied atomically.
-2. **V2 Opt-In Durable Project Workflow & Ticket DAG** *(activated per repo via `/factory init`)*:
-   - **Pluggable `ProjectStore` (3 built-in presets):** `git-hybrid` *(default)*, `sqlite-git` *(Node `v26` built-in `node:sqlite` `DatabaseSync` + `.factory/export.jsonl`)*, and native `trackercheck` *(`# NN: Title` + `**Field:**` bold headers)*.
-   - **4-Node Graph Kernel & Non-Blocking `tmux` HITL:** Strictly acyclic `WorkflowSpec` / `SubGraphSpec` (`agent`, `gate`, `loop`, `memory`) over 6 typed `ArtifactHandle`s, `TmuxTicketRunner` + `worker-hook.ts` JSONL sidecar IPC (zero screen-scraping, zero `send-keys`), lazy rebase outside paused worker worktrees (`H0 → H1`), moved-base gate + delta re-review, and `git update-ref` CAS onto `refs/heads/factory/<flow>` + `/factory land`.
-   - **3-Tier Controlled Memory & Read-Only `mockup_gate`:** Auto `STATE.md`, evidence-verified `FINDINGS.md` (`file:line` / attested command), human-settled `DECISIONS.md` (`provisional → settled` with supersession chains), and loopback HTML visual comparators (`/factory mockup`).
-   - **Interactive V1–V7 TUI Overlays:** `<10ms` zero-token `V5:ready-card` at `session_start`, `V1:box-swimlanes | V2:split-accordion` (`/factory board`), `V6:dual-wizard` (`/factory add-ticket`), `V3:inline-container | V4:flow-tabs` (`/factory manager`), and `V7:tri-ledger` (`/factory memory`).
+[Quick start](#quick-start) · [Commands](#commands) · [Limitations](#limitations) · [Integration guide](docs/integrations/README.md) · [Architecture](ARCHITECTURE.md)
 
----
+## What it does
 
-## Installation
+| Mode | What happens | Good for |
+|---|---|---|
+| `review` | One or more models review your current changes without editing them | A second opinion on a risky diff |
+| `build` | One model builds in a separate Git worktree, your check command runs, then a model from another vendor reviews. Serious findings go back for repair. | A well-defined change with a test command |
+| `council` | Several models answer the same question, then rank each other's answers without seeing who wrote them | Design decisions with real trade-offs |
+| `lanes` | 2 to 8 builds run in parallel on files that don't overlap, then get checked together | Large work that splits cleanly |
 
-Add `/path/to/pi-factory` to your Pi `packages` list in `~/.pi/agent/settings.json` (or install via `pi install /path/to/pi-factory`), then run `/reload` inside Pi.
+For small, routine edits, a single agent is usually quicker and cheaper.
 
-Run the manifest check, TypeScript typecheck, and offline test suite:
+There is also an optional [project tracker](#project-tracker) for tickets, sprints and decisions, and [project-local workflows](#project-local-workflows) for research pipelines.
+
+## Quick start
+
+You need Git, Node 24 or later, and at least one supported AI tool that is already logged in. There are no runtime npm dependencies to install.
 
 ```bash
-./scripts/check.sh
+git clone https://github.com/JamesZor/pi-factory.git
+cd pi-factory
+node bin/pi-factory.mjs --help
 ```
 
----
+### From the command line
 
-## Command & Keyboard Quick Reference
+Preview a review of your uncommitted changes. This shows which models would run without starting them:
 
-### Global Shortcuts
-| Shortcut | Action |
-|---|---|
-| **`Alt+W`** | Cycle live V1 Mission Control widget (`drawer` → `compact` → `hidden`) |
-| **`Alt+I`** *(or `Alt+Shift+W`)* | Open `D4:split` V1 Run Overlay Inspector (`/factory inspect`) |
-| **`Alt+M`** | Open V2 Project Swimlane Board (`/factory board`) |
+```bash
+node bin/pi-factory.mjs review --cwd /path/to/your/repo \
+  --lens correctness=cli:claude/sonnet --preview
+```
 
-### V1 Ad-Hoc Orchestration Commands *(Zero Repo Setup Required)*
-| Slash Command / Tool | What It Does |
-|---|---|
-| `/factory` or `/factory launch [task]` | Open 1-key `D5:hybrid` alignment launcher (`Enter` launches, or customize lenses/mode) |
-| `/factory review [notes]` | Run read-only cross-family review of current diff (`HEAD~1` when clean) |
-| `/factory build [task]` | Isolated scratch-worktree builder → mechanical gate → cross-family review ⇄ repair |
-| `/factory council [question]` | 3–4 seat cross-family architecture/design council with blind Borda ranking |
-| `/factory lanes <task>` | Ask the agent to split `<task>` into `2..8` disjoint `Owns:` lanes (`parallel_lanes`) |
-| `/factory inspect` | Open `D4:split` live run inspector (`1` Telemetry · `2` Findings/Clashes · `3` Actions) |
-| `/factory resume [notes]` | Reattach a `needs_you` / `quota_paused` run’s preserved scratch worktree & session |
-| `/factory status` \| `clear` \| `abort` | Show run summary, clear settled widget, or abort active run |
-| `--track <dir>` *(flag on `/factory`)* | Opt-in post-settlement sync to `<dir>/{STATE,DECISIONS}.md` without full V2 init |
+To start it, replace `--preview` with `--expect-plan` and the `planHash` from the preview. The run stops if the plan has changed since you approved it.
 
-### V2 Project Workflow Commands *(Durable Across Sessions)*
-| Slash Command | TUI Surface | What It Does |
-|---|---|---|
-| `/factory init [--preset <p>]` | `V5:ready-card` | Initialize `.factory/` (`git-hybrid` default, `sqlite-git`, or `trackercheck`) |
-| `/factory board [--sprint <id>] [key]` | `V1:box-swimlanes` + `V2:split-accordion` | Open interactive Epic/DAG swimlane board + ticket brief inspector (`j`/`k`, `s` sprint filter, `f` status filter, `[`/`]` scroll, `r` reload, `q` close) |
-| `/factory add-ticket` | `V6:dual-wizard` | Pre-flight guarded dual intake: **`[1] Quick Basic Ticket`** (0 tokens) or **`[2] Grill-Me Scoped Ticket`** (`--quick` & `--grill` CLI flags supported) |
-| `/factory manager [flowId]` | `V3:inline-container` + `V4:flow-tabs` | Multi-flow tabs (`1..9`/`Tab`) with cross-flow `! HITL` badges + `Enter`/`Space` inline `╔══╗` sub-graph & per-ticket `%pane` drill-down |
-| `/factory memory [inbox\|decisions\|findings]` | `V7:tri-ledger` | 3-tier Controlled Memory browser (`1`/`2`/`3`/`Tab`); in Tab 1 (`Provisional Inbox`), press **`y`** to human-settle, **`e`** to edit & settle, **`x`** to reject (or `/factory memory settle <id>`) |
-| `/factory mockup <path.html>` | `mockup_gate` | Serve a repo-confined HTML workbench on `127.0.0.1:<port>/<token>` (read-only, CSP-hardened); lock chosen tokens via `/factory mockup lock <K1:v1 \| K2:v2>` |
-| `/factory import <path.jsonl>` | — | Bulk-import `UpsertTicketInput` JSONL lines into the store |
-| `/factory land [flowId]` | — | Fast-forward your target branch to a verified flow’s `refs/heads/factory/<flow>` ref |
-
----
-
-## Model, Thinking & External CLI Routing
-
-Every builder seat, reviewer lens, and council seat accepts:
-
-- **Standard Pi `provider/model` IDs:** e.g. `cpro/claude-opus-5-5`, `cpro/claude-sonnet-5-5`, `openai-codex/gpt-6.2-sol`, `openai-codex/gpt-6.1-terra`, `google-ai-ultra/gemini-4-neon`, `google-ai-ultra/gemini-4-hydrogen`.
-- **Per-seat thinking effort suffix (`:<thinking>`):** e.g. `correctness=openai-codex/gpt-6.2-sol:high`, `correctness=google-ai-ultra/gemini-4-neon:medium`, `security=cpro/claude-opus-5-5:xhigh` (`off | minimal | low | medium | high | xhigh | max`), plus `builderThinking` on `factory_run` (defaults to `"medium"`).
-- **External CLI runners (`cli:claude` & `cli:agy`) for separate quota pools:**
-  - `cli:claude` or `cli:claude/<model>` (`claude -p`)
-  - `cli:agy` or `cli:agy/<model>` (e.g. `cli:agy/claude-sonnet-5-5-high`, `cli:agy/claude-opus-5-5-medium`, `cli:agy/gemini-4-neon-medium`)
-- **Cross-Family Anti-Collusion & Quota Safety:** `build_review` and `parallel_lanes` automatically ensure reviewers come from a different model family (`anthropic` vs `openai` vs `google`) than the builder, and `429` / OAuth expiry pauses cleanly (`quota_paused`) preserving the exact builder session & scratch worktree — never silently downgrading models.
-
----
-
-## V2 Quickstart Walkthrough
+This is part of the output from a real run on a deliberately broken `avg` function:
 
 ```text
-1. /factory init --preset git-hybrid
-   └─ Creates .factory/ and activates the 3-line V5:ready-card (<10ms, 0 tokens on startup).
-
-2. /factory add-ticket
-   └─ Choose [1] Quick Basic Ticket (0 tokens) for known bugs/chores, or [2] Grill-Me to scope a feature into leaf tickets with disjoint Owns: and blockedBy edges.
-   └─ Or non-interactively:
-      /factory add-ticket --quick --key E1-01 --title "Add rate limiter" --kind feature --owns src/limiter/,tests/limiter.test.ts
-
-3. /factory board
-   └─ Inspect Epic swimlanes, dependency wires, blocked vs eligible-ready leaves, and ticket briefs.
-
-4. /factory mockup workbench/v2.html
-   └─ Preview interactive HTML comparators (over SSH: ssh -N -L <port>:127.0.0.1:<port> user@host), click Copy Spec, then settle into DECISIONS.md:
-      /factory mockup lock V1:box-swimlanes | V2:split-accordion
-
-5. /factory memory
-   └─ Review agent-proposed provisional decisions ([y] settle / [e] edit / [x] reject) and evidence-verified findings.
-
-6. /factory manager  →  /factory land
-   └─ Monitor concurrent branch_build (refs/heads/factory/<flow>) and read_research flows, drill into sub-graphs and live tmux worker panes, and fast-forward onto your branch when ready.
+| PI-FACTORY RUN [review_only]  status:NEEDS_YOU  exit:3                     |
++-- OPEN FINDINGS (2) -------------------------------------------------------+
+| [P1] avg divides by len(xs)-1, returning wrong mean (correctness | m.py:2) |
+| [P1] avg raises ZeroDivisionError for single-element lists (correctness |  |
+|   m.py:2)                                                                  |
 ```
 
----
+`build` and `council` need models from at least two vendors:
 
-## Storage Presets Comparison
+```bash
+node bin/pi-factory.mjs council --cwd /path/to/your/repo \
+  --task "Should we use SQLite or Postgres here?" \
+  --seat cli:claude/opus --seat cli:agy/gemini-4-neon-high --preview
 
-| Preset | Canonical Git-Tracked Files | Local Gitignored Cache | Best For |
-|---|---|---|---|
-| **`git-hybrid`** *(default)* | `.factory/ops.jsonl` (`merge=union`-safe Lamport op-log), `.factory/tickets/<key>-<slug>.md`, `.factory/checkpoints/<flow>.json`, `.factory/memory/*.md` | `.factory/runtime/ready-card.json` & flow IPC | Most repositories — zero binary files in Git, merge-friendly op-log + readable Markdown |
-| **`sqlite-git`** | `.factory/export.jsonl` + `.factory/memory/*.md` | `.factory/local.db` (`node:sqlite` `DatabaseSync`, auto-rebuilt when `sha256(export.jsonl)` changes) | Large backlogs wanting local SQLite indexing without committing binary `.db` files |
-| **`trackercheck`** | Native `work/<epic>/epic.md`, `work/<epic>/tickets/NN-slug.md` (`# NN: Title` + `**Status:**` bold fields, `≤4096`-byte brief cap), `decisions.md`, `findings.md`, `STATE.md` | `.factory/runtime/` | Existing `trackercheck` repos — edits native Markdown in place with zero YAML frontmatter |
+node bin/pi-factory.mjs build --cwd /path/to/your/repo \
+  --task "Add a rate limiter" --owns src/ --check "npm test" \
+  --builder cli:claude/opus --lens correctness=cli:agy/gemini-4-neon-high --preview
+```
 
----
+`--owns` limits which files the builder may change. Read [Limitations](#limitations) before running `build`.
 
-## Project-Local Workflows (`read_research`, E5)
+### Inside Pi
+
+```bash
+pi install /path/to/pi-factory
+```
+
+Run `/reload` in Pi, then `/factory` to open the launcher.
+
+## Supported models
+
+| Model name | Runs through |
+|---|---|
+| `cli:claude/<model>` | Claude Code (`claude -p`) |
+| `cli:agy/<model>` | Google Antigravity CLI (`agy`) |
+| `<provider>/<model>` | Pi, using the providers set up there |
+
+- The default models use Pi providers. **Without Pi, always name your models** with `--lens`, `--seat` and `--builder`.
+- For Pi models, add an effort level to the end, such as `openai-codex/gpt-6.2-sol:high`. This does not work for `cli:` models yet.
+- The Codex CLI is not supported directly yet. There is a [plan for using only Claude and Codex](docs/work/claude-codex-cli/README.md).
+- `node bin/pi-factory.mjs runners status` shows which tools are logged in and how much quota is left.
+
+## Limitations
+
+- **A worktree is not a security sandbox.** Your check command runs with your normal user permissions.
+- **The Claude builder runs with `bypassPermissions`**, so it can edit files and run commands without asking.
+- **A build can finish as `VERIFIED` with no changes** if the builder's edits were denied and your check already passes. Check the diff.
+- **Models you set as preferences can be swapped** if they are unavailable. Always read the preview.
+- **Code is sent to every vendor you select.** Make sure you're allowed to share it.
+- Development and testing are on Linux. Native Windows is untested.
+
+## Commands
+
+### Command line
+
+Run these as `node bin/pi-factory.mjs <command>`. Add `--format json` for scripts.
+
+| Command | What it does |
+|---|---|
+| `review`, `build`, `council`, `lanes` | Start a run, or preview it with `--preview` |
+| `inspect [runId]` | Show the latest run, or a specific one |
+| `runners status` | Show logins and quota |
+| `prune --dry-run` | List leftover worktrees. Remove `--dry-run` to delete them. |
+| `init`, `board`, `ticket`, `sprint`, `decision` | Use the project tracker |
+| `workflow <action>` | Use project-local workflows |
+
+Exit code `0` means success and `3` means the run needs your decision. See the [CLI contract](docs/integrations/cli-contract.md) for the rest.
+
+### Pi
+
+| Command | What it does |
+|---|---|
+| `/factory` | Open the launcher |
+| `/factory review [notes]` | Review the current changes, or the last commit if there are none |
+| `/factory build [task]` | Build, check, review and repair |
+| `/factory council [question]` | Ask a council |
+| `/factory lanes <task>` | Split a task into parallel lanes |
+| `/factory inspect` | Watch a run in detail |
+| `/factory resume [notes]` | Continue a paused run |
+| `/factory status`, `clear`, `abort` | Manage the current run |
+
+| Shortcut | What it does |
+|---|---|
+| `Alt+W` | Change the size of the progress widget, or hide it |
+| `Alt+I` or `Alt+Shift+W` | Open the run inspector |
+| `Alt+M` | Open the ticket board |
+
+## Project tracker
+
+The tracker is optional and keeps tickets, decisions and findings in your repo between sessions. Agents can suggest decisions, but only a person can settle them.
+
+| Pi command | What it does |
+|---|---|
+| `/factory init [--preset <name>]` | Set up `.factory/` in the repo |
+| `/factory add-ticket` | Add a ticket quickly, or have an agent question you to scope it |
+| `/factory board` | Browse tickets by sprint and status |
+| `/factory manager` | Follow running flows and see what needs you |
+| `/factory memory` | Accept, edit or reject suggested decisions |
+| `/factory mockup <file.html>` | Preview a design mockup locally, then lock your choice |
+| `/factory import <file.jsonl>` | Import tickets in bulk |
+| `/factory land [flowId]` | Fast-forward your branch to a verified flow |
+
+Choose how it stores data when you run `init`:
+
+| Preset | Stored in Git | Best for |
+|---|---|---|
+| `git-hybrid` (default) | An append-only log and Markdown tickets | Most repos |
+| `sqlite-git` | A JSONL export, with a local SQLite index | Large backlogs |
+| `trackercheck` | Existing `trackercheck` Markdown files, edited in place | Repos already using that format |
+
+## Project-local workflows
 
 For artifact-only declarative graphs (no checkout writes, no branch commits — distinct from `branch_build` ticket publishing to `refs/heads/factory/<flow>` and `/factory land`), use `pi-factory workflow` from the headless CLI or `/factory workflow` inside Pi. Both share the same parser, `WorkflowManager`, and interactive confirmation rules. **Approval is not a sandbox:** it binds exact committed bytes and pinned executables, but approved code still runs as your OS user.
 
@@ -258,15 +296,22 @@ node "$FACTORY_REPO/bin/pi-factory.mjs" workflow resume demo-a --cwd "$REPO" --f
 
 Run `node bin/pi-factory.mjs help workflow` for exact syntax. Cancel requests teardown without force-releasing unconfirmed slots; stuck/uncertain attempts require interactive human `reconcile` (including `keep_blocked`).
 
----
+## Development
 
-## Documentation Map
+The full check needs a local Pi installation:
 
-- **`README.md`** *(this file)* — Operator quickstart, commands, shortcuts, model routing, presets, and canonical offline workflow walkthrough.
-- **[`docs/integrations/README.md`](docs/integrations/README.md)** — Versioned integration wiki: interface chooser, [CLI subprocess contract](docs/integrations/cli-contract.md), [Pi harness tools & routing](docs/integrations/pi-harness.md), [operator guide](docs/integrations/operator-guide.md), and [troubleshooting](docs/integrations/troubleshooting.md).
-- **`ARCHITECTURE-V2.md`** — V2 4-seat Council synthesis, 4-node Graph Kernel, `TmuxTicketRunner` sidecar IPC protocol, lazy rebase (`H0 → H1`) + `git update-ref` CAS contract, multi-process locking, 3-tier memory rules, and E5 project-local workflow trust/recovery/evidence details.
-- **`ARCHITECTURE.md`** — V1 architecture (`review_only`, `build_review`, `council`, `parallel_lanes`, `ScratchWorktree`, `PiRpcRunner`, `ExternalCliRunner`).
-- **`docs/v2-design-brief.md` & `workbench/v2.html`** — `Q1–Q14` Grill decisions, User Stories `US-1..US-7`, and the interactive Pi `dark.json` HTML simulator for `V1–V7` (`workbench/index.html` for V1 `D1–D6`).
-- **`skills/factory/SKILL.md`** — Agent skill: 7-pattern coordination-tax decision flowchart + V1/V2 orchestration rules.
-- **`skills/mockup/SKILL.md`** — Agent skill: building read-only Pi-themed HTML visual comparators for `mockup_gate` / `/factory mockup`.
-- **`docs/work/STATE.md`** — Project completion & verification ledger.
+```bash
+./scripts/check.sh
+```
+
+## More documentation
+
+| Document | Contents |
+|---|---|
+| [Integration guide](docs/integrations/README.md) | Using pi-factory from Pi, other AI tools or scripts |
+| [CLI contract](docs/integrations/cli-contract.md) | JSON output, exit codes and approval steps |
+| [Pi tools and routing](docs/integrations/pi-harness.md) | Tools for agents, model choice and quotas |
+| [Operator guide](docs/integrations/operator-guide.md) | Approvals and recovery that only a person may do |
+| [Troubleshooting](docs/integrations/troubleshooting.md) | Error codes and fixes |
+| [Architecture](ARCHITECTURE.md) and [V2 architecture](ARCHITECTURE-V2.md) | How runs, the tracker and workflows work |
+| [Claude and Codex only](docs/work/claude-codex-cli/README.md) | Research and plan for running without Pi |

@@ -15,11 +15,13 @@
 
 ## Start here on the work laptop
 
-1. Get approval for the questions at the top of `LAPTOP-CHECKS.md`. Do this before cloning, because this is a personal private repo.
+1. Get approval for the questions at the top of `LAPTOP-CHECKS.md`. Do this before cloning, because this is a personal repo.
 2. Clone the repo and open it in Claude Code.
 3. Paste this:
 
-> Read `docs/work/claude-codex-cli/README.md`, then `LAPTOP-CHECKS.md`, `REPORT.md` and `PLAN.md`. Do not write code yet. Go through the laptop checks with me, record the results in `LAPTOP-CHECKS.md`, then tell me which path in `PLAN.md` applies. Never work around a company policy block.
+> Read `docs/work/claude-codex-cli/README.md`, then `LAPTOP-CHECKS.md`, `REPORT.md` and `PLAN.md`. Do not write code yet. Go through the laptop checks with me, record the results in `LAPTOP-RESULTS.local.md`, then tell me which path in `PLAN.md` applies. Never work around a company policy block. This repo is public, so never commit or push anything about my employer, its code or its policies.
+
+**This repo is public.** `*.local.md` files are ignored by Git, so your results stay on the laptop. Check with work before publishing any code you write there.
 
 ## Decided by James (2026-12-29)
 
