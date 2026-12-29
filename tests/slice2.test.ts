@@ -24,6 +24,7 @@ import {
 	CompositeRunner,
 	ExternalCliRunner,
 	buildCliArgs,
+	buildCliInvocation,
 	parseCliModel,
 	parseCliOutput,
 } from "../extensions/pi-factory/runners/external-cli.ts";
@@ -828,11 +829,10 @@ describe("Pillar 3 — ExternalCliRunner & CompositeRunner", () => {
 		assert.throws(() => buildCliArgs("agy", { prompt: "hi", sessionFile: "-o=/etc/passwd" }), /must not start with "-"/);
 		assert.throws(() => buildCliArgs("claude", { prompt: "hi", model: "bad\nmodel" }), /control characters/);
 
-		// Prompt starting with "-" is safely placed AFTER literal "--"
-		const args = buildCliArgs("claude", { prompt: "--dangerously-skip-permissions -rf /", model: "opus", readOnly: true });
-		const dd = args.indexOf("--");
-		assert.ok(dd > 0);
-		assert.equal(args[dd + 1], "--dangerously-skip-permissions -rf /");
+		// A prompt that looks like a flag goes to stdin and never reaches argv
+		const { args, stdin } = buildCliInvocation("claude", { prompt: "--dangerously-skip-permissions -rf /", model: "opus", readOnly: true });
+		assert.equal(stdin, "--dangerously-skip-permissions -rf /");
+		assert.ok(!args.some((a) => a.includes("dangerously")));
 		assert.ok(args.includes("plan") && args.includes("--disallowedTools"));
 
 		// Default --thinking high when configured via defaultThinking (CompositeRunner default)
@@ -842,7 +842,7 @@ describe("Pillar 3 — ExternalCliRunner & CompositeRunner", () => {
 		assert.equal(parseCliOutput("not json\n").json, false);
 	});
 
-	test("executes fake claude & agy with < /dev/null stdin, --resume session continuity, 429/OAuth quota_paused, process-group timeout reaper, and end-to-end FactoryEngine build_review", async () => {
+	test("executes fake claude (stdin prompt) & agy (/dev/null stdin), --resume session continuity, 429/OAuth quota_paused, process-group timeout reaper, and end-to-end FactoryEngine build_review", async () => {
 		const logFile = path.join(TMP, "fake-cli.jsonl");
 		const pidFile = path.join(TMP, "grandchild.pid");
 		const cli = new ExternalCliRunner({
@@ -851,10 +851,10 @@ describe("Pillar 3 — ExternalCliRunner & CompositeRunner", () => {
 			killGraceMs: 100,
 		});
 
-		// 1. claude read-only + prompt starting with "-" + < /dev/null stdin
+		// 1. claude read-only + prompt starting with "-" on stdin
 		const r1 = await cli.run({ cwd: TMP, model: "cli:claude/claude-opus-4-6", prompt: "-p --evil flag-like prompt", readOnly: true });
 		assert.equal(r1.status, "ok", r1.error);
-		assert.match(r1.text, /stdin=0:prompt=-p --evil/);
+		assert.match(r1.text, /stdin=26:prompt=-p --evil/);
 		assert.ok(r1.sessionFile);
 		assert.equal(r1.telemetry.totalTokens, 310);
 
@@ -868,7 +868,8 @@ describe("Pillar 3 — ExternalCliRunner & CompositeRunner", () => {
 			.trim()
 			.split("\n")
 			.map((l) => JSON.parse(l));
-		assert.equal(logged[0].stdinBytes, 0);
+		assert.equal(logged[0].stdinBytes, 26);
+		assert.equal(logged[1].stdinBytes, 0, "short agy prompts keep stdin on /dev/null");
 		assert.equal(logged[0].childEnv, "1");
 		assert.ok(logged[0].flags.includes("plan"));
 		assert.ok(logged[1].flags.includes("--sandbox") && logged[1].flags.includes("auto") && logged[1].resume === "agy-conv-42");

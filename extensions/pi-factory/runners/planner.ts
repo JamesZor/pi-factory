@@ -4,7 +4,7 @@
  * Pure Node stdlib only (no host `@earendil-works/pi-*` or `typebox` imports).
  *
  * Responsibilities:
- * - `createDefaultRunnerRegistry`: registers `PiRpcRunner`, `AgyRunner`, and `ClaudeCliRunner`.
+ * - `createDefaultRunnerRegistry`: registers `PiRpcRunner`, `AgyRunner`, `ClaudeCliRunner`, and `CodexCliRunner`.
  * - `resolveSyncSeatDefaults`: synchronous, zero-I/O resolution of configured role defaults against
  *   the cached catalog (`missing`) and user `modelNotes` (`avoidRoles`), falling back cleanly.
  * - `planSeats`: async pre-constructor seat planner enforcing:
@@ -52,6 +52,7 @@ import {
 	type CliBackend,
 	type CliRunnerOptions,
 	ClaudeCliRunner,
+	CodexCliRunner,
 	type ExternalCliRunnerOptions,
 	parseCliModel,
 } from "./external-cli.ts";
@@ -76,7 +77,7 @@ export interface DefaultRunnerRegistryOptions {
 }
 
 /**
- * Construct the default `RunnerRegistry` with `PiRpcRunner`, `AgyRunner`, and `ClaudeCliRunner`.
+ * Construct the default `RunnerRegistry` with `PiRpcRunner`, `AgyRunner`, `ClaudeCliRunner`, and `CodexCliRunner`.
  */
 export function createDefaultRunnerRegistry(opts: DefaultRunnerRegistryOptions = {}): RunnerRegistry {
 	const registry = new RunnerRegistry(opts.registryOptions);
@@ -100,10 +101,12 @@ export function createDefaultRunnerRegistry(opts: DefaultRunnerRegistryOptions =
 
 	const agyRunner = new AgyRunner({ ...sharedCli, binaryPath: explicitFor("agy") });
 	const claudeRunner = new ClaudeCliRunner({ ...sharedCli, binaryPath: explicitFor("claude") });
+	const codexRunner = new CodexCliRunner({ ...sharedCli, binaryPath: explicitFor("codex") });
 
 	registry.register(piRunner);
 	registry.register(agyRunner);
 	registry.register(claudeRunner);
+	registry.register(codexRunner);
 	return registry;
 }
 
@@ -328,7 +331,7 @@ function inferFallbackModelInfo(model: string): ModelInfo {
 			id: trimmed,
 			runnerId: `cli:${cli.backend}`,
 			family: fam,
-			providerKey: cli.backend === "agy" ? `cli:agy:${fam}` : "cli:claude",
+			providerKey: cli.backend === "agy" ? `cli:agy:${fam}` : `cli:${cli.backend}`,
 			source: "inferred",
 			pinnedModel: cli.model,
 		};

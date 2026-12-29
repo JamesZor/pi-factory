@@ -57,6 +57,16 @@ export function isQuotaError(message: string | undefined | null): boolean {
 	return !!message && QUOTA_RE.test(message);
 }
 
+/**
+ * Environment for a worker process. Runs started inside Pi have no `PI_FACTORY_DEPTH`, so it is set here;
+ * without it a worker could start its own factory runs. A depth set by the CLI or a v2 workflow is kept.
+ */
+export function workerEnv(extra?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+	const env: NodeJS.ProcessEnv = { ...process.env, ...extra, PI_FACTORY_CHILD: "1" };
+	if (!env.PI_FACTORY_DEPTH || env.PI_FACTORY_DEPTH === "0") env.PI_FACTORY_DEPTH = "1";
+	return env;
+}
+
 export function resolvePiBin(explicit?: string): string {
 	if (explicit) return explicit;
 	if (process.env.PI_FACTORY_PI_BIN) return process.env.PI_FACTORY_PI_BIN;
@@ -950,7 +960,7 @@ export class PiRpcRunner implements RegisteredRunner {
 				cwd: opts.cwd,
 				stdio: ["pipe", "pipe", "pipe"],
 				detached: true,
-				env: { ...process.env, ...this.options.env, PI_FACTORY_CHILD: "1" },
+				env: workerEnv(this.options.env),
 			});
 		} catch (err) {
 			stderrLog?.end();

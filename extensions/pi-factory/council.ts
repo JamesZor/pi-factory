@@ -182,7 +182,7 @@ export function councilProposalPrompt(packet: RunPacket, seat: LensSpec): string
 }
 
 const IDENTITY_SCRUB_RE =
-	/\b(?:cli:(?:claude|agy)(?:\/[\w.-]+)?|claude(?:[-\s]?(?:code|opus|sonnet|haiku))?(?:[-\s]?\d[\d.-]*)?|opus[-\s]?\d[\d.-]*|sonnet[-\s]?\d[\d.-]*|haiku[-\s]?\d[\d.-]*|gpt[-\s]?\d[\w.-]*|o[134](?:[-\s]?(?:mini|pro|preview))?|openai(?:[-\s]?codex)?|gemini(?:[-\s]?[\w.-]+)?|google[-\s]?ai(?:[-\s]?ultra)?|antigravity|anthropic|cpro|agy|council-\d+)\b/gi;
+	/\b(?:cli:(?:claude|codex|agy)(?:\/[\w.-]+)?(?::(?:off|minimal|low|medium|high|xhigh|max)\b)?|claude(?:[-\s]?(?:code|opus|sonnet|haiku))?(?:[-\s]?\d[\d.-]*)?|opus[-\s]?\d[\d.-]*|sonnet[-\s]?\d[\d.-]*|haiku[-\s]?\d[\d.-]*|gpt[-\s]?\d[\w.-]*|o[134](?:[-\s]?(?:mini|pro|preview))?|openai(?:[-\s]?codex)?|codex(?:[-\s]?cli)?|gemini(?:[-\s]?[\w.-]+)?|google[-\s]?ai(?:[-\s]?ultra)?|antigravity|anthropic|cpro|agy|council-\d+)\b/gi;
 
 function escapeRe(s: string): string {
 	return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");

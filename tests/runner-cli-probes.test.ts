@@ -464,7 +464,7 @@ describe("AgyRunner — identity, describe(), and backward-compatible exports", 
 
 		// Verify compatibility exports remain intact
 		assert.equal(CLI_MODEL_PREFIX, "cli:");
-		assert.deepEqual(CLI_BACKENDS, ["claude", "agy"]);
+		assert.deepEqual(CLI_BACKENDS, ["claude", "codex", "agy"]);
 		assert.deepEqual(parseCliModel("cli:agy/gpt-5"), { backend: "agy", model: "gpt-5" });
 		assert.ok(new ExternalCliRunner() instanceof ExternalCliRunner);
 		assert.ok(new CompositeRunner() instanceof CompositeRunner);
@@ -1025,7 +1025,7 @@ describe("RunnerRegistry integration with AgyRunner & ClaudeCliRunner", () => {
 });
 
 describe("AgyRunner — stream-json args, parseCliOutput(), and live telemetry streaming", () => {
-	it("buildCliArgs('agy', ...) emits --output-format stream-json while keeping claude on json", () => {
+	it("buildCliArgs('agy', ...) emits --output-format stream-json and claude streams with its prompt on stdin", () => {
 		const agyBuild = buildCliArgs("agy", { prompt: "ship it", model: "gemini-4-neon", sessionFile: "conv-123" });
 		assert.equal(agyBuild[0], "--output-format");
 		assert.equal(agyBuild[1], "stream-json");
@@ -1042,16 +1042,15 @@ describe("AgyRunner — stream-json args, parseCliOutput(), and live telemetry s
 		assert.ok(agyRo.includes("--settings"));
 		assert.equal(agyRo[agyRo.length - 1], "--print=review it");
 
-		const claudeArgs = buildCliArgs("claude", { prompt: "hello" });
-		assert.equal(claudeArgs[claudeArgs.indexOf("--output-format") + 1], "json");
+		const claudeInv = buildCliInvocation("claude", { prompt: "hello" });
+		assert.equal(claudeInv.args[claudeInv.args.indexOf("--output-format") + 1], "stream-json");
+		assert.ok(claudeInv.args.includes("--verbose"), "claude rejects stream-json with -p unless --verbose is set");
+		assert.equal(claudeInv.stdin, "hello");
+		assert.throws(() => buildCliArgs("claude", { prompt: "hello" }), /requires stdin/);
 
 		const smallAgyInv = buildCliInvocation("agy", { prompt: "ship it", model: "gemini-4-neon", sessionFile: "conv-123" });
 		assert.equal(smallAgyInv.stdin, undefined);
 		assert.deepEqual(smallAgyInv.args, agyBuild);
-
-		const bigClaudeInv = buildCliInvocation("claude", { prompt: "x".repeat(AGY_PRINT_ARG_MAX_BYTES + 1024) });
-		assert.equal(bigClaudeInv.stdin, undefined);
-		assert.equal(bigClaudeInv.args[bigClaudeInv.args.indexOf("--output-format") + 1], "json");
 	});
 
 	it("parseCliOutput() handles agy stream-json NDJSON, error statuses, text_delta fallback, cache_read_tokens, and legacy JSON", () => {

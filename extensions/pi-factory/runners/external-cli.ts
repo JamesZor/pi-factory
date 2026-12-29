@@ -1,16 +1,17 @@
 /**
- * pi-factory — AgyRunner, ClaudeCliRunner, ExternalCliRunner (`claude -p`, `agy -p --sandbox`)
+ * pi-factory — AgyRunner, ClaudeCliRunner, CodexCliRunner, ExternalCliRunner (`claude -p`, `codex exec`, `agy -p --sandbox`)
  * + CompositeRunner (Slice 2, Pillar 3; E6-02 RegisteredRunner probes).
  *
- * Model routing: `cli:claude`, `cli:claude/<model>`, `cli:agy`, `cli:agy/<model>`.
+ * Model routing: `cli:claude[/<model>[:<effort>]]`, `cli:codex[/<model>[:<effort>]]`, `cli:agy[/<model>]`.
  * Poka-yokes:
- *  - `stdio: ["ignore", "pipe", "pipe"]` for normal runs and probes (stdin is /dev/null: the child can never block on a prompt);
+ *  - probes and short `cli:agy` runs get stdin from /dev/null, so the child can never block on a prompt;
+ *    `claude` and `codex` prompts are always piped as raw text followed by EOF, never placed in argv;
  *    oversized `cli:agy` prompts (> `AGY_PRINT_ARG_MAX_BYTES` UTF-8 for `--print=<prompt>\0`) instead pipe a single
  *    `stream-json` user message on stdin followed by EOF to avoid Linux `E2BIG` on single argv entries,
  *  - `detached: true` + process-group SIGTERM → SIGKILL teardown on wall/idle timeout, abort, and after exit
  *    (grandchildren never linger), `PI_FACTORY_CHILD=1`,
  *  - `model` / `sessionFile` values starting with "-" or containing control characters are rejected before spawn,
- *  - short `claude` prompts follow a literal `"--"`; short `agy` prompts use `--print=<prompt>`; oversized `agy` prompts
+ *  - short `agy` prompts use `--print=<prompt>`; oversized `agy` prompts
  *    are never placed in argv/env/temp files and cannot inject CLI flags,
  *  - child stderr goes to `stderrLogPath` + a bounded tail, never to the parent TUI,
  *  - 429 / rate-limit / quota / expired OAuth failures classify as `quota_paused`, preserving the session id,
@@ -37,12 +38,29 @@ import type {
 	RunnerResult,
 	RunnerStatus,
 	RunnerTelemetry,
+	ThinkingLevel,
 } from "../types.ts";
-import { ByteTail, DEFAULT_THINKING, PiRpcRunner, type PiRpcRunnerOptions, STDERR_TAIL_BYTES, isQuotaError, signalGroup } from "./pi-rpc.ts";
+import {
+	ClaudeStreamParser,
+	type CliStreamParser,
+	CodexStreamParser,
+	type CodexUsage,
+	type Json,
+	PROBE_ANSI_RE,
+	type ParsedCliOutput,
+	extractExplicitError,
+	extractUsage,
+	isRecord,
+	num,
+	sanitizeBrief,
+	str,
+	summarizeToolParams,
+} from "./cli-streams.ts";
+import { ByteTail, DEFAULT_THINKING, PiRpcRunner, type PiRpcRunnerOptions, STDERR_TAIL_BYTES, isQuotaError, signalGroup, stripThinkingSuffix, workerEnv } from "./pi-rpc.ts";
 import { DEFAULT_PROBE_TIMEOUT_MS, sanitizeDiagnostic } from "./registry.ts";
 
-export type CliBackend = "claude" | "agy";
-export const CLI_BACKENDS: readonly CliBackend[] = ["claude", "agy"];
+export type CliBackend = "claude" | "codex" | "agy";
+export const CLI_BACKENDS: readonly CliBackend[] = ["claude", "codex", "agy"];
 export const CLI_MODEL_PREFIX = "cli:";
 const STDOUT_CAP = 32 * 1024 * 1024;
 const CONTROL_RE = /[\x00-\x1f\x7f]/;
@@ -51,9 +69,11 @@ export interface CliModelRef {
 	backend: CliBackend;
 	/** Backend-specific model slug (`--model <slug>`), undefined for the bare backend. */
 	model?: string;
+	/** Effort from a `:<level>` suffix (`cli:claude/opus:high`). Not used by `agy`, whose slugs carry their own effort. */
+	effort?: ThinkingLevel;
 }
 
-/** Parse `cli:claude[/<model>]` / `cli:agy[/<model>]`; undefined for anything else (including unknown backends). */
+/** Parse `cli:claude[/<model>]`, `cli:codex[/<model>]` or `cli:agy[/<model>]`; undefined for anything else. */
 export function parseCliModel(model: string | undefined): CliModelRef | undefined {
 	if (!model || !model.startsWith(CLI_MODEL_PREFIX)) return undefined;
 	const rest = model.slice(CLI_MODEL_PREFIX.length);
@@ -62,6 +82,10 @@ export function parseCliModel(model: string | undefined): CliModelRef | undefine
 	if (!(CLI_BACKENDS as readonly string[]).includes(backend)) return undefined;
 	if (slash < 0) return { backend: backend as CliBackend };
 	const slug = rest.slice(slash + 1);
+	if (backend !== "agy") {
+		const { base, thinking } = stripThinkingSuffix(slug);
+		if (thinking) return { backend: backend as CliBackend, model: base, effort: thinking as ThinkingLevel };
+	}
 	return { backend: backend as CliBackend, model: slug === "" ? undefined : slug };
 }
 
@@ -85,11 +109,24 @@ export interface CliArgsInput {
 	model?: string;
 	sessionFile?: string;
 	readOnly?: boolean;
+	/** `claude` / `codex` only; omitted means the CLI's own default. */
+	effort?: ThinkingLevel;
+	/** `codex` only: working root, so a resumed thread cannot fall back to its original directory. */
+	cwd?: string;
+}
+
+const EFFORT_LEVELS: ReadonlySet<string> = new Set<ThinkingLevel>(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+
+/** Both CLIs accept low..max. Neither can switch reasoning off, so `off` and `minimal` mean the lowest level. */
+function effortArgs(effort: ThinkingLevel | undefined): string[] {
+	if (!effort) return [];
+	if (!EFFORT_LEVELS.has(effort)) throw new CliArgError(`unknown effort level ${JSON.stringify(effort)}; use ${[...EFFORT_LEVELS].join(", ")}`);
+	return ["--effort", effort === "off" || effort === "minimal" ? "low" : effort];
 }
 
 export interface CliInvocation {
 	args: string[];
-	/** One NDJSON user message to write to stdin followed by EOF for oversized `cli:agy` prompts. */
+	/** Written to stdin followed by EOF: the raw prompt (`claude`, `codex`) or one NDJSON user message (oversized `agy`). */
 	stdin?: string;
 }
 
@@ -121,16 +158,36 @@ export function buildCliInvocation(backend: CliBackend, o: CliArgsInput): CliInv
 		return {
 			args: [
 				"-p",
+				// stream-json gives live progress and keeps the idle timer alive; with -p it requires --verbose.
 				"--output-format",
-				"json",
+				"stream-json",
+				"--verbose",
 				"--permission-prompts",
 				"none",
 				...(o.readOnly ? ["--permission-mode", "plan", "--disallowedTools", "Edit", "Write", "NotebookEdit"] : ["--permission-mode", "bypassPermissions"]),
 				...model,
+				...effortArgs(o.effort),
 				...resume,
-				"--",
-				o.prompt,
 			],
+			stdin: o.prompt,
+		};
+	}
+	if (backend === "codex") {
+		return {
+			args: [
+				"exec",
+				...(o.cwd ? ["-C", path.resolve(o.cwd)] : []),
+				// pi-factory chooses the directory itself, and v2 attempt directories are not Git checkouts.
+				"--skip-git-repo-check",
+				"--sandbox",
+				o.readOnly ? "read-only" : "workspace-write",
+				"--json",
+				...model,
+				...effortArgs(o.effort),
+				...(o.sessionFile ? ["resume", o.sessionFile] : []),
+				"-",
+			],
+			stdin: o.prompt,
 		};
 	}
 	// In agy print mode, any unapproved Bash inspection (e.g. `git diff` or `node --test`) triggers
@@ -152,11 +209,15 @@ export function buildCliInvocation(backend: CliBackend, o: CliArgsInput): CliInv
 /** For argv-only callers. Never return a command that silently drops the prompt. */
 export function buildCliArgs(backend: CliBackend, o: CliArgsInput): string[] {
 	const invocation = buildCliInvocation(backend, o);
-	if (invocation.stdin !== undefined) throw new CliArgError("large agy prompt requires stdin; use buildCliInvocation instead");
+	if (invocation.stdin !== undefined) throw new CliArgError(`this ${backend} prompt requires stdin; use buildCliInvocation instead`);
 	return invocation.args;
 }
 
-const BIN_ENV: Record<CliBackend, string> = { claude: "PI_FACTORY_CLAUDE_BIN", agy: "PI_FACTORY_AGY_BIN" };
+const BIN_ENV: Record<CliBackend, string> = {
+	claude: "PI_FACTORY_CLAUDE_BIN",
+	codex: "PI_FACTORY_CODEX_BIN",
+	agy: "PI_FACTORY_AGY_BIN",
+};
 
 /** `binaryPath` → `$PI_FACTORY_<BACKEND>_BIN` → `~/.local/bin/<backend>` (if executable) → `<backend>` on PATH. */
 export function resolveCliBin(backend: CliBackend, explicit?: string, env: NodeJS.ProcessEnv = process.env): string {
@@ -172,130 +233,10 @@ export function resolveCliBin(backend: CliBackend, explicit?: string, env: NodeJ
 	}
 }
 
-type Json = Record<string, unknown>;
-
-function isRecord(v: unknown): v is Json {
-	return typeof v === "object" && v !== null && !Array.isArray(v);
-}
-
-function num(v: unknown): number {
-	return typeof v === "number" && Number.isFinite(v) ? v : 0;
-}
-
-function str(...vals: unknown[]): string | undefined {
-	for (const v of vals) if (typeof v === "string" && v) return v;
-	return undefined;
-}
-
-export interface ParsedCliOutput {
-	/** True when stdout carried a JSON result object. */
-	json: boolean;
-	text: string;
-	sessionId?: string;
-	isError: boolean;
-	errorText?: string;
-	inputTokens: number;
-	outputTokens: number;
-	totalTokens: number;
-	cost: number;
-	turns: number;
-}
+export type { ParsedCliOutput } from "./cli-streams.ts";
 
 const MAX_STREAM_LINE_CHARS = 4 * 1024 * 1024;
 const RECONSTRUCT_TEXT_CAP = 4 * 1024 * 1024;
-
-function extractUsage(usage: Json): { inputTokens: number; outputTokens: number; totalTokens: number } {
-	const rawInput = num(usage.input_tokens);
-	const cacheReadInput = num(usage.cache_read_input_tokens);
-	const cacheCreateInput = num(usage.cache_creation_input_tokens);
-	const cacheReadAgy = num(usage.cache_read_tokens);
-	const outputTokens = num(usage.output_tokens) || num(usage.outputTokens) || num(usage.completion_tokens);
-	const reportedTotal = num(usage.total_tokens) || num(usage.totalTokens);
-
-	let inputTokens: number;
-	if (rawInput > 0 || cacheReadInput > 0 || cacheCreateInput > 0 || cacheReadAgy > 0) {
-		// Claude reports uncached input_tokens + separate cache_read_input_tokens / cache_creation_input_tokens.
-		// Agy reports cache_read_tokens; when reportedTotal === rawInput + outputTokens, rawInput already includes cache_read_tokens.
-		const agyCacheAlreadyIncluded = cacheReadAgy > 0 && reportedTotal > 0 && rawInput + outputTokens === reportedTotal;
-		inputTokens = rawInput + cacheReadInput + cacheCreateInput + (agyCacheAlreadyIncluded ? 0 : cacheReadAgy);
-	} else {
-		inputTokens = num(usage.inputTokens) || num(usage.prompt_tokens);
-	}
-	const totalTokens = reportedTotal || inputTokens + outputTokens;
-	return { inputTokens, outputTokens, totalTokens };
-}
-
-function sanitizeBrief(raw: string, maxLen: number): string {
-	const clean = raw
-		.replace(PROBE_ANSI_RE, "")
-		.replace(/[\x00-\x1f\x7f]+/g, " ")
-		.replace(/\s+/g, " ")
-		.trim();
-	if (!clean) return "";
-	return clean.length > maxLen ? `${clean.slice(0, maxLen - 1)}…` : clean;
-}
-
-function summarizeAgyToolParams(params: unknown): string {
-	if (!isRecord(params)) return "";
-	const pick =
-		params.CommandLine ??
-		params.command ??
-		params.Path ??
-		params.path ??
-		params.file_path ??
-		params.TargetFile ??
-		params.AbsolutePath ??
-		params.Query ??
-		params.query ??
-		params.Pattern ??
-		params.pattern ??
-		params.Url ??
-		params.url ??
-		params.toolSummary;
-	if (typeof pick !== "string") return "";
-	return sanitizeBrief(pick, 48);
-}
-
-function hasExplicitErrorValue(v: unknown): boolean {
-	if (v === undefined || v === null || v === false || v === "") return false;
-	if (typeof v === "string") return v.trim().length > 0;
-	if (typeof v === "number") return Number.isFinite(v) && v !== 0;
-	if (typeof v === "boolean") return v === true;
-	if (Array.isArray(v)) return v.length > 0;
-	if (isRecord(v)) return true;
-	return false;
-}
-
-function describeErrorValue(v: unknown): string | undefined {
-	if (typeof v === "string") return v.trim() || undefined;
-	if (typeof v === "number" && Number.isFinite(v) && v !== 0) return String(v);
-	if (isRecord(v)) {
-		const msg = str(v.message, v.error, v.detail, v.reason, v.type, v.status);
-		const code = typeof v.code === "number" && Number.isFinite(v.code) ? String(v.code) : str(v.code);
-		if (code && msg) return msg.includes(code) ? msg : `${code}: ${msg}`;
-		if (msg) return msg;
-		if (code) return `error code ${code}`;
-		try {
-			const serialized = JSON.stringify(v);
-			if (serialized && serialized !== "{}") return serialized.slice(0, 300);
-		} catch {
-			// ignore circular structures
-		}
-		return undefined;
-	}
-	return undefined;
-}
-
-function extractExplicitError(obj: Json): { hasError: boolean; text?: string } {
-	const hasErr = hasExplicitErrorValue(obj.error) || hasExplicitErrorValue(obj.error_message);
-	if (!hasErr) return { hasError: false };
-	const fromError = describeErrorValue(obj.error) ?? str(obj.error_message);
-	const fallbackMsg = str(obj.error_message, obj.message, obj.detail);
-	if (fromError && fallbackMsg && !fromError.includes(fallbackMsg) && !fallbackMsg.includes(fromError)) {
-		return { hasError: true, text: `${fromError}: ${fallbackMsg}` };
-	}
-	return { hasError: true, text: fromError ?? fallbackMsg };
-}
 
 function isAgyStreamEvent(rec: Json): boolean {
 	if (typeof rec.event !== "string") return false;
@@ -390,7 +331,7 @@ class BoundedLineSplitter {
  * Incremental parser for `agy --output-format stream-json` NDJSON events.
  * Shared between live streaming in `executeCliRun` and batch parsing in `parseCliOutput`.
  */
-class AgyStreamParser {
+class AgyStreamParser implements CliStreamParser {
 	private seenEvents: number;
 	private sessionId: string | undefined;
 	private readonly seenToolSteps: Set<number>;
@@ -509,7 +450,7 @@ class AgyStreamParser {
 					isNewToolStep = true;
 				}
 				const params = isRecord(su.tool_info) ? su.tool_info.parameters : undefined;
-				const summary = summarizeAgyToolParams(params);
+				const summary = summarizeToolParams(params);
 				const isTerminal = state === "DONE" || state === "ERROR" || state === "FAILED";
 				const nextActivity = isTerminal
 					? `tool #${this.toolCount} ${toolName} ${state === "DONE" ? "done" : "failed"}`
@@ -798,7 +739,6 @@ export interface CliRunnerOptions {
 }
 
 const PROBE_STDOUT_CAP = 2 * 1024 * 1024;
-const PROBE_ANSI_RE = /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
 const VALID_SLUG_RE = /^[a-z0-9][a-z0-9._-]*$/i;
 const HEADER_TOKENS = new Set(["id", "model", "models", "slug", "name"]);
 
@@ -1027,18 +967,43 @@ function startStdinWrite(stdin: NonNullable<ChildProcess["stdin"]>, payload: str
 }
 
 /** Shared headless CLI execution engine used by `AgyRunner`, `ClaudeCliRunner`, and `ExternalCliRunner`. */
-async function executeCliRun(backend: CliBackend, bin: string, ref: CliModelRef, opts: RunOptions, runnerOpts: CliRunnerOptions): Promise<RunnerResult> {
+/** Codex says this on stderr with no JSON. It is an auth pause, like an expired login on the other backends. */
+const CODEX_LOGIN_RE = /not logged in|sign in again/i;
+
+/** The message that shows a failed run was a quota/auth pause, if any. */
+function findQuotaMessage(backend: CliBackend, parsed: ParsedCliOutput, stderrText: string): string | undefined {
+	// Assistant prose may legitimately discuss rate limits, so only `agy` (which reports errors as text) scans it.
+	if (backend === "agy") return [parsed.errorText, parsed.text, stderrText].find((m) => isQuotaError(m));
+	if (backend === "claude") return [parsed.errorText, stderrText].find((m) => isQuotaError(m));
+	return [parsed.errorText, stderrText].find((m) => m && (isQuotaError(m) || CODEX_LOGIN_RE.test(m)));
+}
+
+async function executeCliRun(
+	backend: CliBackend,
+	bin: string,
+	ref: CliModelRef,
+	opts: RunOptions,
+	runnerOpts: CliRunnerOptions,
+	streamParser?: CliStreamParser,
+): Promise<RunnerResult> {
 	const telemetry: RunnerTelemetry = { turn: 0, activity: "starting", inputTokens: 0, outputTokens: 0, totalTokens: 0, cost: 0 };
 	const base = { telemetry, stderrTail: "", exitCode: null, signal: null, sessionFile: opts.sessionFile, sessionId: opts.sessionFile };
 
 	let invocation: CliInvocation;
 	try {
-		invocation = buildCliInvocation(backend, { prompt: opts.prompt, model: ref.model, sessionFile: opts.sessionFile, readOnly: opts.readOnly });
+		invocation = buildCliInvocation(backend, {
+			prompt: opts.prompt,
+			model: ref.model,
+			sessionFile: opts.sessionFile,
+			readOnly: opts.readOnly,
+			effort: ref.effort ?? opts.thinking,
+			cwd: opts.cwd,
+		});
 	} catch (err) {
 		return { ...base, status: "error", text: "", error: (err as Error).message };
 	}
 	if (opts.signal?.aborted) return { ...base, status: "aborted", text: "", error: "aborted before start" };
-	const usesAgyStdin = backend === "agy" && invocation.stdin !== undefined;
+	const usesStdin = invocation.stdin !== undefined;
 
 	const timeoutMs = opts.timeoutMs ?? runnerOpts.defaultTimeoutMs ?? 30 * 60_000;
 	const idleTimeoutMs = opts.idleTimeoutMs ?? runnerOpts.defaultIdleTimeoutMs ?? 10 * 60_000;
@@ -1070,31 +1035,32 @@ async function executeCliRun(backend: CliBackend, bin: string, ref: CliModelRef,
 	try {
 		child = spawn(command, argv, {
 			cwd: opts.cwd,
-			stdio: [usesAgyStdin ? "pipe" : "ignore", "pipe", "pipe"],
+			stdio: [usesStdin ? "pipe" : "ignore", "pipe", "pipe"],
 			detached: true,
-			env: { ...process.env, ...runnerOpts.env, PI_FACTORY_CHILD: "1" },
+			env: workerEnv(runnerOpts.env),
 		});
 	} catch (err) {
 		await closeLog();
 		return { ...base, status: "error", text: "", error: `spawn failed: ${(err as Error).message}` };
 	}
-	if (usesAgyStdin && !child.stdin) {
+	if (usesStdin && !child.stdin) {
 		signalGroup(child, "SIGKILL");
 		await closeLog();
-		return { ...base, status: "error", text: "", error: "agy stdin pipe unavailable" };
+		return { ...base, status: "error", text: "", error: `${backend} stdin pipe unavailable` };
 	}
 	runnerOpts.onSpawn?.(child);
-	const stdinHandle = usesAgyStdin && child.stdin ? startStdinWrite(child.stdin, invocation.stdin!) : undefined;
+	const stdinHandle = usesStdin && child.stdin ? startStdinWrite(child.stdin, invocation.stdin!) : undefined;
 	telemetry.turn = backend === "agy" ? 0 : 1;
-	telemetry.activity = usesAgyStdin ? `${backend} stream-json stdin running` : `${backend} -p running`;
+	telemetry.activity = usesStdin ? `${backend} stream-json stdin running` : `${backend} -p running`;
 	emit();
 
 	const stdoutChunks: Buffer[] = [];
 	let stdoutBytes = 0;
 	let stdoutTruncated = false;
 	const agyParser = backend === "agy" ? new AgyStreamParser() : undefined;
-	const agySplitter =
-		agyParser !== undefined
+	const liveParser: CliStreamParser | undefined = agyParser ?? streamParser;
+	const splitter =
+		liveParser !== undefined
 			? new BoundedLineSplitter((line) => {
 					const trimmed = line.trim();
 					if (!trimmed.startsWith("{")) return;
@@ -1105,10 +1071,11 @@ async function executeCliRun(backend: CliBackend, bin: string, ref: CliModelRef,
 						return;
 					}
 					if (!isRecord(rec)) return;
-					if (agyParser.consume(rec, telemetry)) {
+					if (liveParser.consume(rec, telemetry)) {
 						emit();
 					}
-				})
+					// claude and codex may send one very large answer; allow a line as big as stdout itself.
+				}, streamParser ? STDOUT_CAP : MAX_STREAM_LINE_CHARS)
 			: undefined;
 	const stderrTail = new ByteTail(STDERR_TAIL_BYTES);
 	let failure: { status: RunnerStatus; message: string } | undefined;
@@ -1169,7 +1136,7 @@ async function executeCliRun(backend: CliBackend, bin: string, ref: CliModelRef,
 
 	child.stdout?.on("data", (chunk: Buffer) => {
 		bumpIdle();
-		agySplitter?.push(chunk);
+		splitter?.push(chunk);
 		if (stdoutBytes + chunk.length > STDOUT_CAP) {
 			stdoutTruncated = true;
 			return;
@@ -1244,16 +1211,17 @@ async function executeCliRun(backend: CliBackend, bin: string, ref: CliModelRef,
 	}
 	await closeLog();
 
-	agySplitter?.end();
+	splitter?.end();
 
 	const stdout = Buffer.concat(stdoutChunks).toString("utf8");
 	const usedAgyStream = Boolean(agyParser?.hasEvents());
-	const droppedAgyFrames = agySplitter?.droppedCount() ?? 0;
+	const hasStreamResult = Boolean(streamParser?.hasResult());
+	const droppedFrames = splitter?.droppedCount() ?? 0;
 	let hasVerifiedAgyResult = Boolean(agyParser?.hasResult());
 	let droppedTerminalFrame = false;
 	let parsed: ParsedCliOutput;
 	if (usedAgyStream && agyParser) {
-		if (!hasVerifiedAgyResult && droppedAgyFrames > 0) {
+		if (!hasVerifiedAgyResult && droppedFrames > 0) {
 			if (!stdoutTruncated) {
 				const recovered = parseAgyStreamFromStdout(stdout);
 				if (recovered.parser.hasResult()) {
@@ -1270,6 +1238,8 @@ async function executeCliRun(backend: CliBackend, bin: string, ref: CliModelRef,
 		} else {
 			parsed = agyParser.toParsedOutput();
 		}
+	} else if (streamParser?.hasEvents()) {
+		parsed = streamParser.toParsedOutput();
 	} else {
 		parsed = parseCliOutput(stdout);
 	}
@@ -1295,9 +1265,9 @@ async function executeCliRun(backend: CliBackend, bin: string, ref: CliModelRef,
 		status = "error";
 		error = `spawn error: ${spawnError}`;
 	} else if (code !== 0 || parsed.isError) {
-		const detail = parsed.errorText ?? (parsed.text ? parsed.text.slice(-2000) : undefined) ?? "";
+		const detail = parsed.errorText ?? (parsed.text ? parsed.text.slice(-2000) : undefined) ?? (backend === "codex" ? stderrText.trim().slice(-600) : "");
 		const msg = `${backend} exited with code ${code}${sig ? ` (signal ${sig})` : ""}${detail ? `: ${detail}` : ""}`;
-		const quota = [parsed.errorText, parsed.text, stderrText].find((m) => isQuotaError(m));
+		const quota = findQuotaMessage(backend, parsed, stderrText);
 		status = quota ? "quota_paused" : "error";
 		error = quota ? `${backend} quota/auth paused: ${(quota.length > 600 ? quota.slice(-600) : quota).trim()}` : msg;
 	} else if (stdinHandle?.failed()) {
@@ -1309,10 +1279,17 @@ async function executeCliRun(backend: CliBackend, bin: string, ref: CliModelRef,
 	} else if (droppedTerminalFrame) {
 		status = "error";
 		error = `agy stream dropped oversized frame (> ${MAX_STREAM_LINE_CHARS} chars) without a recoverable result`;
-	} else if (usesAgyStdin && !hasVerifiedAgyResult) {
+	} else if (usesStdin && !hasVerifiedAgyResult && !hasStreamResult) {
 		status = "error";
-		error = "agy stream-json stdin run exited without a terminal result event";
-	} else if (stdoutTruncated && !(usedAgyStream && hasVerifiedAgyResult)) {
+		error = `${backend} stream-json stdin run exited without a terminal result event`;
+	} else if (streamParser && droppedFrames > 0) {
+		// The dropped event may have been the answer, so an earlier message must not stand in for it.
+		status = "error";
+		error = `${backend} sent an event over ${STDOUT_CAP} characters; the result cannot be trusted`;
+	} else if (backend === "codex" && !parsed.text.trim()) {
+		status = "error";
+		error = "codex finished without a final answer";
+	} else if (stdoutTruncated && !hasStreamResult && !(usedAgyStream && hasVerifiedAgyResult)) {
 		status = "error";
 		error = `stdout exceeded ${STDOUT_CAP} bytes`;
 	}
@@ -1868,13 +1845,116 @@ export class ClaudeCliRunner implements RegisteredRunner {
 				signal: null,
 			};
 		}
-		return executeCliRun("claude", this.binary(), ref, opts, this.options);
+		return executeCliRun("claude", this.binary(), ref, opts, this.options, new ClaudeStreamParser());
 	}
 }
 
-/** Backward-compatible wrapper routing `cli:claude*` to `ClaudeCliRunner` and `cli:agy*` to `AgyRunner`. */
+// --- CodexCliRunner --------------------------------------------------------------------
+
+/** Threads whose running token total is remembered for resumes; the oldest is forgotten first. */
+const CODEX_USAGE_THREADS_MAX = 256;
+
+/**
+ * `RegisteredRunner` for the `codex` CLI (`cli:codex`, `cli:codex/<model>[:<effort>]`), using `codex exec --json`.
+ * Read-only seats use Codex's `read-only` sandbox and builders use `workspace-write`, which cannot reach the
+ * network or `git commit` in a linked worktree. The engine collects uncommitted edits, so builds do not need either.
+ */
+export class CodexCliRunner implements RegisteredRunner {
+	readonly id = "cli:codex";
+	private readonly options: CliRunnerOptions;
+	private readonly now: () => number;
+	/**
+	 * Last known token total per thread. In memory only: after a restart the first resumed run reports the
+	 * whole thread's tokens once.
+	 */
+	private readonly threadUsage = new Map<string, CodexUsage>();
+
+	constructor(options: CliRunnerOptions = {}) {
+		this.options = options;
+		this.now = options.now ?? (() => Date.now());
+	}
+
+	binary(): string {
+		return resolveCliBin("codex", this.options.binaryPath, { ...process.env, ...this.options.env });
+	}
+
+	canHandle(model: string): boolean {
+		return parseCliModel(model)?.backend === "codex";
+	}
+
+	describe(model: string): ModelInfo {
+		const ref = parseCliModel(model.trim());
+		const slug = ref?.backend === "codex" ? ref.model : undefined;
+		return {
+			id: slug ? `cli:codex/${slug}` : "cli:codex",
+			runnerId: this.id,
+			family: "openai",
+			providerKey: "cli:codex",
+			thinking: true,
+			images: true,
+			source: "inferred",
+			pinnedModel: slug,
+		};
+	}
+
+	/** Codex has no command that lists models, and the choice depends on the account. */
+	async listModels(_opts?: ProbeOptions): Promise<ModelInfo[]> {
+		return [];
+	}
+
+	/** Reports login only: Codex has no command that shows the remaining quota. */
+	async checkQuota(opts?: ProbeOptions): Promise<QuotaReport> {
+		const res = await runProbeProcess(this.binary(), ["login", "status"], this.options, opts);
+		const report = (authStatus: AuthStatus, diagnostic?: string): QuotaReport => ({
+			runnerId: this.id,
+			supported: false,
+			authStatus,
+			windows: [],
+			checkedAt: new Date(this.now()).toISOString(),
+			diagnostic: diagnostic ? sanitizeDiagnostic(diagnostic) : undefined,
+		});
+		if (res.timedOut) return report("unknown", `codex login status timed out after ${res.effectiveTimeoutMs}ms`);
+		if (res.aborted) return report("unknown", "codex login status probe aborted");
+		if (res.spawnError) return report("unknown", `codex login status spawn failed: ${res.spawnError}`);
+		// Codex prints the status on stderr.
+		const text = `${res.stdout}\n${res.stderr}`.replace(PROBE_ANSI_RE, "").trim();
+		if (/\bnot logged in\b/i.test(text)) return report("not_ready", "Not logged in. Run `codex login`.");
+		if (res.exitCode === 0 && /^logged in\b/im.test(text)) return report("ready");
+		return report("unknown", `codex login status exited ${res.exitCode}: ${text || "no output"}`);
+	}
+
+	async run(opts: RunOptions): Promise<RunnerResult> {
+		const ref = parseCliModel(opts.model);
+		if (!ref || ref.backend !== "codex") {
+			const telemetry: RunnerTelemetry = { turn: 0, activity: "error", inputTokens: 0, outputTokens: 0, totalTokens: 0, cost: 0 };
+			return {
+				status: "error",
+				text: "",
+				sessionId: opts.sessionFile,
+				sessionFile: opts.sessionFile,
+				telemetry,
+				error: `not a codex CLI model: ${JSON.stringify(opts.model ?? "")}`,
+				stderrTail: "",
+				exitCode: null,
+				signal: null,
+			};
+		}
+		const parser = new CodexStreamParser(opts.sessionFile ? this.threadUsage.get(opts.sessionFile) : undefined);
+		const result = await executeCliRun("codex", this.binary(), ref, opts, this.options, parser);
+		const total = parser.threadUsage();
+		if (total && result.sessionId) {
+			this.threadUsage.delete(result.sessionId);
+			this.threadUsage.set(result.sessionId, total);
+			if (this.threadUsage.size > CODEX_USAGE_THREADS_MAX) this.threadUsage.delete(this.threadUsage.keys().next().value!);
+		}
+		return result;
+	}
+}
+
+/** Backward-compatible wrapper routing `cli:<backend>*` models to that backend's runner. */
 export class ExternalCliRunner implements AgentRunner {
 	readonly claude: ClaudeCliRunner;
+	readonly codex: CodexCliRunner;
 	readonly agy: AgyRunner;
 	private readonly options: ExternalCliRunnerOptions;
 
@@ -1895,6 +1975,7 @@ export class ExternalCliRunner implements AgentRunner {
 			now: options.now,
 		};
 		this.claude = new ClaudeCliRunner({ ...shared, binaryPath: explicitFor("claude") });
+		this.codex = new CodexCliRunner({ ...shared, binaryPath: explicitFor("codex") });
 		this.agy = new AgyRunner({ ...shared, binaryPath: explicitFor("agy") });
 	}
 
@@ -1920,7 +2001,7 @@ export class ExternalCliRunner implements AgentRunner {
 				signal: null,
 			};
 		}
-		return ref.backend === "agy" ? this.agy.run(opts) : this.claude.run(opts);
+		return this[ref.backend].run(opts);
 	}
 }
 

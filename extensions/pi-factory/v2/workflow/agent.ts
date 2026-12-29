@@ -131,6 +131,7 @@ const ENV_OVERRIDE_DENYLIST = new Set([
 	"PI_FACTORY_CHILD",
 	"PI_FACTORY_AGY_BIN",
 	"PI_FACTORY_CLAUDE_BIN",
+	"PI_FACTORY_CODEX_BIN",
 	"PI_FACTORY_PI_BIN",
 	"TMPDIR",
 ]);
@@ -138,7 +139,7 @@ const SAFE_BASELINE_ENV_KEYS = ["PATH", "HOME", "LANG", "LC_ALL"] as const;
 const NON_NEG_INT_RE = /^\d+$/;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const READ_CHUNK_BYTES = 64 * 1024;
-const DEFAULT_BUILTIN_RUNNERS = new Set(["cli:agy", "cli:claude", "pi"]);
+const DEFAULT_BUILTIN_RUNNERS = new Set(["cli:agy", "cli:claude", "cli:codex", "pi"]);
 
 const O_NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0;
 const O_NONBLOCK = fs.constants.O_NONBLOCK ?? 0;
@@ -379,8 +380,8 @@ function validateModelBinding(
 			return { ok: false, code: "role_model_mismatch", message: `role model ${JSON.stringify(model)} is invalid` };
 		}
 	}
-	if (runnerId === "cli:agy" || runnerId === "cli:claude") {
-		const expectedBackend = runnerId === "cli:agy" ? "agy" : "claude";
+	if (runnerId === "cli:agy" || runnerId === "cli:claude" || runnerId === "cli:codex") {
+		const expectedBackend = runnerId.slice("cli:".length);
 		if (model === undefined) {
 			return { ok: true, effectiveModel: runnerId };
 		}
@@ -1142,7 +1143,9 @@ export class DefaultAgentAdapterRunner implements AgentAdapterRunnerInstance {
 				? { agy: pinnedBinaryPath }
 				: roleProfile.runner === "cli:claude"
 					? { claude: pinnedBinaryPath }
-					: undefined;
+					: roleProfile.runner === "cli:codex"
+						? { codex: pinnedBinaryPath }
+						: undefined;
 		const registry: RunnerRegistry = this.createRegistry({
 			cliOptions: {
 				binaryPath: cliBinaryPath,

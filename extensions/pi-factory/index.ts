@@ -140,7 +140,7 @@ const RunParams = Type.Object({
 	cwd: Type.Optional(Type.String({ description: "Repository directory (defaults to the session cwd)." })),
 	owns: Type.Optional(Type.Array(Type.String(), { description: "Owns: path patterns the builder may change (dir/ prefix, exact file, or * / ** glob)." })),
 	checkCommand: Type.Optional(Type.String({ description: "Mechanical check command; must exit 0 (run via sh -c, stdin /dev/null)." })),
-	builderModel: Type.Optional(Type.String({ description: "provider/model for the builder (default cpro/claude-opus-5-6, or cli:claude / cli:agy)." })),
+	builderModel: Type.Optional(Type.String({ description: "provider/model for the builder (default cpro/claude-opus-5-6, or cli:claude / cli:codex / cli:agy)." })),
 	lenses: Type.Optional(
 		Type.Array(Type.String(), { description: 'Reviewer lenses: "correctness", "security", or "name=provider/model". Default: correctness.' }),
 	),
@@ -1451,7 +1451,7 @@ export default function piFactory(pi: ExtensionAPI, options: PiFactoryOptions = 
 		name: "factory_runners",
 		label: "Factory Runners",
 		description:
-			"Read-only inspection of pi-factory runner backends (pi, cli:agy, cli:claude): live auth readiness, quota windows, active cooldowns, cached/synced model catalog, and advisory per-model scorecards/notes. Human notes and avoidRoles are modified only via /factory runners note.",
+			"Read-only inspection of pi-factory runner backends (pi, cli:agy, cli:claude, cli:codex): live auth readiness, quota windows, active cooldowns, cached/synced model catalog, and advisory per-model scorecards/notes. Human notes and avoidRoles are modified only via /factory runners note.",
 		promptSnippet: "factory_runners: inspect runner health/quota/models, sync catalog, or view model metrics",
 		parameters: RunnersParams,
 		async execute(_id, params, signal, _onUpdate, ctx) {

@@ -1,5 +1,7 @@
 # Report: pi-factory with only Claude and Codex
 
+> **Update, 2026-12-29: the Codex worker now exists.** `cli:codex/<model>` works for `review`, `council` and `build`, and the three "Existing Claude worker problems" below are fixed. All were tested with real Codex 0.180.0 and Claude runs on Linux, using a ChatGPT login. Still open: the strict work profile, the `bypassPermissions` default, and empty builds finishing as `VERIFIED`. The rest of this report describes the code before that change.
+
 Date: 2026-12-29. Code paths are relative to `extensions/pi-factory/` unless they start with a root folder. Line numbers match commit `1d51d4a`.
 
 ## Recommendation
@@ -97,7 +99,7 @@ I installed Codex 0.180.0 in a temporary folder without logging in. It accepted 
 - Save the thread ID from `thread.started`, so a repair round can resume.
 - Count a run as successful only with exit 0, a `turn.completed` event and a non-empty final message.
 - Use `codex login status` to check login. When logged out it exits 1, and `codex exec --json` prints the error on stderr with no JSON.
-- Recognise `usage_limit_reached` as a quota error. The current pattern misses it (`runners/pi-rpc.ts:53-54`).
+- Quota: Codex turns `usage_limit_reached` into "You've hit your usage limit", which the existing pattern already matches. An earlier version of this report said it did not.
 - Keep company settings: do not pass `--ignore-user-config` by default.
 - Do not use `--full-auto` (removed) or `-c` (deprecated). Never widen the sandbox after a refusal.
 - For read-only work, use Codex's own sandbox plus the tool's before-and-after check. That check ignores files covered by `.gitignore` and anything outside the repo.

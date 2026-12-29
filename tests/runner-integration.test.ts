@@ -213,13 +213,14 @@ function makeTestRegistry(overrides?: {
 // --- 1. Planner & default registry -----------------------------------------------------
 
 describe("E6-04: createDefaultRunnerRegistry & resolveSyncSeatDefaults", () => {
-	test("createDefaultRunnerRegistry registers pi, cli:agy, and cli:claude", () => {
+	test("createDefaultRunnerRegistry registers pi, cli:agy, cli:claude, and cli:codex", () => {
 		const reg = createDefaultRunnerRegistry();
 		const ids = reg.list().map((r) => r.id).sort();
-		assert.deepEqual(ids, ["cli:agy", "cli:claude", "pi"]);
+		assert.deepEqual(ids, ["cli:agy", "cli:claude", "cli:codex", "pi"]);
 		assert.equal(reg.resolve("cpro/claude-opus-5-5").id, "pi");
 		assert.equal(reg.resolve("cli:agy/gemini-4-neon").id, "cli:agy");
 		assert.equal(reg.resolve("cli:claude/opus").id, "cli:claude");
+		assert.equal(reg.resolve("cli:codex/gpt-6.2-sol").id, "cli:codex");
 	});
 
 	test("resolveSyncSeatDefaults skips missing catalog entries and avoidRoles with warnings", () => {

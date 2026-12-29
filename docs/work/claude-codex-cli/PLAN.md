@@ -21,18 +21,18 @@ Use fake `claude` and `codex` programs in the automated tests, so they need no l
 
 **Done when:** no preview shows a pi, `agy` or Google seat, an unknown model exits non-zero, and nothing is written to `~/.pi`.
 
-### 3. Support for a third backend
+### 3. Support for a third backend (done 2026-12-29)
 - Replace every "Claude or else `agy`" check with one that handles each backend by name.
 - Give Codex its own family (OpenAI), quota record and blind-voting name filter.
 
 **Done when:** plain `cli:codex` and `cli:codex/<model>` are both treated as OpenAI, and the existing Claude and `agy` tests still pass.
 
-### 4. Codex worker
+### 4. Codex worker (done 2026-12-29)
 - Build it as described in the report, using made-up JSONL in the same format as the laptop check output. Never commit the raw output.
 
 **Done when:** tests cover success, resume, logged out, quota reached, failed turn, cut-off output, timeout and a 200 KB prompt.
 
-### 5. Claude worker fixes
+### 5. Claude worker fixes (done 2026-12-29)
 - Send prompts on stdin, stream output, and pass the effort level properly.
 
 **Done when:** a 200 KB prompt arrives intact, a long run that keeps streaming is not killed, and `cli:claude/opus:high` runs `opus` at high effort.

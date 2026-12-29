@@ -112,11 +112,13 @@ export function providerFamily(model: string | undefined): Family {
 	if (!model) return "unknown";
 	const cli = parseCliModel(model);
 	if (cli) {
+		// Single-vendor CLIs first: only `agy` serves several families, so only its slug decides.
+		if (cli.backend === "claude") return "anthropic";
+		if (cli.backend === "codex") return "openai";
 		const slug = (cli.model ?? "").toLowerCase();
 		if (/claude|opus|sonnet|haiku/.test(slug)) return "anthropic";
-		if (/^gpt|^o\d|codex/.test(slug)) return "openai";
-		if (/gemini/.test(slug)) return "google";
-		return cli.backend === "claude" ? "anthropic" : "google";
+		if (/(?:^|[-_/])(?:gpt|o\d)|codex/.test(slug)) return "openai";
+		return "google";
 	}
 	const lower = model.toLowerCase();
 	const slash = lower.indexOf("/");

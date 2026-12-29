@@ -77,18 +77,21 @@ Run `/reload` in Pi, then `/factory` to open the launcher.
 | Model name | Runs through |
 |---|---|
 | `cli:claude/<model>` | Claude Code (`claude -p`) |
+| `cli:codex/<model>` | Codex CLI (`codex exec`) |
 | `cli:agy/<model>` | Google Antigravity CLI (`agy`) |
 | `<provider>/<model>` | Pi, using the providers set up there |
 
 - The default models use Pi providers. **Without Pi, always name your models** with `--lens`, `--seat` and `--builder`.
-- For Pi models, add an effort level to the end, such as `openai-codex/gpt-6.2-sol:high`. This does not work for `cli:` models yet.
-- The Codex CLI is not supported directly yet. There is a [plan for using only Claude and Codex](docs/work/claude-codex-cli/README.md).
+- Add an effort level to the end of a Pi, Claude or Codex model, such as `cli:claude/opus:high`. Builds and reviews use `medium` unless you set one. For `cli:claude` and `cli:codex`, `off` and `minimal` mean `low`.
+- `agy` models have the effort in their name, such as `cli:agy/gemini-4-neon-high`.
+- To use only Claude and Codex, name both in every command. A strict mode that blocks everything else is [planned](docs/work/claude-codex-cli/README.md).
 - `node bin/pi-factory.mjs runners status` shows which tools are logged in and how much quota is left.
 
 ## Limitations
 
 - **A worktree is not a security sandbox.** Your check command runs with your normal user permissions.
 - **The Claude builder runs with `bypassPermissions`**, so it can edit files and run commands without asking.
+- **The Codex builder runs in Codex's `workspace-write` sandbox**, with no network access. Codex can still read files outside your repo.
 - **A build can finish as `VERIFIED` with no changes** if the builder's edits were denied and your check already passes. Check the diff.
 - **Models you set as preferences can be swapped** if they are unavailable. Always read the preview.
 - **Code is sent to every vendor you select.** Make sure you're allowed to share it.

@@ -118,7 +118,7 @@ function git(cwd: string, args: string[]): string {
 
 /**
  * Reusable fake executable recipe for E5-09:
- * - Supports both `cli:agy` (`stream-json` NDJSON) and `cli:claude` (single JSON result).
+ * - Supports both `cli:agy` (`stream-json` NDJSON) `cli:claude` (`result` event) and `cli:codex` (`exec --json`).
  * - Never calls any network or real model API.
  * - Reads staged input files referenced in the `[E5-AGENT-CONTRACT v1]` framing.
  * - Records invocation count, argv, cwd, env snapshot (without secrets), and prompt bytes when requested.
@@ -130,7 +130,7 @@ import path from "node:path";
 
 const argv = process.argv.slice(2);
 const mode = process.env.FAKE_AGENT_MODE ?? "ok";
-const protocol = process.env.FAKE_AGENT_PROTOCOL ?? (argv.includes("stream-json") ? "agy" : "claude");
+const protocol = process.env.FAKE_AGENT_PROTOCOL ?? (argv[0] === "exec" ? "codex" : argv[0] === "-p" ? "claude" : "agy");
 const countFile = process.env.FAKE_AGENT_COUNT_FILE;
 const recordFile = process.env.FAKE_AGENT_RECORD_FILE;
 const pidFile = process.env.FAKE_AGENT_PID_FILE;
@@ -144,15 +144,13 @@ let model;
 let prompt = "";
 for (let i = 0; i < argv.length; i++) {
 	const arg = argv[i];
-	if (arg === "--model" && i + 1 < argv.length) {
+	if ((arg === "--model" || arg === "-m") && i + 1 < argv.length) {
 		model = argv[++i];
 	} else if (arg.startsWith("--print=")) {
 		prompt = arg.slice("--print=".length);
-	} else if (arg === "--" && i + 1 < argv.length) {
-		prompt = argv[i + 1];
-		break;
 	}
 }
+if (protocol !== "agy" && prompt === "") prompt = fs.readFileSync(0, "utf8");
 
 const inputsMatch = prompt.match(/^inputs=(.+)$/m);
 const stagedInputs = inputsMatch ? JSON.parse(inputsMatch[1]) : {};
@@ -209,6 +207,14 @@ function emitResult(text, opts = {}) {
 				usage: { input_tokens: 12, output_tokens: 8, total_tokens: 20 },
 			},
 		}) + "\\n");
+		return;
+	}
+	if (protocol === "codex") {
+		for (const e of [
+			{ type: "thread.started", thread_id: "fake-codex-thread-1" },
+			{ type: "item.completed", item: { type: "agent_message", text, phase: "final_answer" } },
+			{ type: "turn.completed", usage: { input_tokens: 12, output_tokens: 8 } },
+		]) process.stdout.write(JSON.stringify(e) + "\\n");
 		return;
 	}
 	process.stdout.write(JSON.stringify({
@@ -403,7 +409,7 @@ class SpySlotManager implements ResourceSlotManager {
 
 interface FixtureOptions {
 	name: string;
-	runner?: "cli:agy" | "cli:claude" | "pi";
+	runner?: "cli:agy" | "cli:claude" | "cli:codex" | "pi";
 	model?: string | undefined;
 	omitModel?: boolean;
 	omitBinaryPath?: boolean;
@@ -438,7 +444,7 @@ async function createAgentFixture(opts: FixtureOptions) {
 	for (const d of [repoRoot, stateDir, snapshotsRoot, artifactsRoot, homeDir, binDir]) {
 		fs.mkdirSync(d, { recursive: true, mode: 0o700 });
 	}
-	const fakeBin = path.join(binDir, opts.runner === "cli:claude" ? "fake-claude.mjs" : "fake-agy.mjs");
+	const fakeBin = path.join(binDir, `fake-${(opts.runner ?? "cli:agy").replace("cli:", "")}.mjs`);
 	fs.writeFileSync(fakeBin, FAKE_AGENT_SCRIPT, { mode: opts.binaryMode ?? 0o755 });
 	fs.chmodSync(fakeBin, opts.binaryMode ?? 0o755);
 
@@ -519,6 +525,8 @@ async function createAgentFixture(opts: FixtureOptions) {
 	const defaultModel =
 		runnerId === "cli:claude"
 			? "cli:claude/sonnet"
+			: runnerId === "cli:codex"
+			? "cli:codex/gpt-6.2-sol"
 			: runnerId === "pi"
 				? "cpro/claude-opus-5-5"
 				: "cli:agy/fake-proposer";
@@ -696,10 +704,10 @@ describe("E5-06 AgentAdapterRunner", () => {
 		assert.equal(git(fx.repoRoot, ["status", "--porcelain"]).trim(), "M .factory/prompts/propose.md");
 	});
 
-	it("routes cli:claude through trusted role profile with -- separator and collects typed output without releasing lease", async () => {
+	for (const [backend, model] of [["claude", "sonnet"], ["codex", "gpt-6.2-sol"]] as const) it(`routes cli:${backend} through trusted role profile with the prompt on stdin and collects typed output without releasing lease`, async () => {
 		const fx = await createAgentFixture({
-			name: "happy-claude",
-			runner: "cli:claude",
+			name: `happy-${backend}`,
+			runner: `cli:${backend}`,
 			resource: "proposer-slot",
 		});
 		const slots = new SpySlotManager();
@@ -739,9 +747,9 @@ describe("E5-06 AgentAdapterRunner", () => {
 
 		assert.equal(res.status, "done", res.status === "failed" ? `${res.code}: ${res.error}` : JSON.stringify(res));
 		const recorded = JSON.parse(fs.readFileSync(fx.recordFile, "utf8")) as { protocol: string; model: string; argv: string[] };
-		assert.equal(recorded.protocol, "claude");
-		assert.equal(recorded.model, "sonnet");
-		assert.ok(recorded.argv.includes("--"));
+		assert.equal(recorded.protocol, backend);
+		assert.equal(recorded.model, model);
+		assert.ok(!recorded.argv.some((a) => a.includes("APPROVED_PROMPT_MARKER")), "prompt must not appear in argv");
 		assert.equal(slots.leases[0]!.markedChildren.length, 1);
 		assert.equal(slots.leases[0]!.releaseCalls.length, 0, "runner must never release scheduler-owned lease");
 		assert.equal(git(fx.repoRoot, ["status", "--porcelain"]), "");

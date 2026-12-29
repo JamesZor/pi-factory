@@ -286,12 +286,11 @@ describe("cli:agy large prompt stream-json stdin routing (T-05)", () => {
 		assert.equal(mbInv.args.some((a) => a.startsWith("--print")), false);
 		assert.deepEqual(JSON.parse(mbInv.stdin!), { event: "user", message: { content: emojiPrompt } });
 
-		// cli:claude stays completely unchanged even above AGY_PRINT_ARG_MAX_BYTES
+		// cli:claude always pipes the prompt, whatever its size
 		const claudeInv = buildCliInvocation("claude", { prompt: overCap, model: "opus", readOnly: true });
-		assert.equal(claudeInv.stdin, undefined);
+		assert.equal(claudeInv.stdin, overCap);
 		assert.equal(claudeInv.args[0], "-p");
-		assert.equal(claudeInv.args[claudeInv.args.indexOf("--output-format") + 1], "json");
-		assert.equal(claudeInv.args[claudeInv.args.indexOf("--") + 1], overCap);
+		assert.equal(claudeInv.args.includes(overCap), false);
 
 		// Argument validation still runs before switching to stdin
 		assert.throws(() => buildCliInvocation("agy", { prompt: `${overCap}\0tail` }), CliArgError);

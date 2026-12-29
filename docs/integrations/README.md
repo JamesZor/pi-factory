@@ -47,13 +47,13 @@ Versioned guide for integrating `pi-factory` into Pi, external AI agent harnesse
                  ▼                                    ▼
   ┌──────────────────────────────┐      ┌──────────────────────────────┐
   │ Worker runners               │      │ Workflow adapters (E5)       │
-  │  pi · cli:agy · cli:claude   │      │  Pinned scripts / binaries   │
+  │  pi · cli:agy|claude|codex   │      │  Pinned scripts / binaries   │
   │  (PI_FACTORY_DEPTH >= 1;     │      │  in read_research snapshots; │
   │   no nested launches)        │      │  not a sandbox               │
   └──────────────────────────────┘      └──────────────────────────────┘
 ```
 
-External harnesses acting as **controllers** invoke `pi-factory` from outside (`PI_FACTORY_DEPTH` unset or `0`). Worker seats (`cli:agy`, `cli:claude`, `pi`) spawned *by* `pi-factory` run with `PI_FACTORY_DEPTH >= 1` and are blocked from calling back into mutating CLI commands (`RECURSION_GUARD`, exit `7`).
+External harnesses acting as **controllers** invoke `pi-factory` from outside (`PI_FACTORY_DEPTH` unset or `0`). Worker seats (`cli:agy`, `cli:claude`, `cli:codex`, `pi`) spawned *by* `pi-factory` run with `PI_FACTORY_DEPTH >= 1` and are blocked from calling back into mutating CLI commands (`RECURSION_GUARD`, exit `7`).
 
 ---
 
@@ -102,5 +102,5 @@ Expect exit `0` and a JSON object on `stdout` with **no** top-level `ok` field. 
 ### Next Steps
 
 - Embedding `pi-factory` in an external harness? Read [CLI Contract](cli-contract.md) for the tested read-only `.mjs` wrapper and `--preview` → `--expect-plan` lifecycle.
-- Working inside Pi or routing `cli:agy` / `cli:claude`? Read [Pi Harness](pi-harness.md).
+- Working inside Pi or routing `cli:agy` / `cli:claude` / `cli:codex`? Read [Pi Harness](pi-harness.md).
 - Running the full offline `mock-research` walkthrough? Follow the single canonical guide in [`README.md`](../../README.md#offline-walkthrough-testsfixturese5-mock-modeled-on-createmockproject), then keep [Operator Guide](operator-guide.md) open for human-only approval and reconciliation rules.

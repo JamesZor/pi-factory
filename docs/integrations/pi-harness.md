@@ -53,7 +53,7 @@ Registered via `pi.registerCommand("factory", ...)` and `pi.registerShortcut(...
 |---|---|---|---|
 | **Pi host** | Interactive Pi calling `factory_propose` / `factory_run` | Unset or `0` | Launches runs; human approves via TUI |
 | **External controller** | Standalone `agy`, Claude, or script calling `bin/pi-factory.mjs` | Unset or `0` | Drives CLI; human still performs interactive approval/reconciliation |
-| **Worker runner** | `pi`, `cli:agy`, `cli:claude` spawned inside a factory lane | `>= 1` | Works inside assigned worktree; refused from re-entering mutating CLI (`RECURSION_GUARD`, exit `7`) |
+| **Worker runner** | `pi`, `cli:agy`, `cli:claude`, `cli:codex` spawned inside a factory lane | `>= 1` | Works inside assigned worktree; refused from re-entering mutating CLI (`RECURSION_GUARD`, exit `7`) |
 
 Do not confuse an external `agy` session acting as a **controller** with `cli:agy` registered inside `RunnerRegistry` (`createDefaultRunnerRegistry` in [`runners/planner.ts`](../../extensions/pi-factory/runners/planner.ts)) as a **worker runner**.
 
@@ -74,7 +74,7 @@ Stay solo (`0x` tax) for small, routine, or tightly sequential edits. Otherwise 
 
 ## Model Pinning, Availability, and Quotas
 
-Seats accept standard Pi `provider/model` IDs, an optional `:<thinking>` effort suffix (`off | minimal | low | medium | high | xhigh | max`), or external CLI runner IDs (`cli:claude[/<model>]`, `cli:agy[/<model>]`). Avoid hardcoding specific model defaults in external scripts — inspect live availability with `factory_runners` (`action: "status"` or `"sync"`) or `pi-factory runners status`.
+Seats accept standard Pi `provider/model` IDs, an optional `:<thinking>` effort suffix (`off | minimal | low | medium | high | xhigh | max`), or external CLI runner IDs (`cli:claude[/<model>[:<thinking>]]`, `cli:codex[/<model>[:<thinking>]]`, `cli:agy[/<model>]`). Avoid hardcoding specific model defaults in external scripts — inspect live availability with `factory_runners` (`action: "status"` or `"sync"`) or `pi-factory runners status`.
 
 - **Explicit pinning & session pinning:** Explicit seat models stay pinned unless `allowExplicitFallback` is enabled in the planner/spec (`planSeats` in [`runners/planner.ts`](../../extensions/pi-factory/runners/planner.ts)). When `resumeSessionFile` is set, the builder model/backend is **never** substituted.
 - **Unpinned substitution & cross-family rule:** Unpinned role candidates can fall back to healthy candidates; `build_review` and `parallel_lanes` keep reviewers in a different model family from the builder.
