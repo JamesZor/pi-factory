@@ -1,0 +1,219 @@
+# Model Council Synthesis
+
+## 1. Blind Anonymized Borda Ranking
+- **#1 Proposal D** — systems (`cpro/claude-opus-5-6`, anthropic): **17 Borda pts**, 3 first-place vote(s)
+- **#2 Proposal C** — adversary (`cli:agy/gemini-4-neon-high`, google): **10 Borda pts**, 1 first-place vote(s)
+- **#3 Proposal A** — operator (`cli:agy/gemini-4-carbon-high`, google): **9 Borda pts**, 0 first-place vote(s)
+- **#4 Proposal E** — minimalist (`cpro/claude-sonnet-5-6`, anthropic): **9 Borda pts**, 0 first-place vote(s)
+- **#5 Proposal B** — architect (`openai-codex/gpt-6.3-astra`, openai): **5 Borda pts**, 1 first-place vote(s)
+
+## 2. Consensus & Shared Rulings
+- Extend the existing headless CLI with a native cli:codex runner and two thin controller skills; neither MCP nor an engine rewrite is justified for V1.
+- Use an explicit workplace profile that excludes Pi and agy from registration, probing, default selection and fallback, not merely from the final displayed seats.
+- Preserve cross-family independence for builds and councils. Recon and council synthesis are local deterministic operations requiring no additional model.
+- Use stdin for worker prompts, bounded structured event parsing, explicit thread-ID resume and restrictive worker sandbox modes.
+- Validate workplace policy, runtime compatibility, authentication, nested execution and actual CLI protocol behavior before implementing the integration.
+- Release review and council before unattended builds. Provide an instruction-only, human-mediated fallback when custom tooling is prohibited.
+- Extend the existing headless CLI with a cli:codex runner and thin Claude and Codex skills; reject an MCP server and a rewrite for V1.
+- If custom Node tools are banned, fall back to a skills-only cross-CLI workflow and state openly that blind ranking, plan locking and enforced gates are lost.
+- Adding codex to the backend list alone is unsafe because two-way branches would misclassify it as Google or route it to agy; dispatch must be exhaustive.
+- Recon and council synthesis are deterministic local code and need no model replacement.
+- Unknown or unregistered runners must block at preview, including explicitly pinned seats.
+- Send prompts through stdin for both CLIs, place Codex -C and --sandbox before resume, and persist thread_id for repair rounds.
+- Claude bypassPermissions cannot be assumed at work; a Codex workspace-write builder with a read-only Claude reviewer is the main alternative.
+- Test policy, runtime, real Codex JSONL and nested launches on the work laptop before implementing the runner.
+- Extend the existing headless CLI with a `cli:codex` runner and two thin skills; reject an MCP server and a rewrite for V1.
+- If custom Node tools are banned, fall back to instruction-only skills and say plainly that enforcement, blinding and plan locking are lost.
+- Adding `codex` to the backend list alone is unsafe: it gets Claude/agy argv and routing, and Google family.
+- Codex prompt goes on stdin, `-C`/`--sandbox` go before `resume`, no `--full-auto`, and success needs a terminal turn event.
+- Claude prompts should move from argv to stdin, and `bypassPermissions` must not be assumed available.
+- Unknown or unregistered runners must fail closed at preview, including pinned seats.
+- Recon and council synthesis are deterministic and need no model.
+- Probe the work laptop (policy, Node, auth, nested launch) before writing code.
+- Option (a) — extending the existing zero-dependency headless CLI (bin/pi-factory.mjs) with CodexCliRunner, Pi-less defaults/profile, configurable Claude builder permissions, and two thin controller skills — is decisively superior to an MCP server (timeouts, server lifecycle, corporate approval overhead) or a standalone rewrite (re-implementing worktree CAS, SHA-256 digest guards, leases, and blind Borda ballots).
+- Option (b) — instruction-only skills without a custom Node executable — is the right fallback if corporate policy bans custom Node tools, while explicitly disclosing loss of cryptographic blind anonymization, deterministic digest guards, repo leases, and plan-hash locking.
+- Recon (recon.ts / local/ast-outline) and council synthesis (deterministic Borda count in council.ts) have zero LLM or Pi dependencies and require no replacement.
+- Adding 'codex' to CLI_BACKENDS without fixing hardcoded two-way branches causes silent misrouting: engine.ts:119 maps bare cli:codex to Google family, planner.ts:331 assigns it the agy quota key, external-cli.ts:120+ gives it agy argv, and external-cli.ts:1923 routes it to AgyRunner; council.ts:185 IDENTITY_SCRUB_RE also misses cli:codex and bare codex.
+- CodexCliRunner must pipe prompts via stdin using '-', place -C and --sandbox before 'resume <thread_id>', stream-parse --json JSONL events with BoundedLineSplitter, never use removed --full-auto, probe readiness via 'codex login status', keep --ignore-user-config opt-in so corporate proxy/provider configs are not broken, and rely on both --sandbox read-only and FactoryEngine's digest guard for read-only seats.
+- ClaudeCliRunner must move prompts from argv to stdin (avoiding Linux 128 KiB MAX_ARG_STRLEN and Windows 32 KiB limits) and must stop hardcoding --permission-mode bypassPermissions, supporting enterprise-safe tiers and role inversion (Codex builder + Claude read-only reviewer) when unattended Claude edits are blocked.
+- Codex skill directories must use descriptive task-naming (e.g., cross-model-review-build-council) because Codex >=0.176.0 omits skill descriptions from the initial skill list.
+- Day-0 read-only probes on the actual work laptop (OS/WSL, Node version >=22.18 type-stripping, CLI versions/auth, enterprise policies, live Codex JSONL capture, Claude permission tiers, and cross-controller nested launch) must happen before writing code.
+- Option (a) — extending the existing zero-npm-runtime-dependency headless CLI (`bin/pi-factory.mjs` -> `cli/main.ts` -> `FactoryEngine`) with `CodexCliRunner` (`cli:codex`, `cli:codex/<slug>`), a Pi-free work profile/allowlist, hardened Claude permission modes, and two thin controller skills — is the clear primary architecture; MCP servers (Option c) and standalone rewrites (Option d) are unanimously rejected for V1, and pure Markdown skills (Option b) serve strictly as the fallback if custom Node scripts are banned at work.
+- Neither structural recon (`RECON_SEAT_MODEL = "local/ast-outline"` in `engine.ts:501`, `recon.ts`) nor council synthesis / review settlement (`synthesizeCouncil` Borda count in `council.ts`, `settleVerdict` in `engine.ts`) invokes `pi` or any LLM — both work unchanged in a Claude + Codex CLI-only setup.
+- Adding `"codex"` to `CLI_BACKENDS` requires exhaustive updates across `external-cli.ts` (`buildCliInvocation`, `BIN_ENV`, `executeCliRun` stdin/streaming, `ExternalCliRunner.run`), `engine.ts:119` (`providerFamily` ternary that otherwise misclassifies bare `cli:codex` as `"google"`), `runners/planner.ts:81-106, 331` (`createDefaultRunnerRegistry`, `inferFallbackModelInfo`), `runners/registry.ts:380-431` (cooldown keys), and `council.ts:185` (`IDENTITY_SCRUB_RE` scrubbing `cli:codex` and `codex`).
+- Seat planning (`runners/planner.ts`) must fail closed (`SeatPlanError`, exit 4) on unregistered/disallowed runners or unclaimed `cli:*` namespaces even when a seat is explicitly pinned, eliminating the current warning-only `--preview` exit-0 loophole and preventing silent fallback to `PiRpcRunner` (`spawn pi ENOENT`).
+- Both `CodexCliRunner` and `ClaudeCliRunner` must deliver prompts over `stdin` (`"-"` for `codex exec`, piped stdin for `claude -p`) rather than `argv` to avoid Linux 128 KiB `MAX_ARG_STRLEN` (`E2BIG`), Windows 32 KiB command-line limits, and `ps` process-listing exposure, and `codex exec` must place `-C <cwd>` and `--sandbox <read-only|workspace-write>` before `resume <thread_id>` while never using removed `--full-auto` or defaulting `--ignore-user-config` on.
+- Day-0 read-only probes on the work laptop must precede any code build to confirm corporate policy on custom Node execution, Node version (`>=22.18` type-stripping vs pre-bundled JS), OS/WSL2 availability, managed policy files (`managed-settings.json`, `requirements.toml`/MDM), supported Claude write modes, real `codex exec --json` / `resume` behavior, and nested CLI spawning from inside interactive Claude and Codex controllers.
+- Codex skills placed in `.agents/skills/` or `~/.agents/skills/` must use a task-descriptive directory/skill name (e.g., `cross-family-review-build-council`) because Codex `>=0.176.0` omits skill descriptions from its initial skill listing.
+
+## 3. Traps Caught
+- Adding codex to the backend union alone can route requests to the wrong executable, assign the Google family or share the wrong quota key (external-cli.ts:120-149,1923; engine.ts:119; planner.ts:331). *(caught by architect)*
+- Pinned unknown models currently produce warnings rather than blocking planning. Missing executable probes can also return unknown health and leave unusable seats eligible. *(caught by architect)*
+- Two configured council models can still produce a third Pi-backed seat through planner.ts:1011-1019. *(caught by architect)*
+- A worktree is not a sandbox. The engine can fall back to in-place execution when isolation is omitted (engine.ts:1018-1027), and mechanical checks execute through a separate shell (context.ts:372). *(caught by architect)*
+- Read-only digest checks detect some mutations after the fact, not all side effects. Outside Git, council can proceed without a digest (engine.ts:1208-1214). *(caught by architect)*
+- A successful mechanical gate does not require a nonempty change set (engine.ts:2164-2168). Permission-denied builders must not receive a verified result merely because existing tests pass. *(caught by architect)*
+- A plan hash that excludes permission mode, isolation, integration policy and effective model identity cannot establish that the executed authority matches what the human approved. *(caught by architect)*
+- Codex exit zero alone is insufficient. Require successful prompt delivery, terminal completion, valid final assistant output and downstream semantic validation. Never interpret tool output as a verdict. *(caught by architect)*
+- Authentication readiness does not establish quota or model entitlement. A preserved thread ID also does not imply that the headless CLI supports restarting an interrupted run. *(caught by architect)*
+- Controller restrictions can prevent network access, credential refresh, scratch creation or nested sandbox startup. Successful preview is not evidence that live execution will work. *(caught by architect)*
+- engine.ts providerFamily returns google for any CLI backend other than claude when no recognised slug is present, so bare cli:codex would corrupt cross-family independence checks. *(caught by systems)*
+- The mechanical gate accepts zero changed paths; under acceptEdits or dontAsk, a builder whose edits were denied could proceed to review of an empty diff. *(caught by systems)*
+- The plan hash omits Claude permission mode, so a configurable mode could change after approval without invalidating --expect-plan. *(caught by systems)*
+- Claude workers emit single-result JSON while the idle timer defaults to 10 minutes and resets only on output, so long healthy runs can be killed. *(caught by systems)*
+- planCouncilTeam always creates three default seats, so configuring two council models still brings in a default pi model. *(caught by systems)*
+- A missing pi binary can produce unknown health, which fails open and lets preview select seats that cannot run. *(caught by systems)*
+- The test and check scripts depend on a pi installation, so a pi-free test target is needed before building on the work laptop. *(caught by systems)*
+- Running the factory outside the controller sandbox also leaves the engine and the check command unconfined. *(caught by systems)*
+- A passing preview does not exercise child networking, credential access, nested sandboxes or state writes. *(caught by systems)*
+- Claude runs use `--output-format json`, which is silent until the end, while the idle timer resets only on output (default 10 minutes). Long builds or reviews are likely to be killed. *(caught by minimalist)*
+- `providerFamily` classifies a bare `cli:codex` as google (engine.ts, the `cli.backend === "claude"` ternary). *(caught by minimalist)*
+- `ExternalCliRunner` and `buildCliInvocation` treat every non-claude backend as agy. *(caught by minimalist)*
+- Pinned or unclaimed `cli:*` seats only warn, so preview exits 0. A missing `pi` binary reads as `unknown` health and fails open. *(caught by minimalist)*
+- The mechanical gate passes with zero changed paths, so a builder whose edits were all denied can reach review. *(caught by minimalist)*
+- The plan hash does not include the permission mode, so any new mode must be added to it. *(caught by minimalist)*
+- `QUOTA_RE` does not match `usage_limit_reached`. *(caught by minimalist)*
+- Omitting `--skip-git-repo-check` breaks Codex council seats outside a git repo. *(caught by minimalist)*
+- With only two council families, a 3-seat council weights one family 2:1, and two configured seats still get a third default Google seat. *(caught by minimalist)*
+- `npm test` and `check.sh` need a Pi install, so a Pi-free check target is required before building on the work laptop. *(caught by minimalist)*
+- Claude 10-minute idle-timeout kill (external-cli.ts:124-125, 1044, 1161-1184): ClaudeCliRunner currently uses single-result '--output-format json' (emitting stdout only at completion), while executeCliRun kills runs after 10 minutes of stdout/stderr silence; switching Claude to stream-json avoids false timeouts on complex builds/reviews. *(caught by adversary)*
+- Empty-build pass-through (engine.ts:2164-2168, context.ts:415-425): runMechanicalGate returns ok:true when changedPaths is empty (e.g., if corporate policy silently denies all builder edit tools and checkCommand passes), allowing an empty diff to proceed to review unless an explicit empty-build stop halts with needs_you. *(caught by adversary)*
+- Plan-hash permission bypass (cli/cmd-run.ts:524-562): buildPlanHashPayload omits builder permission mode and work profile settings, so --expect-plan does not guarantee that execution uses the same permission boundary approved during --preview. *(caught by adversary)*
+- 3-seat default council injects missing Google/Pi seat (planner.ts:1009-1019): planCouncilTeam loops DEFAULT_COUNCIL_SEATS.length (3) times even when config.roles.council defines 2 CLI models, silently filling seat #3 with google-ai-ultra/gemini-4-neon. *(caught by adversary)*
+- Pinned unregistered runner only warns on --preview (planner.ts:416-423, 787-793, 1055-1058): RunnerRegistryError (UNCLAIMED_NAMESPACE/NO_RUNNER) is downgraded to a warning on explicitly pinned seats, allowing preview exit 0 before crashing at runtime. *(caught by adversary)*
+- Thinking level dropped and :effort suffix sent literally (external-cli.ts:1036, parseCliModel): opts.thinking is ignored for CLI runners, and model refs like cli:claude/opus:medium pass '--model opus:medium' verbatim. *(caught by adversary)*
+- Potentially unsupported '--permission-prompts none' flag (external-cli.ts:125-126) must be checked against the work laptop's installed Claude CLI version on Day 0. *(caught by adversary)*
+- QUOTA_RE space-vs-underscore mismatch (pi-rpc.ts:52-53): 'usage limit' fails to match Codex/OpenAI 'usage_limit_reached' unless generalized to 'usage[ _-]?limit', and extractUsage() must avoid double-counting Codex's cached_input_tokens if already included in input_tokens. *(caught by adversary)*
+- Pi-coupled test and typecheck harness (scripts/check.sh:7-14, tests/_pi-loader.mjs): both abort at startup without ~/.pi/agent/install/current-version, blocking local verification on a Pi-less work laptop unless a standalone check/test path or lazy loader is added first. *(caught by adversary)*
+- Codex scratch-worktree .git pointer boundary: inside 'codex exec --sandbox workspace-write -C <wtRoot>', git operations targeting <repoRoot>/.git/worktrees/<name> live outside <wtRoot> and may hit EPERM, even though plain file edits succeed for integrateScratchWorktree. *(caught by adversary)*
+- Implicit inplace build fallback (engine.ts:1011-1027) on unborn git repos and WorkingTreeDigest .gitignore blind spot (context.ts:461) for ignored files or out-of-repo writes. *(caught by adversary)*
+- No top-level run resume command in the headless CLI: mid-run quota_paused preserves the scratch worktree and builder session ID, but only same-run repair loops resume automatically today; headless operators must inspect/rerun or add a resume subcommand later. *(caught by adversary)*
+- Trap 1 — `providerFamily` & `ExternalCliRunner` binary ternaries (`engine.ts:119`, `runners/external-cli.ts:120, 1923`, `runners/planner.ts:331`): every site branches `backend === "claude"` vs else (`"agy"` / `"google"`), so adding `"codex"` to `CLI_BACKENDS` without exhaustive `switch` statements misclassifies bare `cli:codex` as Google family, assigns quota key `cli:claude`, or passes `agy` flags to `codex`. *(caught by operator)*
+- Trap 2 — Silent `--preview` exit-0 on missing `pi` and unknown `cli:*` (`runners/pi-rpc.ts:221-226`, `runners/planner.ts:442-463, 669, 787, 1057`): `PiRpcRunner.checkQuota()` returns `authStatus: "unknown"` on `ENOENT` (which `vetoReasonFor` fails open on), and pinned seats downgrade `UNCLAIMED_NAMESPACE` to a warning, causing `--preview` to succeed and live runs to crash. *(caught by operator)*
+- Trap 3 — Fixed 3-seat council padding (`runners/planner.ts:1009-1019`): `planCouncilTeam` always loops `DEFAULT_COUNCIL_SEATS.length` (3) times when `--seat` is omitted, injecting `google-ai-ultra/gemini-4-neon` into seat #3 even when `config.roles.council` configures 2 CLI models. *(caught by operator)*
+- Trap 4 — `ClaudeCliRunner` 10-minute idle-timeout kill (`runners/external-cli.ts:124-125, 1044, 1164-1184`): `claude -p --output-format json` buffers its single JSON result until exit, so any quiet build or multi-proposal Stage-2 council critique running longer than `idleTimeoutMs` (10m) is killed with idle timeout unless switched to `--output-format stream-json`. *(caught by operator)*
+- Trap 5 — Empty-build silent pass when corporate policy denies edits (`context.ts:350-356, 421-428`, `engine.ts:1495-1545`): under `dontAsk` or restricted `acceptEdits`, a builder whose file edits are denied can exit 0 with `changedPaths.length === 0`; if `--check` already passes on the clean baseline, `FactoryEngine` sends an empty `(none)` diff to reviewers instead of halting in `needs_you`. *(caught by operator)*
+- Trap 6 — Plan hash omits builder permission mode (`cli/cmd-run.ts:518-568`): `buildPlanHashPayload` does not include Claude write-permission mode or work profile policy, so `--expect-plan <hash>` will not reject an execution whose permission mode changed after `--preview`. *(caught by operator)*
+- Trap 7 — `:thinking` suffix breaks `cli:*` `--model` and drops effort (`runners/external-cli.ts:57-64, 119, 1036`): `parseCliModel("cli:claude/opus:high")` passes `--model opus:high` literally instead of stripping the suffix via `stripThinkingSuffix` and mapping `opts.thinking` to CLI effort flags. *(caught by operator)*
+- Trap 8 — Scratch worktree `.git` pointer escapes Codex `workspace-write` root (`worktree.ts:249-260`): `<wtRoot>` is created outside `<repoRoot>` with a `.git` file pointing to `<repoRoot>/.git/worktrees/<name>`; under `codex exec --sandbox workspace-write -C <wtRoot>`, plain file edits succeed (and `integrateScratchWorktree` integrates uncommitted changes), whereas `git add`/`git commit` inside the builder fail with `EPERM`. *(caught by operator)*
+- Trap 9 — Pi-coupled test/typecheck harness & `env`-unaware state helpers (`scripts/check.sh:7-14`, `tests/_pi-loader.mjs:11, 22`, `store.ts:16-18`, `engine.ts:956`): `npm test` and `npm run check` crash immediately without `~/.pi/agent/install/current-version`, and `runsRoot()` / `recordSettlementMetrics()` ignore injected `env` when resolving state paths. *(caught by operator)*
+- Trap 10 — Unverified Codex flags & non-git council check (`cli/cmd-run.ts:654-659`): omitting `--skip-git-repo-check` breaks `pi-factory council` outside Git repos, while hardcoding `-c approval_policy="never"` or `--ignore-user-config` risks immediate enterprise `requirements.toml` policy rejection or breaking corporate proxy/provider settings in `~/.codex/config.toml`. *(caught by operator)*
+
+## 4. Open Architectural Clashes (Human Ruling Required)
+- **Workplace distribution and policy enforcement** *(reported by architect)*
+  - architect: Proposal B (architect · openai-codex/gpt-6.3-astra): An independently packaged distribution with an immutable restricted policy.
+  - architect: Proposals D and E: Reuse the checkout with an environment-selected workplace profile.
+  - architect: Proposals A and C: Configurable runner allowlists or availability-aware defaults.
+  - *Lean:* architect: Use a dedicated restricted entry point backed by the existing engine. Require explicit workplace approval for distribution and configuration ownership. Avoid relying on an optional environment variable as the sole enforcement boundary.
+- **Permission bypass and nested controller execution** *(reported by architect)*
+  - architect: Proposals A and C: Retain bypass-compatible defaults and remove nesting markers under specified conditions.
+  - architect: Proposal B (architect · openai-codex/gpt-6.3-astra): Prohibit bypass and preserve managed nesting protections, using an approved independent terminal when necessary.
+  - architect: Proposals D and E: Prefer restricted edits but permit explicitly approved broader execution.
+  - *Lean:* architect: Adopt the restrictive policy for V1. Only workplace administrators can authorize broader execution; a successful technical probe is not authorization.
+- **Automatic integration versus human acceptance** *(reported by architect)*
+  - architect: Proposal B (architect · openai-codex/gpt-6.3-astra): Require separate human approval before integrating a verified scratch candidate.
+  - architect: Proposals A and C: Preserve automatic integration after successful gates and review.
+  - architect: Proposals D and E: Retain existing integration behavior without a separate acceptance protocol.
+  - *Lean:* architect: Start with human acceptance if required by workplace policy. Specify candidate retention, identity verification and a fresh live-tree drift check before integration. Otherwise retain existing guarded integration to avoid unnecessary lifecycle complexity.
+- **Default council composition** *(reported by architect)*
+  - architect: Proposals B and C: Prefer balanced two-seat or four-seat councils where family symmetry matters.
+  - architect: Proposals D and E: Prefer three seats across two families, disclosing the resulting voting imbalance.
+  - architect: Proposal A (operator · cli:agy/gemini-4-carbon-high): Support configurable council sizing across the available families.
+  - *Lean:* architect: Default to two independently approved models for symmetry and cost. Let the user explicitly choose additional seats after seeing the family weighting and expected expense.
+- **Non-Git council support** *(reported by architect)*
+  - architect: Proposal B (architect · openai-codex/gpt-6.3-astra): Retain Codex's Git requirement.
+  - architect: Proposals A, C and D: Skip Codex's Git check broadly to preserve non-Git operation.
+  - architect: Proposal E (minimalist · cpro/claude-sonnet-5-6): Make Git-check skipping conditional.
+  - *Lean:* architect: Require Git for the workplace pilot. If non-Git architectural councils are genuinely needed, authorize a separate restricted mode that clearly discloses the absence of the repository mutation guard.
+- **State directory migration** *(reported by architect)*
+  - architect: Proposals A, B, C and D: Introduce a centralized workplace state root.
+  - architect: Proposal E (minimalist · cpro/claude-sonnet-5-6): Keep the existing .pi paths and use their individual overrides.
+  - *Lean:* architect: Use a dedicated workplace state root outside the checkout, preserving existing per-path overrides where authorized. The workplace owner must decide retention, transcript storage and cleanup requirements.
+- **Default Claude builder permission mode** *(reported by systems)*
+  - systems: Proposals A and C: keep bypassPermissions as the default for compatibility, with configurable restricted modes
+  - systems: Proposals D and E: default to acceptEdits in the work profile, with bypass opt-in
+  - systems: Proposal B (architect · openai-codex/gpt-6.3-astra): prohibit bypass entirely in the work distribution
+  - *Lean:* systems: Default to acceptEdits in the work profile, keep bypass as an explicit opt-in only where policy permits, and bind the mode into the plan hash.
+- **Default builder family** *(reported by systems)*
+  - systems: Proposals B and E: Codex builds and Claude reviews
+  - systems: Proposal D (systems · cpro/claude-opus-5-6): either direction
+  - systems: Proposals A and C: use Codex as the builder mainly when Claude writes are blocked
+  - *Lean:* systems: Lean towards Codex builder with Claude reviewer, subject to the laptop probe confirming workspace-write and resume.
+- **How the controller launches live runs** *(reported by systems)*
+  - systems: Proposal A (operator · cli:agy/gemini-4-carbon-high): approve the factory command to run outside the controller sandbox
+  - systems: Proposals B and C: support direct launch with handoff to a normal terminal when restricted
+  - systems: Proposals D and E: approve only the factory command or use a plain terminal
+  - *Lean:* systems: The user must decide whether an unconfined factory process is acceptable at work. Terminal handoff is the safer initial default.
+- **Two-family council composition** *(reported by systems)*
+  - systems: Proposals D and E: three seats with a disclosed two-to-one family split
+  - systems: Proposal C (adversary · cli:agy/gemini-4-neon-high): prefer balanced two-seat or four-seat councils
+  - systems: Proposals A and B: allow two or more seats, with an optional extra seat
+  - *Lean:* systems: Use balanced two or four seats when ranking matters; use three only with the family split shown in the report.
+- **Integration of verified builds** *(reported by systems)*
+  - systems: Proposal B (architect · openai-codex/gpt-6.3-astra): disable automatic integration and require separate human approval
+  - systems: Proposals A, C, D and E: do not propose a separate approval step before engine integration
+  - *Lean:* systems: Keep the existing guarded integration for V1 unless work policy requires a separate approval step.
+- **Default builder backend** *(reported by minimalist)*
+  - minimalist: Proposals B and E: Codex builds by default, because its workspace-write sandbox does not depend on Claude bypass permissions
+  - minimalist: Proposal D (systems · cpro/claude-opus-5-6): Claude builds with `acceptEdits` and Codex reviews, or the reverse
+  - minimalist: Proposals A and C: keep Claude as builder and switch to Codex only if policy blocks writes
+  - *Lean:* minimalist: Decide after the laptop probes. Codex behaviour is untested, so do not fix a default now.
+- **Running the factory outside the controller sandbox** *(reported by minimalist)*
+  - minimalist: Proposals A and D: approve the `pi-factory` command to run unsandboxed
+  - minimalist: Proposals B, C and E: allow terminal handoff where policy forbids escalation; E notes the engine and check command are then unconfined
+  - *Lean:* minimalist: Default to a terminal or an explicit per-command approval. This needs a human ruling under work policy.
+- **Auto-integration of verified builds** *(reported by minimalist)*
+  - minimalist: Proposal B (architect · openai-codex/gpt-6.3-astra): disable automatic integration at first and require human approval
+  - minimalist: Proposals A, C, D and E: keep the existing verified-then-integrate behaviour
+  - *Lean:* minimalist: Keep the existing behaviour unless work policy requires approval, since the change adds scope.
+- **Strict work profile versus incremental defaults** *(reported by minimalist)*
+  - minimalist: Proposals B, D and E: a restricted profile that registers only Claude and Codex
+  - minimalist: Proposal A (operator · cli:agy/gemini-4-carbon-high): a runner allowlist
+  - minimalist: Proposal C (adversary · cli:agy/gemini-4-neon-high): veto missing binaries and add CLI fallbacks, with an optional profile
+  - *Lean:* minimalist: A single strict profile is the simplest way to guarantee no silent substitution.
+- **Default builder family and Claude write-permission default in work mode** *(reported by adversary)*
+  - adversary: Proposal A (operator · cli:agy/gemini-4-carbon-high) & C: Keep bypassPermissions as the default Claude write mode for backward compatibility and opt down via env/config (dontAsk, acceptEdits, or role inversion to Codex builder).
+  - adversary: Proposal D (systems · cpro/claude-opus-5-6): Default work-profile Claude builder to acceptEdits (making bypassPermissions strictly opt-in) and fail closed on empty builds.
+  - adversary: Proposal B (architect · openai-codex/gpt-6.3-astra) & E: Default build mode to cli:codex (workspace-write) as builder and cli:claude (plan) as read-only reviewer, only enabling Claude as builder after validated policy tests.
+  - *Lean:* adversary: Adopt a strict work profile with safe defaults (never default to bypassPermissions in work mode), choosing between Codex-builder + Claude-reviewer (B/E) or Claude acceptEdits (D) based directly on Day-0 policy probe results.
+- **State directory strategy on a Pi-less work laptop** *(reported by adversary)*
+  - adversary: Proposal A (operator · cli:agy/gemini-4-carbon-high), C & D: Add a single PI_FACTORY_HOME override covering runs, lease, catalog, runners config, and metrics while keeping ~/.pi/agent/* as the backward-compatible default when unset.
+  - adversary: Proposal B (architect · openai-codex/gpt-6.3-astra): Move work-profile state by default to OS-standard non-Pi application directories (e.g., ~/.local/state/factory and ~/.config/factory).
+  - adversary: Proposal E (minimalist · cpro/claude-sonnet-5-6): Leave ~/.pi/agent/* untouched for V1 since directories work without Pi and individual env overrides already exist.
+  - *Lean:* adversary: Add PI_FACTORY_HOME (A/C/D) and default the work profile to an OS-standard non-Pi directory (B) while preserving ~/.pi/agent/* when the work profile is not active; this keeps backward compatibility on personal machines without creating ~/.pi artifacts or requiring four env vars at work.
+- **Two-family council seat composition (voting symmetry vs 3-proposal Borda depth)** *(reported by adversary)*
+  - adversary: Proposal B (architect · openai-codex/gpt-6.3-astra), D & E: Use 3 seats across 2 families (2:1 skew, e.g., Claude + Codex + second Claude/Codex model) and explicitly disclose the family weighting in the report.
+  - adversary: Proposal A (operator · cli:agy/gemini-4-carbon-high) & C: Fix planCouncilTeam to allow 2-seat (1:1) councils by default or recommend balanced 2-seat / 4-seat (2:2) councils so neither vendor holds a voting majority.
+  - *Lean:* adversary: Fix the planner.ts:1009-1019 hardcoded 3-seat loop so 2-seat (1:1) councils work cleanly out of the box, and let the user choose between balanced 2-seat/4-seat councils (when family neutrality matters) and 3-seat councils (when richer critique diversity matters, with explicit family-split disclosure).
+- **Controller nested-execution strategy (unsandboxed escalation + env scrubbing vs terminal-mediated handoff)** *(reported by adversary)*
+  - adversary: Proposal A (operator · cli:agy/gemini-4-carbon-high) & C: Have controller skills request unsandboxed execution for the --expect-plan run and strip CLAUDECODE/CLAUDE_CODE_ENTRYPOINT from child env (preserving PI_FACTORY_DEPTH=1) if nested Claude refuses to start.
+  - adversary: Proposal B (architect · openai-codex/gpt-6.3-astra): Do not strip nesting or policy protections; treat terminal-mediated execution (skill prepares preview/command, human runs in an independent terminal) as a first-class mode whenever controller sandboxes restrict network, worktrees, or nesting.
+  - adversary: Proposal D (systems · cpro/claude-opus-5-6) & E: Support approved unsandboxed controller execution where allowed, with plain terminal handoff as the immediate fallback when sandboxes or tool timeouts interfere.
+  - *Lean:* adversary: Follow D/E/B: test nested launches on Day 0, never bypass corporate policy guards, and document terminal-mediated execution as a first-class fallback whenever controller sandboxes block network, nested OS sandboxes, or long build timeouts.
+- **Work-profile strict runner allowlist vs ENOENT auto-skip in default registry** *(reported by adversary)*
+  - adversary: Proposal A (operator · cli:agy/gemini-4-carbon-high), B, D & E: Explicitly exclude pi and agy from registration/probing via a work/cli-only profile or PI_FACTORY_RUNNERS allowlist, failing closed on any non-allowed model.
+  - adversary: Proposal C (adversary · cli:agy/gemini-4-neon-high): Keep the default registry and veto missing_binary (ENOENT) runners for unpinned candidates while making a cli-only profile optional.
+  - *Lean:* adversary: Use an explicit work profile / PI_FACTORY_RUNNERS allowlist (A/B/D/E) so Pi and agy binaries are never spawned, probed, or silently selected on work machines, while still fixing planner.ts so unregistered pinned seats always fail closed with exit 4.
+- **Automatic live-checkout integration after verified builds** *(reported by adversary)*
+  - adversary: Proposal B (architect · openai-codex/gpt-6.3-astra): Separate change generation from live integration initially — disable automatic integration in work mode and require explicit human approval before applying the reviewed worktree diff.
+  - adversary: Proposal A (operator · cli:agy/gemini-4-carbon-high), C, D & E: Preserve FactoryEngine's existing compare-and-swap scratch-worktree integration once the mechanical gate and cross-family review pass.
+  - *Lean:* adversary: Decide based on workplace risk tolerance and ship read-only review + council first (Milestone 1); if unattended builds are approved, keeping worktree isolation mandatory (no silent inplace fallback) with an optional --no-integrate / review-only handoff flag gives enterprises a safe ramp.
+- **Default builder backend and Claude write-permission posture in the work profile** *(reported by operator)*
+  - operator: Proposals B and E: Default `build` to `cli:codex` (`--sandbox workspace-write`) as builder and `cli:claude` (`--permission-mode plan`) as reviewer, and forbid `bypassPermissions` by default in the work profile (`acceptEdits` or disabled unless explicitly opted in; Proposal B (architect · openai-codex/gpt-6.3-astra) also disables automatic worktree integration into the live checkout).
+  - operator: Proposals A and C: Keep `cli:claude` / `bypassPermissions` available as tier 1 when corporate policy allows it, with a configurable trusted-config fallback ladder (`dontAsk` + `--allowedTools` -> `acceptEdits` relying on external `runMechanicalGate` -> role inversion to `cli:codex` builder), preserving automatic worktree compare-and-swap integration on verified builds.
+  - operator: Proposal D (systems · cpro/claude-opus-5-6): Default Claude builder mode in the work profile to `acceptEdits` (with `bypassPermissions` explicit opt-in only, folded into `planHash`, plus an empty-build stop), allowing either Claude->Codex or Codex->Claude build pairs.
+  - *Lean:* operator: Default the work profile to `acceptEdits` (never silent `bypassPermissions` unless explicitly opted in via trusted user config), fold the effective permission mode into `planHash` + enforce an empty-build stop, keep automatic worktree CAS integration after `--expect-plan` approval, and prefer `cli:codex` (`workspace-write`) as default builder when Day-0 probes show `disableBypassPermissionsMode` + `allowManagedPermissionRulesOnly` block Claude `Bash`/edits.
+- **2-family council seat count and Borda voting symmetry (2-seat / 4-seat symmetric vs 3-seat asymmetric)** *(reported by operator)*
+  - operator: Proposals B, D, and E: Default `council` to 3 seats across the 2 available families (e.g., 2 Claude + 1 Codex, or adding a second model from one vendor as adversary/challenger), accepting a 2:1 Borda voting weight toward one family and disclosing the family split in the report.
+  - operator: Proposals A and C: Fix `planCouncilTeam` (`planner.ts:1009-1019`) so 2 configured models produce a valid 2-seat council (`1 Claude + 1 Codex`), and recommend symmetric 2-seat (`1+1`) or 4-seat (`2 Claude [e.g. Opus + Sonnet] + 2 Codex`) councils so neither model family holds an automatic Borda majority.
+  - *Lean:* operator: Fix `planCouncilTeam` to allow 2-seat default councils when 2 models are configured; default to a symmetric 2-seat (`1 Claude + 1 Codex`) council when only one model per CLI is entitled, or a symmetric 4-seat (`2 Claude + 2 Codex`) council when two distinct models/profiles per vendor are available on the work laptop.
+- **Controller execution model under outer CLI sandboxes and tool timeouts (unsandboxed background run vs host-terminal handoff)** *(reported by operator)*
+  - operator: Proposal A (operator · cli:agy/gemini-4-carbon-high): Have the controller skill execute `node bin/pi-factory.mjs ... --expect-plan <hash>` directly via one-shot unsandboxed escalation after human preview approval.
+  - operator: Proposals D and E: Launch `--expect-plan <hash>` in the background (unsandboxed when required for network/state/child sandboxes) and poll `pi-factory inspect` so 10–30 minute runs survive controller Bash tool timeouts, explicitly noting that unsandboxed launch leaves `--check` (`sh -c`) unconfined.
+  - operator: Proposals B and C: Support direct execution when the controller environment permits it, and provide a first-class terminal-mediated handoff mode (printing the exact `--expect-plan <hash>` command for the user's normal terminal) whenever corporate policy or nested OS sandboxing (Seatbelt/Landlock/network blackhole) blocks nested CLI launches.
+  - *Lean:* operator: Support both in the thin controller skills based on Day-0 probe results: run `--preview` in-session, then either launch `--expect-plan <hash>` in the background + poll `inspect` (if unsandboxed escalation is allowed and nested probes pass) or print the locked `--expect-plan <hash>` command for host-terminal execution (if nested sandboxing or policy blocks child CLIs).
+- **Work-profile isolation mechanism and state directory layout (`PI_FACTORY_HOME` / XDG vs keeping `~/.pi/agent/*` vs standalone distribution)** *(reported by operator)*
+  - operator: Proposals A, C, and D: Keep a single upstream codebase (`bin/pi-factory.mjs`) gated by `PI_FACTORY_PROFILE=work` (or `PI_FACTORY_RUNNERS=cli:claude,cli:codex` / `runners.json`) plus a unified `PI_FACTORY_HOME` root override so zero files are written under `~/.pi` at work while preserving backward-compatible defaults elsewhere.
+  - operator: Proposal E (minimalist · cpro/claude-sonnet-5-6): Add `PI_FACTORY_PROFILE=cli-only` for runner/model isolation but keep existing `~/.pi/agent/*` state paths unchanged for V1.
+  - operator: Proposal B (architect · openai-codex/gpt-6.3-astra): Package an independent workplace `factory` CLI distribution where the work profile and OS-native XDG state directories (`~/.local/state/factory`, `~/.config/factory`) are immutable defaults without needing env flags.
+  - *Lean:* operator: Keep the single zero-dep `bin/pi-factory.mjs` codebase (no fork/rebrand), add `PI_FACTORY_PROFILE=work` + `PI_FACTORY_HOME` (defaulting state to `~/.local/state/pi-factory` or `$HOME/.pi-factory` automatically whenever `PI_FACTORY_PROFILE=work` is active, and threading `env` through `runsRoot(env)` and `recordSettlementMetrics`), and add a pre-bundled JS target only if Day-0 probes find Node `<22.18`.
