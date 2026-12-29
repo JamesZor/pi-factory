@@ -315,3 +315,7 @@ The full check needs a local Pi installation:
 | [Troubleshooting](docs/integrations/troubleshooting.md) | Error codes and fixes |
 | [Architecture](ARCHITECTURE.md) and [V2 architecture](ARCHITECTURE-V2.md) | How runs, the tracker and workflows work |
 | [Claude and Codex only](docs/work/claude-codex-cli/README.md) | Research and plan for running without Pi |
+
+## License
+
+[MIT](LICENSE)
