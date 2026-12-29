@@ -20,14 +20,14 @@ import { sanitizeLine } from "./sanitize.ts";
 import type { CouncilClash, CouncilRankEntry, CouncilSynthesis, Family, LensSpec, RunPacket } from "./types.ts";
 
 export const DEFAULT_COUNCIL_SEATS: readonly LensSpec[] = [
-	{ name: "architect", model: "cpro/claude-opus-5-5" },
+	{ name: "architect", model: "cpro/claude-opus-5-6" },
 	{ name: "systems", model: "openai-codex/gpt-6.2-sol" },
 	{ name: "adversary", model: "google-ai-ultra/gemini-4-neon" },
 ];
 
 export const CHALLENGER_SEAT: LensSpec = {
 	name: "challenger",
-	model: "cpro/claude-sonnet-5-5",
+	model: "cpro/claude-sonnet-5-6",
 };
 
 export const PROPOSAL_LABELS = ["A", "B", "C", "D", "E", "F", "G", "H"] as const;

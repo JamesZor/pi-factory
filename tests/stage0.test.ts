@@ -416,7 +416,7 @@ describe("verdict parsing + routing", () => {
 
 	test("cross-family enforcement: openai builder swaps correctness lens off openai", () => {
 		const l = resolveLenses("build_review", "openai-codex/gpt-6.2-sol", ["correctness", "security"]);
-		assert.equal(l[0].model, "cpro/claude-opus-5-5");
+		assert.equal(l[0].model, "cpro/claude-opus-5-6");
 		assert.equal(l[0].swappedFrom, "openai-codex/gpt-6.2-sol");
 		assert.equal(l[1].model, "google-ai-ultra/gemini-4-neon");
 		for (const x of l) assert.notEqual(providerFamily(x.model), "openai");
@@ -609,7 +609,7 @@ describe("FactoryEngine (fake pi RPC)", () => {
 		assert.equal(res.status, "verified", res.message);
 		const rev = s.readLog().filter((r) => r.role === "reviewer");
 		assert.equal(rev.length, 1);
-		assert.equal(rev[0].model, "cpro/claude-opus-5-5");
+		assert.equal(rev[0].model, "cpro/claude-opus-5-6");
 		assert.equal(e.packet.lenses[0].swappedFrom, "openai-codex/gpt-6.2-sol");
 	});
 });

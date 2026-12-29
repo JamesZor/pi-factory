@@ -1394,10 +1394,10 @@ describe("E6-04: index.ts busy-slot lock, factory_runners tool, and /factory run
 				...Object.fromEntries(gpts.map((m) => [m, gpts.filter((x) => x !== m)])),
 			},
 			modelNotes: {
-				"cpro/claude-opus-5-5": { avoidRoles: ["council" as const] },
+				"cpro/claude-opus-5-6": { avoidRoles: ["council" as const] },
 				"openai-codex/gpt-6.2-sol": { avoidRoles: ["council" as const] },
 				"google-ai-ultra/gemini-4-neon": { avoidRoles: ["council" as const] },
-				"cpro/claude-sonnet-5-5": { avoidRoles: ["council" as const] },
+				"cpro/claude-sonnet-5-6": { avoidRoles: ["council" as const] },
 			},
 		};
 		const planned = await planSeats(

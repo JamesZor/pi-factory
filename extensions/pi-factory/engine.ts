@@ -100,10 +100,10 @@ import {
 
 // --- model routing -----------------------------------------------------------------
 
-export const DEFAULT_BUILDER_MODEL = "cpro/claude-opus-5-5";
+export const DEFAULT_BUILDER_MODEL = "cpro/claude-opus-5-6";
 export const DEFAULT_CORRECTNESS_MODEL = "openai-codex/gpt-6.2-sol";
 export const DEFAULT_SECURITY_MODEL = "google-ai-ultra/gemini-4-neon";
-export const ANTHROPIC_FALLBACK_MODEL = "cpro/claude-opus-5-5";
+export const ANTHROPIC_FALLBACK_MODEL = "cpro/claude-opus-5-6";
 export const DEFAULT_MAX_REPAIRS = 2;
 
 const SECURITY_LENS_RE = /secur|secret|boundary|sandbox|runtime|ux/i;
@@ -148,7 +148,7 @@ export function parseLens(input: string | LensSpec): LensSpec {
 export class UnknownBuilderFamilyError extends Error {
 	constructor(model: string) {
 		super(
-			`build_review needs a builder whose model family is known (anthropic/openai/google) to enforce cross-family review; "${model}" is unknown. Use an explicit provider/model such as cpro/claude-opus-5-5.`,
+			`build_review needs a builder whose model family is known (anthropic/openai/google) to enforce cross-family review; "${model}" is unknown. Use an explicit provider/model such as cpro/claude-opus-5-6.`,
 		);
 		this.name = "UnknownBuilderFamilyError";
 	}
@@ -188,7 +188,7 @@ export function independentProviders(a: string, b: string): boolean {
 
 /**
  * Resolve lenses and, in build_review, enforce `reviewer.family !== builder.family`
- * (e.g. an openai builder auto-swaps the correctness lens to `cpro/claude-opus-5-5`).
+ * (e.g. an openai builder auto-swaps the correctness lens to `cpro/claude-opus-5-6`).
  * Fails closed (`CrossFamilyConflictError`) when no independent swap candidate exists.
  */
 export function resolveLenses(
@@ -483,7 +483,7 @@ export interface FactoryRunInput {
 	councilSeats?: Array<string | LensSpec>;
 	/** council: Stage-1 unanchored first pass (omits contextCard in proposals, supplies it in blind critique). */
 	unanchored?: boolean;
-	/** council: append Minimalist Challenger seat (`cpro/claude-sonnet-5-5`). */
+	/** council: append Minimalist Challenger seat (`cpro/claude-sonnet-5-6`). */
 	challenger?: boolean;
 	/** council: launch ephemeral loopback ShowMe HTML comparator on synthesis. */
 	showMe?: boolean;

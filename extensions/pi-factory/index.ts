@@ -140,7 +140,7 @@ const RunParams = Type.Object({
 	cwd: Type.Optional(Type.String({ description: "Repository directory (defaults to the session cwd)." })),
 	owns: Type.Optional(Type.Array(Type.String(), { description: "Owns: path patterns the builder may change (dir/ prefix, exact file, or * / ** glob)." })),
 	checkCommand: Type.Optional(Type.String({ description: "Mechanical check command; must exit 0 (run via sh -c, stdin /dev/null)." })),
-	builderModel: Type.Optional(Type.String({ description: "provider/model for the builder (default cpro/claude-opus-5-5, or cli:claude / cli:agy)." })),
+	builderModel: Type.Optional(Type.String({ description: "provider/model for the builder (default cpro/claude-opus-5-6, or cli:claude / cli:agy)." })),
 	lenses: Type.Optional(
 		Type.Array(Type.String(), { description: 'Reviewer lenses: "correctness", "security", or "name=provider/model". Default: correctness.' }),
 	),
