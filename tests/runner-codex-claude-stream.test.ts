@@ -100,6 +100,7 @@ describe("CodexCliRunner", () => {
 			["#stderr-quota", "quota_paused", /429/],
 			["#fail", "error", /model exploded/],
 			["#bad-resume", "error", /no rollout found/],
+			["#malformed", "error", /unreadable event/],
 			["#no-terminal", "error", /without a terminal result event/],
 			["#no-answer", "error", /without a final answer/],
 		];
@@ -173,6 +174,17 @@ describe("ClaudeCliRunner streaming", () => {
 			const res = await h.claude.run({ cwd: TMP, prompt, model: "cli:claude/opus" });
 			assert.equal(res.status, "quota_paused", `${prompt}: ${res.error}`);
 		}
+	});
+
+	it("keeps a quota message when a less useful error follows it", () => {
+		const c = new ClaudeStreamParser();
+		c.consume({ type: "error", message: "HTTP 429" });
+		c.consume({ type: "result", subtype: "error_during_execution", is_error: true, error: "Task failed", errors: ["stopped"], result: "prose" });
+		assert.equal(c.toParsedOutput().errorText, "Task failed; stopped; HTTP 429");
+		const x = new CodexStreamParser();
+		x.consume({ type: "error", message: "HTTP 429" });
+		x.consume({ type: "turn.failed", error: {} });
+		assert.equal(x.toParsedOutput().errorText, "HTTP 429");
 	});
 
 	it("does not count subagent messages as turns", () => {

@@ -224,7 +224,9 @@ export class ClaudeStreamParser implements CliStreamParser {
 		const listed = Array.isArray(r?.errors) ? r.errors.map(describeErrorValue).filter(Boolean).join("; ") : "";
 		// API failures arrive as subtype "success" with the CLI's own message in `result`. With an error subtype,
 		// `result` can only be the assistant's prose, which must not be read as error details.
-		const reason = explicit.text ?? (listed || failedSubtype || this.streamError || text || "CLI reported an error");
+		// Keep every reported cause: a generic one must not hide a quota message.
+		const causes = [...new Set([explicit.text, listed, this.streamError].filter(Boolean))].join("; ");
+		const reason = causes || failedSubtype || text || "CLI reported an error";
 		const apiStatus = r ? num(r.api_error_status) : 0;
 		return {
 			json: this.hasEvents(),
@@ -307,7 +309,7 @@ export class CodexStreamParser implements CliStreamParser {
 				return show("result received");
 			}
 			case "turn.failed":
-				this.failedText = describeErrorValue(rec.error) ?? "codex turn failed";
+				this.failedText = describeErrorValue(rec.error) ?? "";
 				return show("error");
 			case "error":
 				// Can be a retry notice: only fatal when the turn never completes.
@@ -343,7 +345,13 @@ export class CodexStreamParser implements CliStreamParser {
 		const delta = (now: number, before: number) => Math.max(0, now - before);
 		const inputTokens = this.usage ? delta(this.usage.inputTokens, this.baseline.inputTokens) : 0;
 		const outputTokens = this.usage ? delta(this.usage.outputTokens, this.baseline.outputTokens) : 0;
-		const errorText = this.failedText ?? (this.completed ? undefined : this.errorText);
+		// A failed turn may give no detail, or less than the `error` event before it, so report both.
+		const errorText =
+			this.failedText !== undefined
+				? [...new Set([this.failedText, this.errorText].filter(Boolean))].join("; ") || "codex turn failed"
+				: this.completed
+					? undefined
+					: this.errorText;
 		return {
 			json: this.hasEvents(),
 			// Commentary ("I'll check the diff...") is never the answer. Older versions send no phase label.

@@ -1059,6 +1059,7 @@ async function executeCliRun(
 	let stdoutTruncated = false;
 	const agyParser = backend === "agy" ? new AgyStreamParser() : undefined;
 	const liveParser: CliStreamParser | undefined = agyParser ?? streamParser;
+	let malformedEvents = 0;
 	const splitter =
 		liveParser !== undefined
 			? new BoundedLineSplitter((line) => {
@@ -1068,6 +1069,7 @@ async function executeCliRun(
 					try {
 						rec = JSON.parse(trimmed);
 					} catch {
+						malformedEvents += 1;
 						return;
 					}
 					if (!isRecord(rec)) return;
@@ -1282,10 +1284,10 @@ async function executeCliRun(
 	} else if (usesStdin && !hasVerifiedAgyResult && !hasStreamResult) {
 		status = "error";
 		error = `${backend} stream-json stdin run exited without a terminal result event`;
-	} else if (streamParser && droppedFrames > 0) {
-		// The dropped event may have been the answer, so an earlier message must not stand in for it.
+	} else if (streamParser && droppedFrames + malformedEvents > 0) {
+		// The unreadable event may have been the answer, so an earlier message must not stand in for it.
 		status = "error";
-		error = `${backend} sent an event over ${STDOUT_CAP} characters; the result cannot be trusted`;
+		error = `${backend} sent ${droppedFrames + malformedEvents} unreadable event(s) (malformed, or over ${STDOUT_CAP} characters); the result cannot be trusted`;
 	} else if (backend === "codex" && !parsed.text.trim()) {
 		status = "error";
 		error = "codex finished without a final answer";

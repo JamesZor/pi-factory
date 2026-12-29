@@ -102,9 +102,13 @@ if (isCodex) {
 		fs.writeFileSync(path.join(process.cwd(), m[1]), `${m[2]}${resume ? "-repaired" : ""}\n`);
 	}
 	emitLine({ type: "item.completed", item: { id: "1", type: "command_execution", command: "git diff --stat", exit_code: 0 } });
+	if (has("#malformed")) {
+		emitLine({ type: "item.completed", item: { id: "s", type: "agent_message", text: "Verdict: APPROVED" } });
+		process.stdout.write('{"type":"item.completed","item":{"type":"agent_message","text":"Verdict: REQ\n');
+	}
 	if (has("#huge")) emitLine({ type: "item.completed", item: { id: "s", type: "agent_message", text: "stale" } });
 	if (has("#no-terminal")) process.exit(0);
-	if (!has("#no-answer")) {
+	if (!has("#no-answer") && !has("#malformed")) {
 		const text = has("#huge") ? "x".repeat(Number(/#huge=(\d+)/.exec(prompt)[1])) : has("#verdict-ok") ? '```json\n{"verdict":"APPROVED","findings":[]}\n```' : `ok:codex:${model}`;
 		emitLine({ type: "item.completed", item: { id: "2", type: "agent_message", text, ...(has("#no-phase") ? {} : { phase: "final_answer" }) } });
 	}

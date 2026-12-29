@@ -63,7 +63,7 @@ export function isQuotaError(message: string | undefined | null): boolean {
  */
 export function workerEnv(extra?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 	const env: NodeJS.ProcessEnv = { ...process.env, ...extra, PI_FACTORY_CHILD: "1" };
-	if (!env.PI_FACTORY_DEPTH || env.PI_FACTORY_DEPTH === "0") env.PI_FACTORY_DEPTH = "1";
+	if (/^0*$/.test(env.PI_FACTORY_DEPTH ?? "")) env.PI_FACTORY_DEPTH = "1";
 	return env;
 }
 
